@@ -34,8 +34,7 @@ struct DFlash2Config {
 
 struct DFlash2LayerWeights {
     ops::Nvfp4Matrix q;      // Four-over-Six NVFP4 [2048, 2048]
-    ops::Q6Matrix k;         // Q6_32 [256, 2048] (lower MSE than FP8, -22% VRAM!)
-    ops::Q6Matrix v;         // Q6_32 [256, 2048]
+    ops::Q6Matrix kv;        // Fused Q6_32 K+V [512, 2048] (single 32-CTA launch vs 2x16!)
     ops::Nvfp4Matrix o;      // Four-over-Six NVFP4 [2048, 2048]
     ops::Nvfp4Matrix gate;   // Four-over-Six NVFP4 [6144, 2048]
     ops::Nvfp4Matrix up;     // Four-over-Six NVFP4 [6144, 2048]
@@ -149,11 +148,12 @@ public:
     bool restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err);
     uint64_t ring_checkpoint_bytes() const { return loaded_ ? ring_total_bytes_ : 0ull; }
 
-    // 0 = full 248K vocab; otherwise prune draft lm_head to [0..limit) + dynamic 512-token supplement (specials + prompt/history).
+    // 0 = full 248K vocab; otherwise prune draft lm_head to [0..limit) + dynamic 1024-token supplement (64 specials + 1024 context).
     void set_draft_vocab_limit(uint32_t limit);
     uint32_t draft_vocab_limit() const { return draft_vocab_limit_; }
     void reset_supplement();
     void add_supplement_tokens(const int32_t* ids, uint32_t count);
+    bool in_supplement(int32_t tok) const;
     uint32_t supplement_count() const { return supp_count_; }
     bool using_gpu_selector() const { return use_gpu_selector_; }
 
@@ -165,9 +165,11 @@ public:
     double load_sec() const { return load_sec_; }
 
     static constexpr uint32_t kMaxTapBatch = 32;
-    static constexpr uint32_t kMaxSuppTokens = 512;
     static constexpr uint32_t kSpecialBase = 248044;
     static constexpr uint32_t kSpecialCount = 64;
+    static constexpr uint32_t kMaxDynamicSuppTokens = 1024;
+    static constexpr uint32_t kMaxSuppTokens = kSpecialCount + kMaxDynamicSuppTokens;  // 1088 (<= kTopkChunk=2048)
+    static constexpr uint32_t kDefaultDraftVocabLimit = 40960u;
 
 private:
     struct DraftGraphEntry {
@@ -178,6 +180,7 @@ private:
         const void* stream{nullptr};
         bool gpu_sel{false};
         bool stochastic{false};
+        bool pdl_active{false};
         const void* pen_ids{nullptr};
         const void* pen_counts{nullptr};
     };
@@ -217,8 +220,7 @@ private:
     float* d_taps_{nullptr};      // [kMaxTapBatch, num_targets * hidden]
     float* d_ctx_raw_{nullptr};   // [kMaxTapBatch, hidden]
     float* d_ctx_{nullptr};       // [kMaxTapBatch, hidden]
-    float* d_kb_{nullptr};        // [kMaxTapBatch, kv_dim]
-    float* d_vb_{nullptr};        // [kMaxTapBatch, kv_dim]
+    float* d_kvb_{nullptr};       // [kMaxTapBatch, 2 * kv_dim] (fused K+V output)
 
     uint16_t* d_emb_bf16_{nullptr};  // [block, hidden]
     float* d_x_{nullptr};            // [block, hidden]
@@ -265,11 +267,11 @@ private:
     uint32_t supp_ring_cursor_{kSpecialCount};
     bool supp_dirty_{true};
 
-    // Cached CUDA Graphs for up to 4 (eff_vocab, selector_mode) configurations (instant switching, zero recapture!)
+    // Cached CUDA Graphs for up to 8 (eff_vocab, selector_mode, pdl) configurations (instant switching, zero recapture!)
     std::vector<DraftGraphEntry> draft_graphs_;
     const void* mask_init_emb_key_{nullptr};
-    uint32_t draft_vocab_limit_{81920};  // Pruned [0..81920) + dynamic 512-token supplement (specials + prompt/history)
-    float* d_sp_logits_{nullptr};        // [block, kMaxSuppTokens] dynamic supplement logits scratch
+    uint32_t draft_vocab_limit_{kDefaultDraftVocabLimit};  // Pruned [0..40960) + dynamic 1024-token supplement
+    float* d_sp_logits_{nullptr};                          // [block, kMaxSuppTokens] dynamic supplement logits scratch
 };
 
 // CUDA kernels used by DFlash2Drafter (also exported for unit testing).
@@ -296,6 +298,17 @@ bool tap_copy_mixed(const float* mixed_dev,
 
 // Convert BF16 [count] -> FP32 [count].
 bool bf16_to_f32(const uint16_t* in_bf16, float* out_f32, uint32_t count, void* stream, std::string& err);
+
+// Fused BF16->FP32 unpack + RMSNorm: writes FP32 residual to `out_f32` and RMSNorm(out_f32)*w to `out_norm`.
+bool bf16_to_f32_rmsnorm(const uint16_t* in_bf16,
+                         const float* w_dev,
+                         float* out_f32,
+                         float* out_norm,
+                         uint32_t rows,
+                         uint32_t cols,
+                         float eps,
+                         void* stream,
+                         std::string& err);
 
 // Standard RMSNorm (NO +1.0f): out[r, d] = x[r, d] * rsqrt(mean(x[r]^2) + eps) * weight[d].
 bool rmsnorm_rows(const float* x_dev,
@@ -324,9 +337,28 @@ bool dyn_conv2(const float* x_dev,
                void* stream,
                std::string& err);
 
+// Fused DFlash2 post-block dyn_conv2 + in-place residual add + next RMSNorm in ONE launch!
+// Updates resid_inout_dev[t, :] += conv_out[t, :] for t in [out_row_start..T) and writes
+// xn_out_dev[t - out_row_start, :] = RMSNorm(resid_inout_dev[t, :]) * ln_w_dev.
+bool dyn_conv2_add_rmsnorm(const float* x_conv_dev,
+                           const float* dyn_dev,
+                           uint32_t ld_dyn,
+                           const float* base_dev,
+                           float* resid_inout_dev,
+                           const float* ln_w_dev,
+                           float* xn_out_dev,
+                           uint32_t T,
+                           uint32_t H,
+                           uint32_t group,
+                           float eps,
+                           uint32_t out_row_start,
+                           void* stream,
+                           std::string& err);
+
 // Q/K RMSNorm (NO +1) + full head_dim NeoX half-split RoPE + write K & V (BF16) into circular ring at (pos0+t) % cap.
 // If q_in == nullptr (commit mode), only K and V are processed and written to the ring.
 // If pos0_dev != nullptr, reads pos0 from device memory (for CUDA Graph capture!).
+// If kv_row_stride > 0, k_in and v_in advance by kv_row_stride floats per token (for fused [T, 2*KV] projections).
 bool qk_rope_ring_write(const float* q_in,
                         const float* k_in,
                         const float* v_in,
@@ -345,10 +377,12 @@ bool qk_rope_ring_write(const float* q_in,
                         double rope_theta,
                         void* stream,
                         std::string& err,
-                        const int32_t* pos0_dev = nullptr);
+                        const int32_t* pos0_dev = nullptr,
+                        uint32_t kv_row_stride = 0u);
 
 // Sliding-window GQA over BF16 circular KV ring (4-warp parallel Split-KV, zero barriers inside KV loop).
 // If pos0_dev != nullptr, reads pos0 from device memory (for CUDA Graph capture!).
+// If split_scratch_floats > 0, dynamically selects up to 6 splits (192 CTAs on 26 SMs) for 2K windows.
 bool sliding_window_gqa(const float* q_dev,
                         const uint16_t* ring_k,
                         const uint16_t* ring_v,
@@ -364,7 +398,8 @@ bool sliding_window_gqa(const float* q_dev,
                         void* stream,
                         std::string& err,
                         const int32_t* pos0_dev = nullptr,
-                        float* split_scratch_dev = nullptr);
+                        float* split_scratch_dev = nullptr,
+                        uint32_t split_scratch_floats = 0u);
 
 // Exact 2-stage shared-memory log-softmax + top-K (id, log_prob) selection across vocab logits.
 // Scratch size required: topk_logprobs_scratch_floats(rows, vocab, top_k) floats.

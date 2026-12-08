@@ -136,4 +136,10 @@ bool cuda_graph_launch(void* graph_exec, void* stream, std::string& err);
 void cuda_graph_exec_destroy(void* graph_exec);
 void cuda_device_reset();
 
+// Programmatic Dependent Launch (PDL) runtime guard for Hopper/Blackwell (cc >= 9.0, CUDA 12.x/13.x).
+// Controlled by EXTENSA_PDL=1/0 (default 1 on cc >= 9.0) or pdl_set_override(<0=env/default, 0=off, >0=on).
+bool pdl_supported();
+bool pdl_enabled();
+void pdl_set_override(int mode);
+
 }  // namespace extensa

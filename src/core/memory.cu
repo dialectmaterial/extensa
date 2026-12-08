@@ -4,6 +4,7 @@
 #include "extensa/core/win_compat.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -435,6 +436,49 @@ void cuda_graph_exec_destroy(void* graph_exec) {
 void cuda_device_reset() {
     cudaDeviceSynchronize();
     cudaDeviceReset();
+}
+
+namespace {
+std::atomic<int> g_pdl_override{-1};  // <0: env/default, 0: off, >0: on (if cc >= 9.0)
+std::atomic<int> g_pdl_hw_cached{-1}; // -1: unknown, 0: unsupported, 1: supported
+}  // namespace
+
+bool pdl_supported() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    int cached = g_pdl_hw_cached.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
+    int dev = 0;
+    int cc_major = 0;
+    bool ok = false;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+        ok = (cc_major >= 9);
+    } else {
+        (void) cudaGetLastError();
+    }
+    g_pdl_hw_cached.store(ok ? 1 : 0, std::memory_order_relaxed);
+    return ok;
+#else
+    return false;
+#endif
+}
+
+bool pdl_enabled() {
+    if (!pdl_supported()) return false;
+    const int ov = g_pdl_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov > 0) return true;
+    static const bool env_enabled = []() {
+        if (const char* env = std::getenv("EXTENSA_PDL")) {
+            return std::atoi(env) != 0;
+        }
+        return true;  // Default ON on cc >= 9.0 (Hopper / Blackwell sm_120a)
+    }();
+    return env_enabled;
+}
+
+void pdl_set_override(int mode) {
+    g_pdl_override.store(mode, std::memory_order_relaxed);
 }
 
 }  // namespace extensa

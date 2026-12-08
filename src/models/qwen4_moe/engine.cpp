@@ -2832,14 +2832,18 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
 
             const int32_t budget = static_cast<int32_t>(w_->config.indexer_budget);
-            const uint32_t chunk_split_floats = static_cast<uint32_t>(kMaxPrefillBatch) * S::kHcStreamDim;
+            // Reuse free d_logits_ (1.98M floats when drafter active, 248K otherwise) for full 26-SM Split-KV wave fill!
+            float* qsa_split_buf = (d_logits_ != nullptr) ? d_logits_ : d_b_xn_;
+            const uint32_t chunk_split_floats = (d_logits_ != nullptr)
+                ? (static_cast<uint32_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize)
+                : (static_cast<uint32_t>(kMaxPrefillBatch) * S::kHcStreamDim);
             if (base_pos + static_cast<int32_t>(batch) <= budget) {
-                // Fast batched causal GQA across all `batch` tokens (TC Split-KV via free d_b_xn_!).
+                // Fast batched causal GQA across all `batch` tokens (TC Split-KV via free d_logits_!).
                 if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
                                                              d_b_tmp8192_, d_b_tmp4096_,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                              S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
-                                                             d_b_xn_, branch_split, chunk_split_floats)) {
+                                                             qsa_split_buf, branch_split, chunk_split_floats)) {
                     return false;
                 }
             } else if (batch <= kMaxVerifyWindow) {
@@ -2858,7 +2862,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                              S::kQsaHeadDim, stream_, err,
                                                              d_idx_cells_, budget, kv,
-                                                             d_b_xn_, branch_split, chunk_split_floats)) {
+                                                             qsa_split_buf, branch_split, chunk_split_floats)) {
                     return false;
                 }
             } else {
@@ -2886,7 +2890,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     if (!kernels::qsa_gqa_decode_i8_gated(q_t, nullptr, nullptr, nullptr, nullptr,
                                                           qfull_t, sel_ptr, d_b_tmp4096_ + t * S::kQsaQDim, n_cells,
                                                           S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err, kv,
-                                                          d_b_xn_, chunk_split_floats))
+                                                          qsa_split_buf, chunk_split_floats))
                         return false;
                 }
             }
@@ -4050,7 +4054,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             ++draft_oov_rounds_;
             if (!stopped_on_draft_eos && matched_drafts < n_draft_verify &&
                 bonus_tok >= static_cast<int32_t>(cur_lim) &&
-                bonus_tok < static_cast<int32_t>(DFlash2Drafter::kSpecialBase)) {
+                bonus_tok < static_cast<int32_t>(DFlash2Drafter::kSpecialBase) &&
+                !drafter_->in_supplement(bonus_tok)) {
                 ++draft_oov_rej_;
             }
             if (draft_oov_rounds_ >= 24u) {
@@ -5211,7 +5216,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
     };
     if (check_cancelled()) return false;
 
-    // Auto-select full 248K draft vocab for non-ASCII / multilingual prompts, 32K + dynamic 512-token supplement otherwise!
+    // Auto-select full 248K draft vocab for non-ASCII / multilingual prompts, 40960 + dynamic 1024-token supplement otherwise!
     if (drafter_) {
         uint32_t high_toks = 0;
         for (uint32_t i = 0; i < count; ++i) {
@@ -5223,7 +5228,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         } else if (high_toks >= 48u && high_toks * 10u >= count) {
             drafter_->set_draft_vocab_limit(0u);  // full 248K for genuinely non-ASCII / multilingual prompts
         } else if (pos_ == 0) {
-            drafter_->set_draft_vocab_limit(81920u);
+            drafter_->set_draft_vocab_limit(DFlash2Drafter::kDefaultDraftVocabLimit);
         }
         drafter_->add_supplement_tokens(token_ids, count);
     }

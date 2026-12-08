@@ -1,3 +1,4 @@
+#include "extensa/core/pdl.cuh"
 #include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/gemv.hpp"
 
@@ -3953,6 +3954,7 @@ gemv_nvfp4_tc_batch8_small_kernel(const uint8_t* __restrict__ w_data,
     const uint8_t* s_r1 = g_scales + static_cast<size_t>(r1_s) * num_groups;
 
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ::extensa::pdl_wait();
 
     auto run_k64 = [&](uint32_t k0, uint32_t s0_word, uint32_t s1_word) {
         const uint32_t grp = (k0 >> 4) + c;
@@ -4042,6 +4044,7 @@ gemv_nvfp4_tc_batch8_small_kernel(const uint8_t* __restrict__ w_data,
                     (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1;
         }
     }
+    ::extensa::pdl_trigger();
 }
 
 // Fused NVFP4 (4/6) Gate + Up + SwiGLU TC GEMV (1 <= batch <= 8, 16 rows/block, 4-warp Split-K, coalesced 16B scales):
@@ -4085,6 +4088,7 @@ gemv_nvfp4_tc_gate_up_swiglu_kernel(const uint8_t* __restrict__ g_data,
 
     float dg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float du[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ::extensa::pdl_wait();
 
     auto run_k64 = [&](uint32_t k0, uint32_t gs0_w, uint32_t gs1_w, uint32_t us0_w, uint32_t us1_w) {
         const uint32_t grp = (k0 >> 4) + c;
@@ -4226,6 +4230,7 @@ gemv_nvfp4_tc_gate_up_swiglu_kernel(const uint8_t* __restrict__ g_data,
             }
         }
     }
+    ::extensa::pdl_trigger();
 }
 
 // -----------------------------------------------------------------------------
@@ -4840,6 +4845,7 @@ gemv_q6_tc_batch8_small_kernel(const uint8_t* __restrict__ blocks,
     const auto* blk_r1 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r1_s) * nblk * 800ull);
 
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ::extensa::pdl_wait();
 
     for (uint32_t blk = 0; blk < nblk; ++blk) {
         const Q6Block1024Pod* bp0 = blk_r0 + blk;
@@ -4908,6 +4914,7 @@ gemv_q6_tc_batch8_small_kernel(const uint8_t* __restrict__ blocks,
                     (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1;
         }
     }
+    ::extensa::pdl_trigger();
 }
 
 // CUDA-Graph-safe indirect-row Q6Block1024 Blackwell FP16 TC GEMV (16 gathered rows/block, 4-warp Split-K).
@@ -4923,9 +4930,13 @@ gemv_q6_tc_batch8_gather_kernel(const uint8_t* __restrict__ blocks,
                                 uint32_t max_rows,
                                 uint32_t total_rows,
                                 uint32_t cols) {
+    ::extensa::pdl_wait();
     const uint32_t n_rows = min(max_rows, *n_rows_dev);
     const uint32_t row0 = blockIdx.x * 16u;
-    if (row0 >= n_rows) return;
+    if (row0 >= n_rows) {
+        ::extensa::pdl_trigger();
+        return;
+    }
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -5012,6 +5023,7 @@ gemv_q6_tc_batch8_gather_kernel(const uint8_t* __restrict__ blocks,
                     (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1;
         }
     }
+    ::extensa::pdl_trigger();
 }
 
 // Monotonic uint64 order key for fused lm_head argmax/top-K (bit-exact with ops.cu f32_id_order_key).
@@ -5529,19 +5541,22 @@ bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
             if (!gemv_nvfp4(w, xb, yb, stream, err)) return false;
         } else if (w.rows <= 8192u && w.cols >= 256u) {
             const uint32_t grid = (w.rows + 15u) / 16u;
-            gemv_nvfp4_tc_batch8_small_kernel<<<grid, 128u, 0, cs>>>(
-                w.data, w.group_scales, w.row_scales, xb, yb, b, w.rows, w.cols);
+            if (!::extensa::pdl_launch("gemv_nvfp4_batch", err, gemv_nvfp4_tc_batch8_small_kernel,
+                                       dim3(grid), dim3(128u), 0, cs,
+                                       w.data, w.group_scales, w.row_scales, xb, yb, b, w.rows, w.cols)) {
+                return false;
+            }
         } else {
             const uint32_t grid = (w.rows + 63u) / 64u;
             gemv_nvfp4_tc_batch8_large_kernel<<<grid, 128u, 0, cs>>>(
                 w.data, w.group_scales, w.row_scales, xb, yb, b, w.rows, w.cols);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("gemv_nvfp4_batch launch: ") + cudaGetErrorString(e);
+                return false;
+            }
         }
         off += b;
-    }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        err = std::string("gemv_nvfp4_batch launch: ") + cudaGetErrorString(e);
-        return false;
     }
     return true;
 }
@@ -5569,16 +5584,14 @@ bool gemv_nvfp4_gate_up_swiglu_batch(const Nvfp4Matrix& gate_w,
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
         const float* xb = x_dev + static_cast<size_t>(off) * gate_w.cols;
         float* ob = out_dev + static_cast<size_t>(off) * gate_w.rows;
-        gemv_nvfp4_tc_gate_up_swiglu_kernel<<<grid, 128u, 0, cs>>>(
-            gate_w.data, gate_w.group_scales, gate_w.row_scales,
-            up_w.data, up_w.group_scales, up_w.row_scales,
-            xb, ob, b, gate_w.rows, gate_w.cols);
+        if (!::extensa::pdl_launch("gemv_nvfp4_gate_up_swiglu_batch", err, gemv_nvfp4_tc_gate_up_swiglu_kernel,
+                                   dim3(grid), dim3(128u), 0, cs,
+                                   gate_w.data, gate_w.group_scales, gate_w.row_scales,
+                                   up_w.data, up_w.group_scales, up_w.row_scales,
+                                   xb, ob, b, gate_w.rows, gate_w.cols)) {
+            return false;
+        }
         off += b;
-    }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        err = std::string("gemv_nvfp4_gate_up_swiglu_batch launch: ") + cudaGetErrorString(e);
-        return false;
     }
     return true;
 }
@@ -5626,19 +5639,22 @@ bool gemv_q6_batch(const Q6Matrix& w,
             if (!gemv_q6(w, xb, yb, stream, err)) return false;
         } else if (w.cols >= 1024u) {
             const uint32_t grid = (w.rows + 15u) / 16u;
-            gemv_q6_tc_batch8_small_kernel<<<grid, 128u, 0, cs>>>(
-                w.blocks, w.row_scales, xb, yb, b, w.rows, w.cols);
+            if (!::extensa::pdl_launch("gemv_q6_batch", err, gemv_q6_tc_batch8_small_kernel,
+                                       dim3(grid), dim3(128u), 0, cs,
+                                       w.blocks, w.row_scales, xb, yb, b, w.rows, w.cols)) {
+                return false;
+            }
         } else {
             const uint32_t grid = (w.rows + 63u) / 64u;
             gemv_q6_tc_batch8_large_kernel<<<grid, 128u, 0, cs>>>(
                 w.blocks, w.row_scales, xb, yb, b, w.rows, w.cols);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("gemv_q6_batch launch: ") + cudaGetErrorString(e);
+                return false;
+            }
         }
         off += b;
-    }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        err = std::string("gemv_q6_batch launch: ") + cudaGetErrorString(e);
-        return false;
     }
     return true;
 }
@@ -5664,14 +5680,12 @@ bool gemv_q6_gather_batch(const Q6Matrix& w,
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
         const float* xb = x_dev + static_cast<size_t>(off) * w.cols;
         float* yb = y_dev + static_cast<size_t>(off) * max_rows;
-        gemv_q6_tc_batch8_gather_kernel<<<grid, 128u, 0, cs>>>(
-            w.blocks, w.row_scales, row_ids_dev, n_rows_dev, xb, yb, b, max_rows, w.rows, w.cols);
+        if (!::extensa::pdl_launch("gemv_q6_gather_batch", err, gemv_q6_tc_batch8_gather_kernel,
+                                   dim3(grid), dim3(128u), 0, cs,
+                                   w.blocks, w.row_scales, row_ids_dev, n_rows_dev, xb, yb, b, max_rows, w.rows, w.cols)) {
+            return false;
+        }
         off += b;
-    }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        err = std::string("gemv_q6_gather_batch launch: ") + cudaGetErrorString(e);
-        return false;
     }
     return true;
 }
