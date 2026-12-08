@@ -52,6 +52,8 @@ struct EngineStats {
     uint64_t expert_cache_misses{0};
     uint64_t decode_expert_hits{0};
     uint64_t decode_expert_misses{0};
+    uint64_t decode_pcie_split_experts{0};
+    uint64_t decode_pcie_inplace_promos{0};
     uint64_t ple_ram_hits{0};
     uint64_t ple_ssd_reads{0};
     double ple_io_ms{0.0};
@@ -128,6 +130,16 @@ uint32_t compute_promo_burst_limit(float round_miss_rate,
                                    uint32_t base_burst = 18u,
                                    uint32_t max_burst = 72u);
 
+// Phase 4 selective multi-token PCIe miss-splitting gate for decode verification:
+// Streams a missed expert once over copy_stream_ to Blackwell when routed by >= min_cnt tokens
+// on pinned host memory and a promote-in-place victim slot or staging slot is available.
+inline bool should_pcie_split_decode_miss(uint32_t miss_cnt,
+                                          uint32_t min_cnt,
+                                          bool range_pinned,
+                                          bool has_target_slot) {
+    return (min_cnt > 0u) && (miss_cnt >= min_cnt) && range_pinned && has_target_slot;
+}
+
 class Qwen4Engine {
 public:
     Qwen4Engine() = default;
@@ -136,9 +148,8 @@ public:
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
 
-    // Extra VRAM needed in Qwen4Engine when DFlash2 verification + ReplaySSM deferred commit are enabled
-    // (immutable FP32 GDN verify eliminates the 60 MiB GDN snapshot -> +35 extra target expert slots!).
-    static constexpr uint64_t kDFlashVerifyReserveBytes = 44ull << 20;
+    // Extra VRAM needed in Qwen4Engine when DFlash2 verification + ReplaySSM deferred commit + Phase 4 PCIe staging are enabled
+    static constexpr uint64_t kDFlashVerifyReserveBytes = 51ull << 20;
 
     bool init(Qwen4Weights* weights,
               uint32_t max_ctx,
@@ -392,6 +403,7 @@ private:
     void* ev_combine_done_{nullptr};
     void* ev_promo_wait_{nullptr};
     void* ev_promo_batch_done_{nullptr};
+    void* ev_pcie_dma_done_{nullptr};
     void* ev_commit_fork_{nullptr};
     void* ev_commit_done_{nullptr};
     bool commit_pending_{false};
@@ -400,6 +412,7 @@ private:
     float spec_conf_thresh_{0.18f};
     bool spec_conf_override_{false};
     uint32_t promo_max_burst_{72u};
+    uint32_t decode_pcie_min_cnt_{4u};
     uint64_t round_decode_hits_{0};
     uint64_t round_decode_misses_{0};
     float decode_miss_ema_{0.25f};
@@ -541,6 +554,15 @@ private:
     uint32_t* d_g_unique_cnt_{nullptr};
     uint32_t* d_g_pair_tok_{nullptr};
     float* d_g_pair_w_{nullptr};
+    // Phase 4: Selective decode PCIe miss-splitting staging slots + dedicated 6 KB grouped metadata
+    static constexpr uint32_t kDecodePcieStageSlots = 4u;
+    static constexpr uint32_t kMaxDecodePciePerLayer = 8u;
+    uint8_t* d_decode_pcie_stage_{nullptr};
+    const uint8_t** d_p_unique_slots_{nullptr};
+    uint32_t* d_p_unique_off_{nullptr};
+    uint32_t* d_p_unique_cnt_{nullptr};
+    uint32_t* d_p_pair_tok_{nullptr};
+    float* d_p_pair_w_{nullptr};
     // Stage 5B: Device-side MoE route planner mirror (40 KB, synced only at round boundaries!)
     int32_t* d_expert_to_slot_{nullptr};
     uint32_t* d_num_unique_hits_{nullptr};
@@ -582,6 +604,11 @@ private:
     uint32_t* h_g_unique_cnt_{nullptr};
     uint32_t* h_g_pair_tok_{nullptr};
     float* h_g_pair_w_{nullptr};
+    const uint8_t** h_p_unique_slots_{nullptr};
+    uint32_t* h_p_unique_off_{nullptr};
+    uint32_t* h_p_unique_cnt_{nullptr};
+    uint32_t* h_p_pair_tok_{nullptr};
+    float* h_p_pair_w_{nullptr};
     int32_t* h_verify_argmax_ids_{nullptr};
     kernels::VerifyAcceptResult* h_verify_res_{nullptr};
     int32_t* h_verify_draft_ids_{nullptr};
@@ -646,6 +673,9 @@ private:
     std::vector<uint32_t> promo_queue_;
     std::vector<uint8_t> promo_queued_bit_;
     std::vector<PendingPromo> pending_round_promos_;
+    std::vector<PendingPromo> in_place_round_promos_;
+    int32_t try_claim_inplace_victim(uint32_t layer_idx, float proj_score, float hyst);
+    void publish_in_place_promos();
     bool drain_round_promotions(bool blocking, std::string& err);
     bool flush_round_promotions(std::string& err);
 

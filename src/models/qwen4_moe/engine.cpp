@@ -150,6 +150,7 @@ void Qwen4Engine::release() {
     if (ev_combine_done_) { cuda_event_destroy(ev_combine_done_); ev_combine_done_ = nullptr; }
     if (ev_promo_wait_) { cuda_event_destroy(ev_promo_wait_); ev_promo_wait_ = nullptr; }
     if (ev_promo_batch_done_) { cuda_event_destroy(ev_promo_batch_done_); ev_promo_batch_done_ = nullptr; }
+    if (ev_pcie_dma_done_) { cuda_event_destroy(ev_pcie_dma_done_); ev_pcie_dma_done_ = nullptr; }
     if (ev_commit_fork_) { cuda_event_destroy(ev_commit_fork_); ev_commit_fork_ = nullptr; }
     if (ev_commit_done_) { cuda_event_destroy(ev_commit_done_); ev_commit_done_ = nullptr; }
     if (ev_router_) { cuda_event_destroy(ev_router_); ev_router_ = nullptr; }
@@ -188,6 +189,9 @@ void Qwen4Engine::release() {
     active_expert_slots_ = 0;
     radix_cache_.clear();
     disk_cache_.close();
+    in_place_round_promos_.clear();
+    d_decode_pcie_stage_ = nullptr;
+    d_p_unique_slots_ = nullptr;
     runtime_vram_.release();
     vk_igpu_.release();
     w_ = nullptr;
@@ -219,6 +223,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_event_create(ev_combine_done_, err)) return false;
     if (!cuda_event_create(ev_promo_wait_, err)) return false;
     if (!cuda_event_create(ev_promo_batch_done_, err)) return false;
+    if (!cuda_event_create_disable_timing(ev_pcie_dma_done_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_fork_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_done_, err)) return false;
     commit_pending_ = false;
@@ -261,6 +266,16 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     const uint64_t total_state_bytes = gdn_state_total + small_state_total;
     const uint64_t idx_scores_bytes =
         align_up(static_cast<uint64_t>(kMaxLogitsRows) * (max_blocks + 1024u) * sizeof(float), 256);
+    decode_pcie_min_cnt_ = 4u;
+    if (const char* env_pm = std::getenv("EXTENSA_DECODE_PCIE_MIN_CNT"); env_pm && env_pm[0] != '\0') {
+        const int v = std::atoi(env_pm);
+        if (v >= 0 && v <= static_cast<int>(kMaxVerifyWindow)) {
+            decode_pcie_min_cnt_ = static_cast<uint32_t>(v);
+        }
+    }
+    const uint64_t pcie_stage_bytes = (drafter_ && decode_pcie_min_cnt_ > 0u)
+        ? (align_up(static_cast<uint64_t>(kDecodePcieStageSlots) * S::kExpertSlotBytes, 256) + 6144u)
+        : 0ull;
     // Stage 4 R4 + Stage 6A: Immutable conv/PLE verify replay allows V=16 without 46.6 MiB snapshot blowup,
     // and SAM V=9..16 uses fused argmax so d_logits_ stays capped at kMaxLogitsRows=8 rows!
     const uint64_t verify_extra_bytes = drafter_ ? (
@@ -270,6 +285,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256) +
         2u * align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads * sizeof(float), 256) +
         align_up(static_cast<uint64_t>(kMaxLogitsRows) * S::kVocabSize * sizeof(float), 256) +
+        pcie_stage_bytes +
         (512ull << 10)) : align_up(static_cast<uint64_t>(S::kVocabSize) * sizeof(float), 256);
     // Stage 4 R2+R3+R5: Exact scratch sizing (no permanent 32 MiB d_w_bf16_scratch_, B=16 d_b_* -> ~4.6 MiB used, 6.5 MiB cap)
     const uint64_t scratch_bytes = (6656ull << 10) + idx_scores_bytes + verify_extra_bytes;
@@ -430,6 +446,23 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         d_verify_draft_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(kMaxDraftRows * sizeof(int32_t), 256));
         d_pen_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(16384ull * sizeof(int32_t), 256));
         d_pen_counts_ = static_cast<uint32_t*>(runtime_vram_.alloc(16384ull * sizeof(uint32_t), 256));
+        if (decode_pcie_min_cnt_ > 0u) {
+            d_decode_pcie_stage_ = static_cast<uint8_t*>(
+                runtime_vram_.alloc(static_cast<uint64_t>(kDecodePcieStageSlots) * S::kExpertSlotBytes, 256));
+            auto* d_p_meta = static_cast<uint8_t*>(runtime_vram_.alloc(6144u, 256));
+            d_p_unique_slots_ = reinterpret_cast<const uint8_t**>(d_p_meta);
+            d_p_unique_off_ = reinterpret_cast<uint32_t*>(d_p_meta + 2048u);
+            d_p_unique_cnt_ = reinterpret_cast<uint32_t*>(d_p_meta + 3072u);
+            d_p_pair_tok_ = reinterpret_cast<uint32_t*>(d_p_meta + 4096u);
+            d_p_pair_w_ = reinterpret_cast<float*>(d_p_meta + 5120u);
+        } else {
+            d_decode_pcie_stage_ = nullptr;
+            d_p_unique_slots_ = nullptr;
+            d_p_unique_off_ = nullptr;
+            d_p_unique_cnt_ = nullptr;
+            d_p_pair_tok_ = nullptr;
+            d_p_pair_w_ = nullptr;
+        }
     } else {
         idx_tail_snap_stride_bytes_ = 0;
         d_verify_idx_tail_snaps_.fill(nullptr);
@@ -444,6 +477,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         d_verify_draft_ids_ = nullptr;
         d_pen_ids_ = nullptr;
         d_pen_counts_ = nullptr;
+        d_decode_pcie_stage_ = nullptr;
+        d_p_unique_slots_ = nullptr;
+        d_p_unique_off_ = nullptr;
+        d_p_unique_cnt_ = nullptr;
+        d_p_pair_tok_ = nullptr;
+        d_p_pair_w_ = nullptr;
     }
 
     // Batched chunk/verify scratch (Stage 4 R2+R5: NO permanent 32 MiB d_w_bf16_scratch_; B=16 activations!)
@@ -509,6 +548,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     h_b_emb_ = reinterpret_cast<uint16_t*>(hb + 131072);                                // 128 KB
     h_b_mixed_ = reinterpret_cast<float*>(hb + 262144);                                 // 256 KB
     h_b_cpu_out_ = reinterpret_cast<float*>(hb + 524288);                               // 256 KB
+    // Contiguous 6,144 B Phase 4 PCIe-split metadata block (inside free [786432..1048576) region!)
+    h_p_unique_slots_ = reinterpret_cast<const uint8_t**>(hb + 786432);                 // +0    (2048 B)
+    h_p_unique_off_ = reinterpret_cast<uint32_t*>(hb + 788480);                         // +2048 (1024 B)
+    h_p_unique_cnt_ = reinterpret_cast<uint32_t*>(hb + 789504);                         // +3072 (1024 B)
+    h_p_pair_tok_ = reinterpret_cast<uint32_t*>(hb + 790528);                           // +4096 (1024 B)
+    h_p_pair_w_ = reinterpret_cast<float*>(hb + 791552);                                // +5120 (1024 B)
 
     h_promo_bounce_ = hb + (1ull << 20);
     for (uint32_t p = 0; p < kPromoRing; ++p) {
@@ -550,6 +595,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     promo_queue_.reserve(160);
     promo_queued_bit_.assign(S::kTotalExperts, 0);
     pending_round_promos_.clear();
+    in_place_round_promos_.clear();
+    in_place_round_promos_.reserve(64);
 
     if (w_->expert_cache_slots >= S::kTotalExperts && w_->pinned_experts.host_base() != nullptr) {
         const uint64_t total_exp_bytes = static_cast<uint64_t>(S::kTotalExperts) * S::kExpertSlotBytes;
@@ -992,6 +1039,7 @@ void Qwen4Engine::ngram_rebuild() {
 bool Qwen4Engine::reset(std::string& err) {
     if (!sync_commit_stream(err)) return false;
     if (!flush_deferred_borrowed_slots(err)) return false;
+    if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     pos_ = 0;
     rope_delta_ = 0;
     has_multimodal_history_ = false;
@@ -1501,7 +1549,75 @@ void Qwen4Engine::maybe_rescale_lrfu() {
     }
 }
 
+int32_t Qwen4Engine::try_claim_inplace_victim(uint32_t layer_idx, float proj_score, float hyst) {
+    using S = Qwen4A3BShape;
+    if (free_slot_cursor_ < active_expert_slots_) {
+        return static_cast<int32_t>(free_slot_cursor_++);
+    }
+    if (heap_slot_.empty() || layer_idx == 0u) return -1;
+    if (proj_score < heap_min_score() * hyst) return -1;
+
+    // Scan up to 32 lowest-LRFU resident slots for a slot holding an expert from an earlier layer
+    // (old_layer < layer_idx): guaranteed finished on stream_ before ev_router_ and never read again
+    // by layers [layer_idx..39] in this round even with a frozen GPU expert_to_slot_ map!
+    constexpr size_t kMaxScan = 32u;
+    uint32_t skipped[kMaxScan];
+    size_t n_skipped = 0u;
+    int32_t victim = -1;
+    while (!heap_slot_.empty() && n_skipped < kMaxScan) {
+        const int32_t cand = heap_pop_min();
+        if (cand < 0) break;
+        const int32_t old_gid = slot_to_expert_[cand];
+        if (old_gid < 0) {
+            victim = cand;
+            break;
+        }
+        const float old_sc = expert_lrfu_[old_gid];
+        if (proj_score < old_sc * hyst) {
+            skipped[n_skipped++] = static_cast<uint32_t>(cand);
+            break;  // Heap is min-ordered: remaining resident slots have score >= old_sc.
+        }
+        const uint32_t old_layer = static_cast<uint32_t>(old_gid) / S::kNumExperts;
+        if (old_layer < layer_idx) {
+            victim = cand;
+            break;
+        }
+        skipped[n_skipped++] = static_cast<uint32_t>(cand);
+    }
+    for (size_t i = 0u; i < n_skipped; ++i) {
+        heap_push(skipped[i]);
+    }
+    if (victim >= 0) {
+        const int32_t old_gid = slot_to_expert_[victim];
+        if (old_gid >= 0) expert_to_slot_[old_gid] = -1;
+        slot_to_expert_[victim] = -1;
+        device_expert_map_dirty_ = true;
+    }
+    return victim;
+}
+
+void Qwen4Engine::publish_in_place_promos() {
+    if (in_place_round_promos_.empty()) return;
+    for (const auto& pp : in_place_round_promos_) {
+        promo_queued_bit_[pp.expert_gid] = 0;
+        miss_seen_bit_[pp.expert_gid] = 0;
+        if (pp.vram_slot < active_expert_slots_) {
+            slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
+            expert_to_slot_[pp.expert_gid] = static_cast<int32_t>(pp.vram_slot);
+            heap_push(pp.vram_slot);
+            device_expert_map_dirty_ = true;
+        }
+    }
+    in_place_round_promos_.clear();
+}
+
 bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
+    if (!in_place_round_promos_.empty()) {
+        if (blocking && copy_stream_ != nullptr) {
+            if (!cuda_stream_sync(copy_stream_, err)) return false;
+        }
+        publish_in_place_promos();
+    }
     if (pending_round_promos_.empty()) return true;
     if (blocking) {
         if (!cuda_event_sync(ev_promo_batch_done_, err)) return false;
@@ -1523,6 +1639,9 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
 bool Qwen4Engine::flush_round_promotions(std::string& err) {
     using S = Qwen4A3BShape;
     ++rounds_since_prefill_;
+
+    // Publish any Phase 4 promote-in-place experts already DMA'd into victim VRAM slots during this round!
+    publish_in_place_promos();
 
     // Update round miss rate EMA for miss-spike-aware burst adaptation.
     const uint64_t round_total = round_decode_hits_ + round_decode_misses_;
@@ -2451,72 +2570,162 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         for (uint32_t u = 0; u < num_unique_hits; ++u) total_hit_pairs += hit_cnt[active_hit_exps[u]];
     }
 
-    // 4. Execute ALL unique missed experts on P+E AVX-VNNI CPU pool in parallel with GPU hits!
-    //    LPT-sort misses by descending token count BEFORE CPU launch so multi-token experts start first!
+    // 4. Phase 4 Selective Multi-Token PCIe Miss-Splitting + Promote-in-Place + Concurrent AVX-VNNI CPU!
+    //    LPT-sort misses by descending token count: route high-multiplicity pinned misses (cnt >= threshold)
+    //    ONCE over copy_stream_ to a promote-in-place victim slot or staging buffer on Blackwell, while
+    //    cpu_pool_ crunches cnt < threshold (or unpinned) misses concurrently!
     double layer_cpu_compute_ms = 0.0;
     uint32_t total_miss_pairs_prof = 0;
+    uint8_t tok_has_pcie_miss[kMaxPrefillBatch]{};
+    uint8_t tok_has_cpu_miss[kMaxPrefillBatch]{};
     if (num_unique_misses > 0) {
         if (num_unique_misses > 1u) {
             std::sort(active_miss_exps, active_miss_exps + num_unique_misses, [&](uint32_t a, uint32_t b) {
                 return miss_cnt[a] > miss_cnt[b];
             });
         }
-        const auto t_cpu0 = std::chrono::steady_clock::now();
+
+        const bool can_pcie_split = (verify_mode && !all_vram && decode_pcie_min_cnt_ > 0u &&
+                                     d_decode_pcie_stage_ != nullptr && d_p_unique_slots_ != nullptr &&
+                                     cache_base != nullptr && host_base != nullptr);
+        const bool severe_spike_now =
+            (decode_miss_ema_ >= 0.42f || (rounds_since_prefill_ <= 4u && decode_miss_ema_ >= 0.30f));
+        const float inplace_hyst = severe_spike_now ? 1.02f : 1.05f;
+        const bool gpu_out_zeroed = (use_device_plan || num_unique_hits > 0u);
+
+        uint32_t u_pcie = 0u;
+        uint32_t stage_used = 0u;
+        uint32_t total_pcie_pairs = 0u;
+
         const uint8_t* m_slots[S::kNumExperts];
         uint32_t m_off[S::kNumExperts];
         uint32_t m_cnt[S::kNumExperts];
         uint32_t m_ptok[kMaxPrefillBatch * S::kTopK];
         float m_pw[kMaxPrefillBatch * S::kTopK];
-        uint32_t total_miss_pairs = 0;
+        uint32_t u_cpu_total = 0u;
+        uint32_t total_cpu_pairs = 0u;
+
         for (uint32_t u = 0; u < num_unique_misses; ++u) {
             const uint32_t e = active_miss_exps[u];
             const uint32_t gid = layer_idx * S::kNumExperts + e;
-            m_slots[u] = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-            m_off[u] = total_miss_pairs;
             const uint32_t cnt = miss_cnt[e];
-            m_cnt[u] = cnt;
-            for (uint32_t i = 0; i < cnt; ++i) {
-                m_ptok[total_miss_pairs] = miss_tok[e][i];
-                m_pw[total_miss_pairs] = miss_w[e][i];
-                ++total_miss_pairs;
+            const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+            const uint8_t* src_host = host_base + exp_off;
+            total_miss_pairs_prof += cnt;
+
+            const bool exp_pinned = can_pcie_split && w_->pinned_experts.is_range_fully_pinned(exp_off, S::kExpertSlotBytes);
+            uint8_t* pcie_dst = nullptr;
+            if (can_pcie_split && u_pcie < kMaxDecodePciePerLayer &&
+                should_pcie_split_decode_miss(cnt, decode_pcie_min_cnt_, exp_pinned, /*has_target_slot=*/true)) {
+                // Promote-in-place first: if this multi-token miss qualifies for VRAM promotion, DMA straight into
+                // a race-free victim slot (empty or earlier layer < layer_idx) to eliminate a second PCIe copy!
+                if (n_slots >= S::kTopK && !force_midround && promo_queued_bit_[gid] == 0) {
+                    const float proj_sc =
+                        expert_lrfu_[gid] + static_cast<float>(static_cast<double>(cnt) * lrfu_inv_decay_);
+                    const int32_t victim = try_claim_inplace_victim(layer_idx, proj_sc, inplace_hyst);
+                    if (victim >= 0) {
+                        pcie_dst = cache_base + static_cast<uint64_t>(victim) * S::kExpertSlotBytes;
+                        promo_queued_bit_[gid] = 1;
+                        in_place_round_promos_.push_back(PendingPromo{static_cast<uint32_t>(victim), gid});
+                        ++stats_.decode_pcie_inplace_promos;
+                    }
+                }
+                if (pcie_dst == nullptr && stage_used < kDecodePcieStageSlots) {
+                    pcie_dst = d_decode_pcie_stage_ + static_cast<uint64_t>(stage_used++) * S::kExpertSlotBytes;
+                }
             }
-        }
-        total_miss_pairs_prof = total_miss_pairs;
-        bool igpu_dispatched = false;
-        uint32_t u_igpu = 0u;
-        if (igpu_enabled_ && vk_igpu_.is_ready() && num_unique_misses >= igpu_min_u_ &&
-            batch <= ops::VkIgpuNvfp4::kMaxBatch) {
-            if (igpu_frac_ >= 0.99f) {
-                u_igpu = std::min<uint32_t>(num_unique_misses, ops::VkIgpuNvfp4::kMaxUnique);
+
+            if (pcie_dst != nullptr) {
+                if (!w_->pinned_experts.copy_h2d_async(pcie_dst, exp_off, S::kExpertSlotBytes, copy_stream_, err)) return false;
+                h_p_unique_slots_[u_pcie] = pcie_dst;
+                h_p_unique_off_[u_pcie] = total_pcie_pairs;
+                h_p_unique_cnt_[u_pcie] = cnt;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const uint32_t tok = miss_tok[e][i];
+                    h_p_pair_tok_[total_pcie_pairs] = tok;
+                    h_p_pair_w_[total_pcie_pairs] = miss_w[e][i];
+                    tok_has_pcie_miss[tok] = 1u;
+                    ++total_pcie_pairs;
+                }
+                ++u_pcie;
+                ++stats_.decode_pcie_split_experts;
             } else {
-                u_igpu = std::clamp<uint32_t>(
-                    static_cast<uint32_t>(std::lround(static_cast<float>(num_unique_misses) * igpu_frac_)),
-                    1u, std::min<uint32_t>(num_unique_misses - 1u, ops::VkIgpuNvfp4::kMaxUnique));
+                m_slots[u_cpu_total] = src_host;
+                m_off[u_cpu_total] = total_cpu_pairs;
+                m_cnt[u_cpu_total] = cnt;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const uint32_t tok = miss_tok[e][i];
+                    m_ptok[total_cpu_pairs] = tok;
+                    m_pw[total_cpu_pairs] = miss_w[e][i];
+                    tok_has_cpu_miss[tok] = 1u;
+                    ++total_cpu_pairs;
+                }
+                ++u_cpu_total;
             }
-            igpu_dispatched = vk_igpu_.submit_grouped_misses(
-                m_slots, m_off, m_cnt, u_igpu, m_ptok, m_pw, h_b_mixed_, batch);
-            if (!igpu_dispatched) u_igpu = 0u;
         }
-        const uint32_t u_cpu = num_unique_misses - u_igpu;
-        if (u_cpu > 0u) {
-            cpu_pool_.run_grouped_misses(m_slots + u_igpu, m_off + u_igpu, m_cnt + u_igpu, u_cpu, m_ptok, m_pw,
-                                         h_b_mixed_, h_b_cpu_out_, batch, S::kHiddenSize, S::kMoeInter,
-                                         S::kGateDataOff, S::kGateScaleOff,
-                                         S::kUpDataOff, S::kUpScaleOff,
-                                         S::kDownDataOff, S::kDownScaleOff,
-                                         S::kMetaOff,
-                                         join_prof ? &stats_.cpu_prof : nullptr);
+
+        // Launch PCIe-split GPU misses IMMEDIATELY on stream_ (overlaps copy_stream_ DMA & Blackwell compute with cpu_pool_!)
+        if (u_pcie > 0u) {
+            if (!cuda_event_record(ev_pcie_dma_done_, copy_stream_, err)) return false;
+            if (!cuda_copy_h2d_async(d_p_unique_slots_, h_p_unique_slots_, 6144u, stream_, err)) return false;
+            if (!cuda_stream_wait_event(stream_, ev_pcie_dma_done_, err)) return false;
+            if (!ops::nvfp4_experts_batch_grouped(d_p_unique_slots_, d_p_unique_off_, d_p_unique_cnt_, u_pcie,
+                                                  d_p_pair_tok_, d_p_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                                                  batch, S::kHiddenSize, S::kMoeInter,
+                                                  S::kGateDataOff, S::kGateScaleOff,
+                                                  S::kUpDataOff, S::kUpScaleOff,
+                                                  S::kDownDataOff, S::kDownScaleOff,
+                                                  S::kMetaOff, stream_, err, /*zero_out=*/!gpu_out_zeroed,
+                                                  /*x_f16_dev=*/d_x_bf16_scratch_,
+                                                  /*x_f16_ready=*/true)) {
+                return false;
+            }
+            if (join_prof) {
+                if (!cuda_event_record(ev_gpu_done_, stream_, err)) return false;
+            }
         }
-        if (igpu_dispatched) {
-            vk_igpu_.wait_and_accum(h_b_cpu_out_, batch, S::kHiddenSize, /*overwrite=*/(u_cpu == 0u));
-        }
-        const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
-        layer_cpu_compute_ms = cpu_ms;
-        stats_.miss_h2d_ms += cpu_ms;
-        if (join_prof) {
+
+        // Concurrently compute remaining cnt < threshold (or unpinned) misses on AVX-VNNI CPU pool!
+        if (u_cpu_total > 0u) {
+            const auto t_cpu0 = std::chrono::steady_clock::now();
+            bool igpu_dispatched = false;
+            uint32_t u_igpu = 0u;
+            if (igpu_enabled_ && vk_igpu_.is_ready() && u_cpu_total >= igpu_min_u_ &&
+                batch <= ops::VkIgpuNvfp4::kMaxBatch) {
+                if (igpu_frac_ >= 0.99f) {
+                    u_igpu = std::min<uint32_t>(u_cpu_total, ops::VkIgpuNvfp4::kMaxUnique);
+                } else {
+                    u_igpu = std::clamp<uint32_t>(
+                        static_cast<uint32_t>(std::lround(static_cast<float>(u_cpu_total) * igpu_frac_)),
+                        1u, std::min<uint32_t>(u_cpu_total - 1u, ops::VkIgpuNvfp4::kMaxUnique));
+                }
+                igpu_dispatched = vk_igpu_.submit_grouped_misses(
+                    m_slots, m_off, m_cnt, u_igpu, m_ptok, m_pw, h_b_mixed_, batch);
+                if (!igpu_dispatched) u_igpu = 0u;
+            }
+            const uint32_t u_cpu = u_cpu_total - u_igpu;
+            if (u_cpu > 0u) {
+                cpu_pool_.run_grouped_misses(m_slots + u_igpu, m_off + u_igpu, m_cnt + u_igpu, u_cpu, m_ptok, m_pw,
+                                             h_b_mixed_, h_b_cpu_out_, batch, S::kHiddenSize, S::kMoeInter,
+                                             S::kGateDataOff, S::kGateScaleOff,
+                                             S::kUpDataOff, S::kUpScaleOff,
+                                             S::kDownDataOff, S::kDownScaleOff,
+                                             S::kMetaOff,
+                                             join_prof ? &stats_.cpu_prof : nullptr);
+            }
+            if (igpu_dispatched) {
+                vk_igpu_.wait_and_accum(h_b_cpu_out_, batch, S::kHiddenSize, /*overwrite=*/(u_cpu == 0u));
+            }
+            const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
+            layer_cpu_compute_ms = cpu_ms;
+            stats_.miss_h2d_ms += cpu_ms;
+            if (join_prof) {
+                if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
+            }
+            if (!cuda_copy_h2d_async(d_b_tmp8192_, h_b_cpu_out_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
+        } else if (join_prof) {
             if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
         }
-        if (!cuda_copy_h2d_async(d_b_tmp8192_, h_b_cpu_out_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
     } else {
         if (join_prof) {
             if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
@@ -2544,12 +2753,13 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         }
     }
 
-    // 5. Fuse GPU hits + CPU misses + gated shared expert for ALL tokens in ONE launch!
+    // 5. Fuse GPU hits + PCIe-split GPU misses + CPU misses + gated shared expert for ALL tokens in ONE launch!
+    (void) tok_has_miss;
     uint32_t has_gpu_mask = 0u;
     uint32_t has_cpu_mask = 0u;
     for (uint32_t t = 0; t < batch; ++t) {
-        if (tok_n_hit[t] > 0) has_gpu_mask |= (1u << t);
-        if (tok_has_miss[t]) has_cpu_mask |= (1u << t);
+        if (tok_n_hit[t] > 0 || tok_has_pcie_miss[t] != 0u) has_gpu_mask |= (1u << t);
+        if (tok_has_cpu_miss[t] != 0u) has_cpu_mask |= (1u << t);
     }
     if (!kernels::add_gated_shared_batch(d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
                                          has_cpu_mask ? d_b_tmp8192_ : nullptr,
@@ -2642,6 +2852,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             for (uint32_t mi = 0; mi < num_unique_misses && promoted_this_layer < max_promo; ++mi) {
                 const uint32_t e = active_miss_exps[mi];
                 const uint32_t gid = layer_idx * S::kNumExperts + e;
+                if (promo_queued_bit_[gid] != 0) continue;
                 if (cache_full && miss_cnt[e] < 2u) {
                     if (miss_seen_bit_[gid] == 0) {
                         miss_seen_bit_[gid] = 1;

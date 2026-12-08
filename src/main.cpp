@@ -621,14 +621,16 @@ int cmd_generate_qwen4(const std::string& model_dir,
                                    std::max<uint64_t>(1, ds.decode_expert_hits + ds.decode_expert_misses);
         std::fprintf(stderr,
                      "[dflash2 ms/round] draft=%.2f verify=%.2f rollback=%.2f commit=%.2f total=%.2f\n"
-                     "[verify  ms/round] hc=%.2f gdn=%.2f qsa=%.2f moe_all=%.2f lm_head=%.2f ple_gpu=%.2f miss_cpu=%.2f decode_hit=%.1f%%\n",
+                     "[verify  ms/round] hc=%.2f gdn=%.2f qsa=%.2f moe_all=%.2f lm_head=%.2f ple_gpu=%.2f miss_cpu=%.2f decode_hit=%.1f%% pcie_split=%.1f/r inplace=%.1f/r\n",
                      ds.prof_dflash_draft_ms / nr, ds.prof_dflash_verify_ms / nr,
                      ds.prof_dflash_rollback_ms / nr, ds.prof_dflash_commit_ms / nr,
                      (ds.prof_dflash_draft_ms + ds.prof_dflash_verify_ms +
                       ds.prof_dflash_rollback_ms + ds.prof_dflash_commit_ms) / nr,
                      ds.prof_hc_ms / nr, ds.prof_gdn_ms / nr, ds.prof_qsa_ms / nr,
                      ds.prof_moe_gpu_ms / nr, ds.prof_lm_head_ms / nr, ds.prof_ple_gpu_ms / nr,
-                     ds.miss_h2d_ms / nr, dec_hit_pct);
+                     ds.miss_h2d_ms / nr, dec_hit_pct,
+                     static_cast<double>(ds.decode_pcie_split_experts) / nr,
+                     static_cast<double>(ds.decode_pcie_inplace_promos) / nr);
         double join_bubble = 0.0, join_excess = 0.0, join_arm = 0.0, join_mcompute = 0.0;
         uint64_t join_uhits = 0, join_umiss = 0;
         for (const auto& lj : ds.layer_join) {

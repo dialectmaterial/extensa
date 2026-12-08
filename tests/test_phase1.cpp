@@ -8627,6 +8627,354 @@ void test_phase3_decode_spec_promo_and_partial_pin() {
         std::printf("[PASS] phase3_partial_thp_pin_arena (16/32 MiB in 2 slabs, cross-slab & pinned|tail DMA verified)\n");
     }
 }
+
+void test_phase4_decode_pcie_split_and_inplace_promo() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using S = Qwen4A3BShape;
+
+    // 1. Policy gate unit checks
+    {
+        EXTENSA_ASSERT(should_pcie_split_decode_miss(4u, 4u, true, true));
+        EXTENSA_ASSERT(should_pcie_split_decode_miss(8u, 4u, true, true));
+        EXTENSA_ASSERT(!should_pcie_split_decode_miss(3u, 4u, true, true));
+        EXTENSA_ASSERT(!should_pcie_split_decode_miss(6u, 0u, true, true));   // min_cnt=0 disables
+        EXTENSA_ASSERT(!should_pcie_split_decode_miss(6u, 4u, false, true));  // unpinned rejected
+        EXTENSA_ASSERT(!should_pcie_split_decode_miss(6u, 4u, true, false));  // no target slot
+    }
+
+    // 2. Live GPU + CPU hybrid decode PCIe miss-splitting & promote-in-place parity test
+    std::string err;
+    constexpr uint32_t kNumExp = 12u;
+    constexpr uint32_t kB = 8u;
+    const uint64_t arena_bytes = align_up(static_cast<uint64_t>(kNumExp) * S::kExpertSlotBytes, 2ull << 20);
+    PinnedArena host_exp;
+    EXTENSA_ASSERT_MSG(host_exp.init(arena_bytes, /*gpu_mapped=*/true, err, /*ram_headroom_bytes=*/(256ull << 20)),
+                       err.c_str());
+    EXTENSA_ASSERT(host_exp.is_range_fully_pinned(0ull, static_cast<uint64_t>(kNumExp) * S::kExpertSlotBytes));
+
+    std::mt19937 rng(4044);
+    uint8_t* h_exp_base = host_exp.host_base();
+    for (uint32_t e = 0u; e < kNumExp; ++e) {
+        uint8_t* ep = h_exp_base + static_cast<uint64_t>(e) * S::kExpertSlotBytes;
+        for (uint64_t i = 0; i < S::kMetaOff; i += 4u) {
+            uint32_t v = rng();
+            std::memcpy(ep + i, &v, 4u);
+        }
+        auto fix_sc = [&](uint64_t off, uint64_t sz) {
+            for (uint64_t i = 0; i < sz; ++i) ep[off + i] = static_cast<uint8_t>(0x24 + (ep[off + i] & 0x17));
+        };
+        fix_sc(S::kGateScaleOff, S::kGateScaleBytes);
+        fix_sc(S::kUpScaleOff, S::kUpScaleBytes);
+        fix_sc(S::kDownScaleOff, S::kDownScaleBytes);
+        float meta[6] = {1.0f, 0.02f, 1.0f, 0.02f, 1.0f, 0.02f};
+        std::memcpy(ep + S::kMetaOff, meta, sizeof(meta));
+    }
+
+    std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+    std::vector<float> h_x(kB * S::kHiddenSize);
+    std::vector<float> h_shared(kB * S::kHiddenSize);
+    std::vector<float> h_sg(kB);
+    for (float& v : h_x) v = ud(rng);
+    for (float& v : h_shared) v = ud(rng) * 0.25f;
+    for (float& v : h_sg) v = ud(rng);
+
+    // Layout:
+    //   Experts 0, 1: VRAM hits (resident in vram slots 0, 1)
+    //   Experts 2, 3: cnt >= 4 misses -> PCIe-split & promote-in-place into victim slots 2, 3!
+    //   Expert  4:    cnt >= 4 miss   -> PCIe-split into staging slot 0!
+    //   Experts 5..11: cnt < 4 misses -> computed concurrently on CpuNvfp4Pool!
+    VramArena vram;
+    EXTENSA_ASSERT_MSG(vram.init(32ull << 20, err), err.c_str());
+    auto* d_cache = static_cast<uint8_t*>(vram.alloc(4ull * S::kExpertSlotBytes, 256));
+    auto* d_stage = static_cast<uint8_t*>(vram.alloc(2ull * S::kExpertSlotBytes, 256));
+    auto* d_x = static_cast<float*>(vram.alloc(kB * S::kHiddenSize * sizeof(float), 256));
+    auto* d_x_f16 = static_cast<uint16_t*>(vram.alloc(kB * S::kHiddenSize * sizeof(uint16_t), 256));
+    auto* d_shared = static_cast<float*>(vram.alloc(kB * S::kHiddenSize * sizeof(float), 256));
+    auto* d_sg = static_cast<float*>(vram.alloc(kB * sizeof(float), 256));
+    auto* d_inter = static_cast<float*>(vram.alloc(kB * S::kTopK * S::kMoeInter * sizeof(float), 256));
+    auto* d_out_ref = static_cast<float*>(vram.alloc(kB * S::kHiddenSize * sizeof(float), 256));
+    auto* d_out_hyb = static_cast<float*>(vram.alloc(kB * S::kHiddenSize * sizeof(float), 256));
+    auto* d_out_pcie_only = static_cast<float*>(vram.alloc(kB * S::kHiddenSize * sizeof(float), 256));
+    auto* d_cpu_out = static_cast<float*>(vram.alloc(kB * S::kHiddenSize * sizeof(float), 256));
+    auto* d_meta_hit = static_cast<uint8_t*>(vram.alloc(6144u, 256));
+    auto* d_meta_pcie = static_cast<uint8_t*>(vram.alloc(6144u, 256));
+
+    // Pre-populate VRAM cache slots 0 & 1 with hit experts 0 & 1
+    EXTENSA_ASSERT_MSG(host_exp.copy_h2d(d_cache, 0ull, 2ull * S::kExpertSlotBytes, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * sizeof(float), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_shared, h_shared.data(), h_shared.size() * sizeof(float), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_sg, h_sg.data(), h_sg.size() * sizeof(float), err), err.c_str());
+
+    // Build routing assignments: hits (0,1), multi-token misses (2:cnt=6, 3:cnt=5, 4:cnt=4), low-count misses (5..11:cnt=2)
+    struct RouteSpec { uint32_t exp; std::vector<uint32_t> toks; std::vector<float> ws; };
+    std::vector<RouteSpec> specs = {
+        {0u, {0, 1, 2, 3, 4}, {0.20f, 0.15f, 0.18f, 0.12f, 0.22f}},
+        {1u, {2, 3, 5, 6}, {0.14f, 0.19f, 0.25f, 0.11f}},
+        {2u, {0, 1, 2, 3, 4, 5}, {0.16f, 0.12f, 0.18f, 0.15f, 0.10f, 0.21f}},
+        {3u, {1, 2, 4, 6, 7}, {0.13f, 0.17f, 0.19f, 0.14f, 0.23f}},
+        {4u, {0, 3, 5, 7}, {0.11f, 0.22f, 0.16f, 0.18f}},
+        {5u, {0, 4}, {0.15f, 0.12f}},
+        {6u, {1, 5}, {0.17f, 0.14f}},
+        {7u, {2, 6}, {0.19f, 0.13f}},
+        {8u, {3, 7}, {0.11f, 0.20f}},
+        {9u, {0, 6}, {0.14f, 0.16f}},
+        {10u, {1, 7}, {0.12f, 0.18f}},
+        {11u, {2, 5}, {0.15f, 0.11f}},
+    };
+
+    ops::CpuNvfp4Pool cpu;
+    cpu.init(8);
+
+    // Pack helper for grouped GPU metadata (matches Qwen4Engine contiguous 6,144 B layout)
+    auto upload_meta = [&](uint8_t* d_meta, const std::vector<const uint8_t*>& slots,
+                           const std::vector<uint32_t>& offs, const std::vector<uint32_t>& cnts,
+                           const std::vector<uint32_t>& ptoks, const std::vector<float>& pws, void* st) {
+        std::vector<uint8_t> buf(6144u, 0u);
+        std::memcpy(buf.data() + 0u, slots.data(), slots.size() * sizeof(const uint8_t*));
+        std::memcpy(buf.data() + 2048u, offs.data(), offs.size() * sizeof(uint32_t));
+        std::memcpy(buf.data() + 3072u, cnts.data(), cnts.size() * sizeof(uint32_t));
+        std::memcpy(buf.data() + 4096u, ptoks.data(), ptoks.size() * sizeof(uint32_t));
+        std::memcpy(buf.data() + 5120u, pws.data(), pws.size() * sizeof(float));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_meta, buf.data(), 6144u, st, err), err.c_str());
+    };
+
+    void* st_comp = nullptr;
+    void* st_copy = nullptr;
+    void* ev_dma = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(st_comp, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_stream_create(st_copy, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_event_create_disable_timing(ev_dma, err), err.c_str());
+
+    // Reference: hits (0,1) on GPU + ALL misses (2..11) on CPU
+    std::vector<const uint8_t*> hit_slots;
+    std::vector<uint32_t> hit_off, hit_cnt, hit_ptok;
+    std::vector<float> hit_pw;
+    uint32_t hit_mask = 0u;
+    for (size_t idx = 0; idx < 2u; ++idx) {
+        const auto& sp = specs[idx];
+        hit_slots.push_back(d_cache + static_cast<uint64_t>(sp.exp) * S::kExpertSlotBytes);
+        hit_off.push_back(static_cast<uint32_t>(hit_ptok.size()));
+        hit_cnt.push_back(static_cast<uint32_t>(sp.toks.size()));
+        for (size_t i = 0; i < sp.toks.size(); ++i) {
+            hit_ptok.push_back(sp.toks[i]);
+            hit_pw.push_back(sp.ws[i]);
+            hit_mask |= (1u << sp.toks[i]);
+        }
+    }
+    upload_meta(d_meta_hit, hit_slots, hit_off, hit_cnt, hit_ptok, hit_pw, st_comp);
+    EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                           reinterpret_cast<const uint8_t* const*>(d_meta_hit),
+                           reinterpret_cast<const uint32_t*>(d_meta_hit + 2048u),
+                           reinterpret_cast<const uint32_t*>(d_meta_hit + 3072u),
+                           2u,
+                           reinterpret_cast<const uint32_t*>(d_meta_hit + 4096u),
+                           reinterpret_cast<const float*>(d_meta_hit + 5120u),
+                           d_x, d_inter, d_out_ref, kB, S::kHiddenSize, S::kMoeInter,
+                           S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                           S::kDownDataOff, S::kDownScaleOff, S::kMetaOff, st_comp, err,
+                           /*zero_out=*/true, d_x_f16, /*x_f16_ready=*/false),
+                       err.c_str());
+
+    std::vector<const uint8_t*> ref_m_slots;
+    std::vector<uint32_t> ref_m_off, ref_m_cnt, ref_m_ptok;
+    std::vector<float> ref_m_pw;
+    uint32_t ref_cpu_mask = 0u;
+    for (size_t idx = 2u; idx < specs.size(); ++idx) {
+        const auto& sp = specs[idx];
+        ref_m_slots.push_back(h_exp_base + static_cast<uint64_t>(sp.exp) * S::kExpertSlotBytes);
+        ref_m_off.push_back(static_cast<uint32_t>(ref_m_ptok.size()));
+        ref_m_cnt.push_back(static_cast<uint32_t>(sp.toks.size()));
+        for (size_t i = 0; i < sp.toks.size(); ++i) {
+            ref_m_ptok.push_back(sp.toks[i]);
+            ref_m_pw.push_back(sp.ws[i]);
+            ref_cpu_mask |= (1u << sp.toks[i]);
+        }
+    }
+    std::vector<float> h_cpu_ref(kB * S::kHiddenSize, 0.0f);
+    cpu.run_grouped_misses(ref_m_slots.data(), ref_m_off.data(), ref_m_cnt.data(),
+                           static_cast<uint32_t>(ref_m_slots.size()), ref_m_ptok.data(), ref_m_pw.data(),
+                           h_x.data(), h_cpu_ref.data(), kB, S::kHiddenSize, S::kMoeInter,
+                           S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                           S::kDownDataOff, S::kDownScaleOff, S::kMetaOff);
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_cpu_out, h_cpu_ref.data(), h_cpu_ref.size() * sizeof(float), st_comp, err),
+                       err.c_str());
+    EXTENSA_ASSERT_MSG(kernels::add_gated_shared_batch(d_out_ref, d_shared, d_sg, d_cpu_out,
+                                                       hit_mask, ref_cpu_mask, S::kHiddenSize, kB, st_comp, err),
+                       err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(st_comp, err), err.c_str());
+
+    // Phase 4 Hybrid Split: hits (0,1) on GPU + PCIe-split (2,3 promote-in-place -> cache[2,3]; 4 -> stage[0]) + CPU (5..11)!
+    EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                           reinterpret_cast<const uint8_t* const*>(d_meta_hit),
+                           reinterpret_cast<const uint32_t*>(d_meta_hit + 2048u),
+                           reinterpret_cast<const uint32_t*>(d_meta_hit + 3072u),
+                           2u,
+                           reinterpret_cast<const uint32_t*>(d_meta_hit + 4096u),
+                           reinterpret_cast<const float*>(d_meta_hit + 5120u),
+                           d_x, d_inter, d_out_hyb, kB, S::kHiddenSize, S::kMoeInter,
+                           S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                           S::kDownDataOff, S::kDownScaleOff, S::kMetaOff, st_comp, err,
+                           /*zero_out=*/true, d_x_f16, /*x_f16_ready=*/true),
+                       err.c_str());
+
+    uint8_t* pcie_dsts[3] = {
+        d_cache + 2ull * S::kExpertSlotBytes,  // promote-in-place victim slot 2
+        d_cache + 3ull * S::kExpertSlotBytes,  // promote-in-place victim slot 3
+        d_stage + 0ull * S::kExpertSlotBytes,  // staging slot 0
+    };
+    std::vector<const uint8_t*> pcie_slots;
+    std::vector<uint32_t> pcie_off, pcie_cnt, pcie_ptok;
+    std::vector<float> pcie_pw;
+    uint32_t hyb_gpu_mask = hit_mask;
+    for (uint32_t j = 0u; j < 3u; ++j) {
+        const auto& sp = specs[2u + j];
+        EXTENSA_ASSERT_MSG(host_exp.copy_h2d_async(pcie_dsts[j], static_cast<uint64_t>(sp.exp) * S::kExpertSlotBytes,
+                                                   S::kExpertSlotBytes, st_copy, err),
+                           err.c_str());
+        pcie_slots.push_back(pcie_dsts[j]);
+        pcie_off.push_back(static_cast<uint32_t>(pcie_ptok.size()));
+        pcie_cnt.push_back(static_cast<uint32_t>(sp.toks.size()));
+        for (size_t i = 0; i < sp.toks.size(); ++i) {
+            pcie_ptok.push_back(sp.toks[i]);
+            pcie_pw.push_back(sp.ws[i]);
+            hyb_gpu_mask |= (1u << sp.toks[i]);
+        }
+    }
+    EXTENSA_ASSERT_MSG(cuda_event_record(ev_dma, st_copy, err), err.c_str());
+    upload_meta(d_meta_pcie, pcie_slots, pcie_off, pcie_cnt, pcie_ptok, pcie_pw, st_comp);
+    EXTENSA_ASSERT_MSG(cuda_stream_wait_event(st_comp, ev_dma, err), err.c_str());
+    EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                           reinterpret_cast<const uint8_t* const*>(d_meta_pcie),
+                           reinterpret_cast<const uint32_t*>(d_meta_pcie + 2048u),
+                           reinterpret_cast<const uint32_t*>(d_meta_pcie + 3072u),
+                           3u,
+                           reinterpret_cast<const uint32_t*>(d_meta_pcie + 4096u),
+                           reinterpret_cast<const float*>(d_meta_pcie + 5120u),
+                           d_x, d_inter, d_out_hyb, kB, S::kHiddenSize, S::kMoeInter,
+                           S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                           S::kDownDataOff, S::kDownScaleOff, S::kMetaOff, st_comp, err,
+                           /*zero_out=*/false, d_x_f16, /*x_f16_ready=*/true),
+                       err.c_str());
+
+    // Concurrently run cnt < 4 misses (5..11) on CPU
+    std::vector<const uint8_t*> hyb_c_slots;
+    std::vector<uint32_t> hyb_c_off, hyb_c_cnt, hyb_c_ptok;
+    std::vector<float> hyb_c_pw;
+    uint32_t hyb_cpu_mask = 0u;
+    for (size_t idx = 5u; idx < specs.size(); ++idx) {
+        const auto& sp = specs[idx];
+        hyb_c_slots.push_back(h_exp_base + static_cast<uint64_t>(sp.exp) * S::kExpertSlotBytes);
+        hyb_c_off.push_back(static_cast<uint32_t>(hyb_c_ptok.size()));
+        hyb_c_cnt.push_back(static_cast<uint32_t>(sp.toks.size()));
+        for (size_t i = 0; i < sp.toks.size(); ++i) {
+            hyb_c_ptok.push_back(sp.toks[i]);
+            hyb_c_pw.push_back(sp.ws[i]);
+            hyb_cpu_mask |= (1u << sp.toks[i]);
+        }
+    }
+    std::vector<float> h_cpu_hyb(kB * S::kHiddenSize, 0.0f);
+    cpu.run_grouped_misses(hyb_c_slots.data(), hyb_c_off.data(), hyb_c_cnt.data(),
+                           static_cast<uint32_t>(hyb_c_slots.size()), hyb_c_ptok.data(), hyb_c_pw.data(),
+                           h_x.data(), h_cpu_hyb.data(), kB, S::kHiddenSize, S::kMoeInter,
+                           S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                           S::kDownDataOff, S::kDownScaleOff, S::kMetaOff);
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_cpu_out, h_cpu_hyb.data(), h_cpu_hyb.size() * sizeof(float), st_comp, err),
+                       err.c_str());
+    EXTENSA_ASSERT_MSG(kernels::add_gated_shared_batch(d_out_hyb, d_shared, d_sg, d_cpu_out,
+                                                       hyb_gpu_mask, hyb_cpu_mask, S::kHiddenSize, kB, st_comp, err),
+                       err.c_str());
+
+    // Also test 0-hit, 100%-PCIe-split path (zero_out=true, has_cpu_mask=0) vs GPU FP32-act reference & CPU Bias-12!
+    auto* d_out_pcie_gpu_ref = static_cast<float*>(vram.alloc(kB * S::kHiddenSize * sizeof(float), 256));
+    EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                           reinterpret_cast<const uint8_t* const*>(d_meta_pcie),
+                           reinterpret_cast<const uint32_t*>(d_meta_pcie + 2048u),
+                           reinterpret_cast<const uint32_t*>(d_meta_pcie + 3072u),
+                           3u,
+                           reinterpret_cast<const uint32_t*>(d_meta_pcie + 4096u),
+                           reinterpret_cast<const float*>(d_meta_pcie + 5120u),
+                           d_x, d_inter, d_out_pcie_only, kB, S::kHiddenSize, S::kMoeInter,
+                           S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                           S::kDownDataOff, S::kDownScaleOff, S::kMetaOff, st_comp, err,
+                           /*zero_out=*/true, d_x_f16, /*x_f16_ready=*/true),
+                       err.c_str());
+    EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                           reinterpret_cast<const uint8_t* const*>(d_meta_pcie),
+                           reinterpret_cast<const uint32_t*>(d_meta_pcie + 2048u),
+                           reinterpret_cast<const uint32_t*>(d_meta_pcie + 3072u),
+                           3u,
+                           reinterpret_cast<const uint32_t*>(d_meta_pcie + 4096u),
+                           reinterpret_cast<const float*>(d_meta_pcie + 5120u),
+                           d_x, d_inter, d_out_pcie_gpu_ref, kB, S::kHiddenSize, S::kMoeInter,
+                           S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                           S::kDownDataOff, S::kDownScaleOff, S::kMetaOff, st_comp, err,
+                           /*zero_out=*/true, /*x_f16_dev=*/nullptr, /*x_f16_ready=*/false),
+                       err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(st_comp, err), err.c_str());
+
+    std::vector<float> y_ref(kB * S::kHiddenSize), y_hyb(kB * S::kHiddenSize);
+    std::vector<float> y_pcie_only(kB * S::kHiddenSize), y_pcie_gpu_ref(kB * S::kHiddenSize);
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(y_ref.data(), d_out_ref, y_ref.size() * sizeof(float), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(y_hyb.data(), d_out_hyb, y_hyb.size() * sizeof(float), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(y_pcie_only.data(), d_out_pcie_only, y_pcie_only.size() * sizeof(float), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(y_pcie_gpu_ref.data(), d_out_pcie_gpu_ref, y_pcie_gpu_ref.size() * sizeof(float), err),
+                       err.c_str());
+
+    auto rel_l2 = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+            num += d * d;
+            den += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        }
+        return std::sqrt(num / std::max(den, 1e-12));
+    };
+    const double r_hyb = rel_l2(y_hyb, y_ref);
+    EXTENSA_ASSERT(r_hyb < 0.02);
+    const double r_pcie_gpu = rel_l2(y_pcie_only, y_pcie_gpu_ref);
+    EXTENSA_ASSERT(r_pcie_gpu < 0.001);
+
+    std::vector<const uint8_t*> p_cpu_slots;
+    std::vector<uint32_t> p_cpu_off, p_cpu_cnt, p_cpu_ptok;
+    std::vector<float> p_cpu_pw;
+    for (uint32_t j = 0u; j < 3u; ++j) {
+        const auto& sp = specs[2u + j];
+        p_cpu_slots.push_back(h_exp_base + static_cast<uint64_t>(sp.exp) * S::kExpertSlotBytes);
+        p_cpu_off.push_back(static_cast<uint32_t>(p_cpu_ptok.size()));
+        p_cpu_cnt.push_back(static_cast<uint32_t>(sp.toks.size()));
+        for (size_t i = 0; i < sp.toks.size(); ++i) {
+            p_cpu_ptok.push_back(sp.toks[i]);
+            p_cpu_pw.push_back(sp.ws[i]);
+        }
+    }
+    std::vector<float> y_pcie_cpu_ref(kB * S::kHiddenSize, 0.0f);
+    cpu.run_grouped_misses(p_cpu_slots.data(), p_cpu_off.data(), p_cpu_cnt.data(), 3u,
+                           p_cpu_ptok.data(), p_cpu_pw.data(), h_x.data(), y_pcie_cpu_ref.data(),
+                           kB, S::kHiddenSize, S::kMoeInter,
+                           S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                           S::kDownDataOff, S::kDownScaleOff, S::kMetaOff);
+    const double r_pcie_cpu = rel_l2(y_pcie_only, y_pcie_cpu_ref);
+    EXTENSA_ASSERT(r_pcie_cpu < 0.035);
+
+    // Verify promote-in-place slots 2 & 3 hold byte-exact copies of experts 2 & 3 (zero second PCIe copy!)
+    std::vector<uint8_t> rb_slot(S::kExpertSlotBytes);
+    for (uint32_t j = 0u; j < 2u; ++j) {
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(rb_slot.data(), d_cache + static_cast<uint64_t>(2u + j) * S::kExpertSlotBytes,
+                                         S::kExpertSlotBytes, err),
+                           err.c_str());
+        EXTENSA_ASSERT(std::memcmp(rb_slot.data(),
+                                   h_exp_base + static_cast<uint64_t>(2u + j) * S::kExpertSlotBytes,
+                                   S::kExpertSlotBytes) == 0);
+    }
+
+    cuda_event_destroy(ev_dma);
+    cuda_stream_destroy(st_copy);
+    cuda_stream_destroy(st_comp);
+    cpu.shutdown();
+    std::printf("[PASS] phase4_decode_pcie_split_and_inplace_promo (hyb_rel=%.4f, pcie_gpu_rel=%.4f, pcie_cpu_rel=%.4f, 2 inplace slots exact)\n",
+                r_hyb, r_pcie_gpu, r_pcie_cpu);
+}
 #endif
 
 int main() {
@@ -8671,6 +9019,7 @@ int main() {
     test_int4_kv_and_fp8_qsa_parity();
     test_phase5_kernel_floor_and_pdl();
     test_phase3_decode_spec_promo_and_partial_pin();
+    test_phase4_decode_pcie_split_and_inplace_promo();
     test_qwen4_vision_and_multimodal();
     test_qwen4_lora_config_and_synthetic_merge();
     test_real_qwen4_lora_adapter();
