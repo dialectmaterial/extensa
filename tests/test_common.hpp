@@ -3,6 +3,7 @@
 #define EXTENSA_WIN_COMPAT_NET
 #include "extensa/core/win_compat.hpp"
 #include "extensa/core/assert.hpp"
+#include "extensa/core/auto_config.hpp"
 #include "extensa/core/expert_store.hpp"
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/core/json.hpp"
@@ -69,6 +70,7 @@ void test_stop_sequence_filter_and_host_mem();
 void test_stage1_fixes();
 void test_top3_radix_prefix_cache();
 void test_phase6_disk_prefix_cache();
+void test_phase11_auto_config();
 void test_top3_json_schema_grammar();
 void test_tool_calling();
 void test_streaming_tool_call_parser();

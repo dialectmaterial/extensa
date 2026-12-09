@@ -20,6 +20,7 @@ int main() {
     test_stage1_fixes();
     test_top3_radix_prefix_cache();
     test_phase6_disk_prefix_cache();
+    test_phase11_auto_config();
     test_top3_json_schema_grammar();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_stage2_stochastic_gpu_and_block_verify();

@@ -838,6 +838,92 @@ void test_phase6_disk_prefix_cache() {
 }
 
 
+void test_phase11_auto_config() {
+    using namespace extensa;
+    namespace fs = std::filesystem;
+
+    // 1. Hardware-aware KV mode auto-selection
+    {
+        const uint64_t vram_8g = 8ull << 30;
+        const uint64_t vram_10g = 10ull << 30;
+        const uint64_t vram_16g = 16ull << 30;
+        const uint64_t vram_24g = 24ull << 30;
+
+        // Default 16K context on 8 GB card stays INT8 (backwards compatible)
+        const auto s_8g_16k = auto_select_kv_mode(false, false, vram_8g, 16384u);
+        EXTENSA_ASSERT(!s_8g_16k.q4_kv && !s_8g_16k.auto_selected);
+
+        // >= 32K context on <= 10 GB card auto-selects INT4
+        const auto s_8g_32k = auto_select_kv_mode(false, false, vram_8g, 32768u);
+        EXTENSA_ASSERT(s_8g_32k.q4_kv && s_8g_32k.auto_selected);
+
+        const auto s_8g_128k = auto_select_kv_mode(false, false, vram_8g, 131072u);
+        EXTENSA_ASSERT(s_8g_128k.q4_kv && s_8g_128k.auto_selected);
+
+        const auto s_10g_32k = auto_select_kv_mode(false, false, vram_10g, 32768u);
+        EXTENSA_ASSERT(s_10g_32k.q4_kv && s_10g_32k.auto_selected);
+
+        // > 10 GB cards stay INT8 even at 128K
+        const auto s_16g_128k = auto_select_kv_mode(false, false, vram_16g, 131072u);
+        EXTENSA_ASSERT(!s_16g_128k.q4_kv && !s_16g_128k.auto_selected);
+
+        const auto s_24g_128k = auto_select_kv_mode(false, false, vram_24g, 131072u);
+        EXTENSA_ASSERT(!s_24g_128k.q4_kv && !s_24g_128k.auto_selected);
+
+        // Unknown/zero VRAM never triggers auto INT4
+        const auto s_zero = auto_select_kv_mode(false, false, 0ull, 131072u);
+        EXTENSA_ASSERT(!s_zero.q4_kv && !s_zero.auto_selected);
+
+        // Explicit user flags always win
+        const auto s_exp_int8 = auto_select_kv_mode(true, false, vram_8g, 131072u);
+        EXTENSA_ASSERT(!s_exp_int8.q4_kv && !s_exp_int8.auto_selected);
+
+        const auto s_exp_int4 = auto_select_kv_mode(true, true, vram_24g, 4096u);
+        EXTENSA_ASSERT(s_exp_int4.q4_kv && !s_exp_int4.auto_selected);
+    }
+
+    // 2. Serve-mode persistent NVMe prefix cache auto-selection
+    {
+        const uint64_t free_64g = 64ull << 30;
+        const uint64_t free_16g = 16ull << 30;
+        const uint64_t free_15g = (16ull << 30) - 1ull;
+
+        const auto d_serve_64g = auto_select_prefix_cache_disk_mib(false, 0ull, true, free_64g);
+        EXTENSA_ASSERT(d_serve_64g.disk_budget_mib == 2048ull && d_serve_64g.auto_selected);
+
+        const auto d_serve_16g = auto_select_prefix_cache_disk_mib(false, 0ull, true, free_16g);
+        EXTENSA_ASSERT(d_serve_16g.disk_budget_mib == 2048ull && d_serve_16g.auto_selected);
+
+        const auto d_serve_low = auto_select_prefix_cache_disk_mib(false, 0ull, true, free_15g);
+        EXTENSA_ASSERT(d_serve_low.disk_budget_mib == 0ull && !d_serve_low.auto_selected);
+
+        // Explicit 0 disables auto-enable; explicit custom budget is preserved
+        const auto d_exp_off = auto_select_prefix_cache_disk_mib(true, 0ull, true, free_64g);
+        EXTENSA_ASSERT(d_exp_off.disk_budget_mib == 0ull && !d_exp_off.auto_selected);
+
+        const auto d_exp_4g = auto_select_prefix_cache_disk_mib(true, 4096ull, true, free_15g);
+        EXTENSA_ASSERT(d_exp_4g.disk_budget_mib == 4096ull && !d_exp_4g.auto_selected);
+
+        // Non-serve commands (generate, etc.) stay off unless explicitly enabled
+        const auto d_gen = auto_select_prefix_cache_disk_mib(false, 0ull, false, free_64g);
+        EXTENSA_ASSERT(d_gen.disk_budget_mib == 0ull && !d_gen.auto_selected);
+    }
+
+    // 3. Cross-platform free-space probe (existing path + non-existent nested cache subdir)
+    {
+        uint64_t avail = 0;
+        EXTENSA_ASSERT(!query_free_disk_bytes_for_path("", avail));
+        const fs::path tmp = fs::temp_directory_path();
+        EXTENSA_ASSERT(query_free_disk_bytes_for_path(tmp.string(), avail) && avail > 0);
+        const fs::path nested = tmp / "extensa-nonexistent-cache-probe-xyz" / "prefix-cache";
+        uint64_t avail_nested = 0;
+        EXTENSA_ASSERT(query_free_disk_bytes_for_path(nested.string(), avail_nested) && avail_nested > 0);
+    }
+
+    std::printf("[PASS] phase11_auto_config (KV mode <=10GiB/>=32K auto-int4, serve >=16GiB auto-disk-cache, explicit overrides)\n");
+}
+
+
 void test_top3_json_schema_grammar() {
     using namespace extensa;
     using namespace extensa::server;
