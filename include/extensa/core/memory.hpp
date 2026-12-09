@@ -126,6 +126,17 @@ public:
     bool copy_h2d(void* dst_dev, uint64_t offset, uint64_t bytes, std::string& err) const;
     bool copy_h2d_async(void* dst_dev, uint64_t offset, uint64_t bytes, void* stream, std::string& err) const;
 
+    // Batched slab-boundary-safe H2D helper: submits a group of independent pinned host-to-device
+    // copies in a single cudaMemcpyBatchAsync call on CUDA 13.0+ (with PreferOverlapWithCompute hint
+    // on CUDA 13.4+), safely falling back to individual copy_h2d_async calls on CUDA 12.x, Windows,
+    // unpinned ranges, single-item batches, or when EXTENSA_DMA_BATCH=0.
+    struct H2DBatchCopy {
+        void* dst_dev{nullptr};
+        uint64_t offset{0};
+        uint64_t bytes{0};
+    };
+    bool copy_h2d_batch_async(const H2DBatchCopy* copies, size_t count, void* stream, std::string& err) const;
+
 private:
     struct RegisteredSlab {
         uint64_t offset{0};
@@ -179,6 +190,8 @@ bool cuda_stream_begin_capture(void* stream, std::string& err);
 bool cuda_stream_end_capture_instantiate(void* stream, void*& out_graph_exec, std::string& err);
 bool cuda_graph_launch(void* graph_exec, void* stream, std::string& err);
 void cuda_graph_exec_destroy(void* graph_exec);
+bool cuda_get_device(int& out_device, std::string& err);
+bool cuda_set_device(int device, std::string& err);
 void cuda_device_reset();
 
 // Programmatic Dependent Launch (PDL) runtime guard for Hopper/Blackwell (cc >= 9.0, CUDA 12.x/13.x).

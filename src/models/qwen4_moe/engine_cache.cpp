@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -593,6 +594,8 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
 bool Qwen4Engine::flush_round_promotions(std::string& err) {
     using S = Qwen4A3BShape;
     ++rounds_since_prefill_;
+    const bool pre_recorded_wait = promo_wait_recorded_;
+    promo_wait_recorded_ = false;
 
     // Publish any Phase 4 promote-in-place experts already DMA'd into victim VRAM slots during this round!
     publish_in_place_promos();
@@ -631,16 +634,23 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         clear_queue();
         return true;
     }
+    static const bool reuse_gate_enabled = []() {
+        const char* env = std::getenv("EXTENSA_CACHE_REUSE_GATE");
+        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+    }();
     const bool severe_spike = (decode_miss_ema_ >= 0.42f ||
                                (rounds_since_prefill_ <= 4u && round_miss_rate >= 0.30f) ||
                                (round_miss_rate >= decode_miss_ema_ + 0.08f && round_miss_rate >= 0.35f));
-    const float hyst = severe_spike ? 1.02f : 1.05f;
+    const float hyst = reuse_gate_enabled ? (severe_spike ? 1.06f : 1.15f)
+                                          : (severe_spike ? 1.02f : 1.05f);
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
 
     bool waited_stream = false;
     uint32_t launched = 0u;
     uint32_t bounce_cursor = 0u;
+    std::vector<PinnedArena::H2DBatchCopy> pinned_batch;
+    pinned_batch.reserve(std::min<size_t>(promo_queue_.size(), max_burst));
     for (uint32_t gid : promo_queue_) {
         if (launched >= max_burst) break;
         if (expert_to_slot_[gid] >= 0) continue;
@@ -673,16 +683,15 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         if (victim < 0) break;
 
         if (!waited_stream) {
-            if (!cuda_event_record(ev_promo_wait_, stream_, err)) { clear_queue(); return false; }
+            if (!pre_recorded_wait) {
+                if (!cuda_event_record(ev_promo_wait_, stream_, err)) { clear_queue(); return false; }
+            }
             if (!cuda_stream_wait_event(copy_stream_, ev_promo_wait_, err)) { clear_queue(); return false; }
             waited_stream = true;
         }
         uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * S::kExpertSlotBytes;
         if (exp_pinned) {
-            if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, err)) {
-                clear_queue();
-                return false;
-            }
+            pinned_batch.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, S::kExpertSlotBytes});
         } else {
             std::memcpy(bounce_buf, host_base + exp_off, S::kExpertSlotBytes);
             ++bounce_cursor;
@@ -694,6 +703,12 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         miss_seen_bit_[gid] = 0;
         pending_round_promos_.push_back(PendingPromo{static_cast<uint32_t>(victim), gid});
         ++launched;
+    }
+    if (!pinned_batch.empty()) {
+        if (!w_->pinned_experts.copy_h2d_batch_async(pinned_batch.data(), pinned_batch.size(), copy_stream_, err)) {
+            clear_queue();
+            return false;
+        }
     }
     if (!pending_round_promos_.empty()) {
         if (!cuda_event_record(ev_promo_batch_done_, copy_stream_, err)) { clear_queue(); return false; }
@@ -789,39 +804,149 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
 
     if (!miss_rows.empty()) {
         // Deduplicate miss_rows by global row ID so repeated tokens/words only trigger ONE 4 KiB NVMe O_DIRECT read!
-        std::vector<std::pair<uint64_t, uint32_t>> sorted_misses(miss_rows.size());
-        for (size_t i = 0; i < miss_rows.size(); ++i) {
-            sorted_misses[i] = {miss_rows[i], miss_pos[i]};
-        }
-        std::sort(sorted_misses.begin(), sorted_misses.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        // Pack (gid << 20) | pos into uint64_t when bounds fit (faster 8-byte sort vs 16-byte std::pair).
         std::vector<uint64_t> uniq_rows;
-        uniq_rows.reserve(sorted_misses.size());
-        for (const auto& kv : sorted_misses) {
-            if (uniq_rows.empty() || uniq_rows.back() != kv.first) uniq_rows.push_back(kv.first);
+        std::vector<uint32_t> sorted_pos;
+        std::vector<uint32_t> sorted_uidx;
+        const bool can_pack = (total < (1u << 20)) && (w_->ple.total_rows < (1ull << 44));
+        if (can_pack) {
+            std::vector<uint64_t> packed(miss_rows.size());
+            for (size_t i = 0; i < miss_rows.size(); ++i) {
+                packed[i] = (miss_rows[i] << 20) | static_cast<uint64_t>(miss_pos[i]);
+            }
+            std::sort(packed.begin(), packed.end());
+            uniq_rows.reserve(packed.size());
+            sorted_pos.resize(packed.size());
+            sorted_uidx.resize(packed.size());
+            for (size_t i = 0; i < packed.size(); ++i) {
+                const uint64_t gid = packed[i] >> 20;
+                if (uniq_rows.empty() || uniq_rows.back() != gid) uniq_rows.push_back(gid);
+                sorted_pos[i] = static_cast<uint32_t>(packed[i] & ((1ull << 20) - 1ull));
+                sorted_uidx[i] = static_cast<uint32_t>(uniq_rows.size() - 1u);
+            }
+        } else {
+            std::vector<std::pair<uint64_t, uint32_t>> sorted_misses(miss_rows.size());
+            for (size_t i = 0; i < miss_rows.size(); ++i) {
+                sorted_misses[i] = {miss_rows[i], miss_pos[i]};
+            }
+            std::sort(sorted_misses.begin(), sorted_misses.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            uniq_rows.reserve(sorted_misses.size());
+            sorted_pos.resize(sorted_misses.size());
+            sorted_uidx.resize(sorted_misses.size());
+            for (size_t i = 0; i < sorted_misses.size(); ++i) {
+                const uint64_t gid = sorted_misses[i].first;
+                if (uniq_rows.empty() || uniq_rows.back() != gid) uniq_rows.push_back(gid);
+                sorted_pos[i] = sorted_misses[i].second;
+                sorted_uidx[i] = static_cast<uint32_t>(uniq_rows.size() - 1u);
+            }
         }
 
-        std::vector<uint8_t> tmp(uniq_rows.size() * S::kPleRowDim);
+        static const bool ple_coalesce = []() {
+            const char* env = std::getenv("EXTENSA_PLE_COALESCE");
+            return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+        }();
+        const bool can_coalesce = ple_coalesce && (w_->ple.rows_per_shard > 0u) && (uniq_rows.size() > 1u);
+
         const auto t0 = std::chrono::steady_clock::now();
-        // Submit in batches of up to 128 unique rows (matches IoUringStore queue_depth=128)
-        for (size_t off = 0; off < uniq_rows.size(); off += 128u) {
-            const size_t cnt = std::min<size_t>(128u, uniq_rows.size() - off);
-            if (!w_->ple.fetch_rows(uniq_rows.data() + off, cnt, tmp.data() + off * S::kPleRowDim, err)) return false;
-        }
-        stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        stats_.ple_ssd_reads += uniq_rows.size();
+        if (can_coalesce) {
+            // Coalesce sorted unique rows sharing the same 4 KiB page or adjacent touched pages (<= 12 KiB aligned
+            // span <= IoUringStore::kMaxBounceBytes = 16 KiB) into ONE batched io_uring read_batch call!
+            constexpr uint64_t kPageMask = ~4095ull;
+            constexpr uint64_t kMaxAlignedSpan = 16384ull;  // 4 x 4 KiB pages == IoUringStore::kMaxBounceBytes
+            struct CoalRun {
+                uint32_t file_index{0};
+                uint64_t file_offset{0};
+                uint32_t nbytes{0};
+                size_t buf_off{0};
+            };
+            std::vector<CoalRun> runs;
+            runs.reserve(uniq_rows.size());
+            std::vector<size_t> uniq_buf_off(uniq_rows.size());
+            size_t total_coal_bytes = 0u;
 
-        size_t u_idx = 0;
-        for (size_t i = 0; i < sorted_misses.size(); ++i) {
-            const uint64_t gid = sorted_misses[i].first;
-            while (uniq_rows[u_idx] != gid) ++u_idx;
-            const uint32_t dst_idx = sorted_misses[i].second;
-            const uint8_t* src = tmp.data() + u_idx * S::kPleRowDim;
-            std::memcpy(dst_fp8 + static_cast<size_t>(dst_idx) * S::kPleRowDim, src, S::kPleRowDim);
-            if (i == 0 || sorted_misses[i - 1].first != gid) {
-                const uint32_t idx = ple_cache_layout_.index(gid);
-                ple_cache_tags_[idx] = gid;
-                std::memcpy(ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim, src, S::kPleRowDim);
+            size_t u = 0u;
+            while (u < uniq_rows.size()) {
+                const uint64_t gid0 = uniq_rows[u];
+                const uint32_t shard0 = static_cast<uint32_t>(gid0 / w_->ple.rows_per_shard);
+                const uint64_t local0 = gid0 - static_cast<uint64_t>(shard0) * w_->ple.rows_per_shard;
+                const auto& sl0 = w_->ple.shards[shard0];
+                const uint64_t off0 = sl0.file_offset + local0 * S::kPleRowDim;
+                const uint64_t aligned0 = off0 & kPageMask;
+
+                uint64_t cur_end = off0 + S::kPleRowDim;
+                size_t run_end_u = u + 1u;
+                while (run_end_u < uniq_rows.size()) {
+                    const uint64_t gid_n = uniq_rows[run_end_u];
+                    const uint32_t shard_n = static_cast<uint32_t>(gid_n / w_->ple.rows_per_shard);
+                    if (shard_n != shard0) break;
+                    const uint64_t local_n = gid_n - static_cast<uint64_t>(shard_n) * w_->ple.rows_per_shard;
+                    const uint64_t off_n = sl0.file_offset + local_n * S::kPleRowDim;
+                    // Only coalesce rows in the same or immediately adjacent 4 KiB page (0 wasted blocks!).
+                    if (off_n > cur_end + 4096ull) break;
+                    const uint64_t next_end = off_n + S::kPleRowDim;
+                    const uint64_t aligned_end = (next_end + 4095ull) & kPageMask;
+                    if (aligned_end - aligned0 > kMaxAlignedSpan) break;
+                    cur_end = next_end;
+                    ++run_end_u;
+                }
+                const uint32_t run_bytes = static_cast<uint32_t>(cur_end - off0);
+                const size_t base_buf_off = total_coal_bytes;
+                runs.push_back(CoalRun{sl0.io_file_index, off0, run_bytes, base_buf_off});
+                for (size_t k = u; k < run_end_u; ++k) {
+                    const uint64_t local_k = uniq_rows[k] - static_cast<uint64_t>(shard0) * w_->ple.rows_per_shard;
+                    const uint64_t off_k = sl0.file_offset + local_k * S::kPleRowDim;
+                    uniq_buf_off[k] = base_buf_off + static_cast<size_t>(off_k - off0);
+                }
+                total_coal_bytes += run_bytes;
+                u = run_end_u;
+            }
+
+            std::vector<uint8_t> coal_buf(total_coal_bytes);
+            std::vector<IoReadReq> reqs(runs.size());
+            for (size_t r = 0u; r < runs.size(); ++r) {
+                reqs[r].file_index = runs[r].file_index;
+                reqs[r].file_offset = runs[r].file_offset;
+                reqs[r].nbytes = runs[r].nbytes;
+                reqs[r].dst = coal_buf.data() + runs[r].buf_off;
+            }
+            if (!w_->ple.io.read_batch(reqs.data(), reqs.size(), err)) return false;
+            stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            stats_.ple_ssd_reads += runs.size();
+
+            for (size_t i = 0; i < sorted_pos.size(); ++i) {
+                const uint32_t u_idx = sorted_uidx[i];
+                const uint64_t gid = uniq_rows[u_idx];
+                const uint32_t dst_idx = sorted_pos[i];
+                const uint8_t* src = coal_buf.data() + uniq_buf_off[u_idx];
+                std::memcpy(dst_fp8 + static_cast<size_t>(dst_idx) * S::kPleRowDim, src, S::kPleRowDim);
+                if (i == 0 || sorted_uidx[i - 1] != u_idx) {
+                    const uint32_t idx = ple_cache_layout_.index(gid);
+                    ple_cache_tags_[idx] = gid;
+                    std::memcpy(ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim, src, S::kPleRowDim);
+                }
+            }
+        } else {
+            std::vector<uint8_t> tmp(uniq_rows.size() * S::kPleRowDim);
+            // Submit in batches of up to 128 unique rows (matches IoUringStore queue_depth=128)
+            for (size_t off = 0; off < uniq_rows.size(); off += 128u) {
+                const size_t cnt = std::min<size_t>(128u, uniq_rows.size() - off);
+                if (!w_->ple.fetch_rows(uniq_rows.data() + off, cnt, tmp.data() + off * S::kPleRowDim, err)) return false;
+            }
+            stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            stats_.ple_ssd_reads += uniq_rows.size();
+
+            for (size_t i = 0; i < sorted_pos.size(); ++i) {
+                const uint32_t u_idx = sorted_uidx[i];
+                const uint64_t gid = uniq_rows[u_idx];
+                const uint32_t dst_idx = sorted_pos[i];
+                const uint8_t* src = tmp.data() + static_cast<size_t>(u_idx) * S::kPleRowDim;
+                std::memcpy(dst_fp8 + static_cast<size_t>(dst_idx) * S::kPleRowDim, src, S::kPleRowDim);
+                if (i == 0 || sorted_uidx[i - 1] != u_idx) {
+                    const uint32_t idx = ple_cache_layout_.index(gid);
+                    ple_cache_tags_[idx] = gid;
+                    std::memcpy(ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim, src, S::kPleRowDim);
+                }
             }
         }
     }

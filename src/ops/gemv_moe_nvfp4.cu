@@ -1,5 +1,7 @@
 #include "gemv_common.cuh"
 
+#include <algorithm>
+
 namespace extensa::ops {
 using namespace detail;
 
@@ -444,6 +446,8 @@ nvfp4_grouped_gate_up_f16_tc_n32_kernel(const uint8_t* const* __restrict__ uniqu
     if constexpr (SmallCntLimit > 0u) {
         if (cnt >= SmallCntLimit) return;
     }
+    const uint32_t bz = blockIdx.z;
+    if (bz * 32u >= cnt) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -477,7 +481,8 @@ nvfp4_grouped_gate_up_f16_tc_n32_kernel(const uint8_t* const* __restrict__ uniqu
     __shared__ uint32_t s_tok[32];
     __shared__ float s_up_out[32][32];
 
-    for (uint32_t t0 = 0; t0 < cnt; t0 += 32u) {
+    const uint32_t n_step = gridDim.z * 32u;
+    for (uint32_t t0 = bz * 32u; t0 < cnt; t0 += n_step) {
         const uint32_t tc = (cnt - t0 < 32u) ? (cnt - t0) : 32u;
         if (tid < tc) s_tok[tid] = pair_tok[off + t0 + tid];
         __syncthreads();
@@ -576,7 +581,7 @@ nvfp4_grouped_gate_up_f16_tc_n32_kernel(const uint8_t* const* __restrict__ uniqu
                 }
             }
         }
-        if (t0 + 32u < cnt) __syncthreads();
+        if (t0 + n_step < cnt) __syncthreads();
     }
 }
 
@@ -602,6 +607,8 @@ nvfp4_grouped_down_accum_f16_tc_n32_kernel(const uint8_t* const* __restrict__ un
     if constexpr (SmallCntLimit > 0u) {
         if (cnt >= SmallCntLimit) return;
     }
+    const uint32_t bz = blockIdx.z;
+    if (bz * 32u >= cnt) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -631,7 +638,8 @@ nvfp4_grouped_down_accum_f16_tc_n32_kernel(const uint8_t* const* __restrict__ un
     __shared__ uint32_t s_tok[32];
     __shared__ float s_w[32];
 
-    for (uint32_t t0 = 0; t0 < cnt; t0 += 32u) {
+    const uint32_t n_step = gridDim.z * 32u;
+    for (uint32_t t0 = bz * 32u; t0 < cnt; t0 += n_step) {
         const uint32_t tc = (cnt - t0 < 32u) ? (cnt - t0) : 32u;
         if (tid < tc) {
             s_tok[tid] = pair_tok[off + t0 + tid];
@@ -711,7 +719,7 @@ nvfp4_grouped_down_accum_f16_tc_n32_kernel(const uint8_t* const* __restrict__ un
                 if (col1 < tc) atomicAdd(&out[static_cast<size_t>(s_tok[col1]) * hidden_size + r1], d[s][3] * s_w[col1]);
             }
         }
-        if (t0 + 32u < cnt) __syncthreads();
+        if (t0 + n_step < cnt) __syncthreads();
     }
 }
 
@@ -3866,15 +3874,33 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                     const char* env_v = std::getenv("EXTENSA_PREFILL_FP4_TC_N128");
                     s_env_n128 = (env_v && env_v[0] != '\0' && std::atoi(env_v) == 0) ? 0 : 1;
                 }
+                static int s_env_zipf_split = -1;
+                if (s_env_zipf_split < 0) {
+                    const char* env_z = std::getenv("EXTENSA_MOE_ZIPF_SPLIT");
+                    s_env_zipf_split = (env_z && env_z[0] != '\0' && std::atoi(env_z) == 0) ? 0 : 1;
+                }
                 const uint32_t avg_cnt = (wave_total_pairs + num_unique - 1u) / num_unique;
+                const uint32_t zipf_eff_cnt = (s_env_zipf_split != 0)
+                    ? ((num_unique >= 4u)
+                           ? std::min<uint32_t>(wave_total_pairs, std::max<uint32_t>(avg_cnt * 4u, 512u))
+                           : wave_total_pairs)
+                    : avg_cnt;
                 const bool use_n128 = (s_env_n128 != 0) && ((hidden_size & 127u) == 0u) && ((inter_size & 127u) == 0u) && (avg_cnt >= 96u);
 
                 if (use_n128) {
-                    uint32_t z_split = (avg_cnt + 127u) / 128u;
-                    if (z_split < 1u) z_split = 1u;
-                    if (z_split > 8u) z_split = 8u;
-                    const dim3 grid_gu128((inter_size + 63u) / 64u, z_split, num_unique);
-                    const dim3 grid_d128((hidden_size + 63u) / 64u, z_split, num_unique);
+                    uint32_t z_split_gu = (zipf_eff_cnt + 127u) / 128u;
+                    uint32_t z_split_d = (zipf_eff_cnt + 127u) / 128u;
+                    if (s_env_zipf_split != 0) {
+                        const uint32_t min_gu = (wave_total_pairs >= 512u) ? 4u : 1u;
+                        const uint32_t min_d = (wave_total_pairs >= 512u) ? 2u : 1u;
+                        z_split_gu = std::clamp<uint32_t>(z_split_gu, min_gu, 12u);
+                        z_split_d = std::clamp<uint32_t>(z_split_d, min_d, 8u);
+                    } else {
+                        z_split_gu = std::clamp<uint32_t>(z_split_gu, 1u, 8u);
+                        z_split_d = z_split_gu;
+                    }
+                    const dim3 grid_gu128((inter_size + 63u) / 64u, z_split_gu, num_unique);
+                    const dim3 grid_d128((hidden_size + 63u) / 64u, z_split_d, num_unique);
 
                     if (has_softcap) {
                         nvfp4_grouped_gate_up_fp4_tc_n128_kernel<true><<<grid_gu128, 256u, 0, cs>>>(
@@ -3940,11 +3966,19 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                     return true;
                 }
 
-                uint32_t z_split = (avg_cnt + 63u) / 64u;
-                if (z_split < 1u) z_split = 1u;
-                if (z_split > 8u) z_split = 8u;
-                const dim3 grid_gu64((inter_size + 63u) / 64u, z_split, num_unique);
-                const dim3 grid_d64((hidden_size + 127u) / 128u, z_split, num_unique);
+                uint32_t z_split_gu = (zipf_eff_cnt + 63u) / 64u;
+                uint32_t z_split_d = (zipf_eff_cnt + 63u) / 64u;
+                if (s_env_zipf_split != 0) {
+                    const uint32_t min_gu = (wave_total_pairs >= 256u) ? 4u : 1u;
+                    const uint32_t min_d = (wave_total_pairs >= 256u) ? 2u : 1u;
+                    z_split_gu = std::clamp<uint32_t>(z_split_gu, min_gu, 12u);
+                    z_split_d = std::clamp<uint32_t>(z_split_d, min_d, 8u);
+                } else {
+                    z_split_gu = std::clamp<uint32_t>(z_split_gu, 1u, 8u);
+                    z_split_d = z_split_gu;
+                }
+                const dim3 grid_gu64((inter_size + 63u) / 64u, z_split_gu, num_unique);
+                const dim3 grid_d64((hidden_size + 127u) / 128u, z_split_d, num_unique);
 
                 // 1. Fused Gate + Up + SwiGLU + NVFP4 Quantize for cnt >= 8
                 if (has_softcap) {
@@ -4018,15 +4052,23 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                 launch_f32_to_f16_vec(x_dev, x_f16_dev, total_x, cs);
             }
             if (batch >= 64u) {
-                // Prefill N=32 path: 4x fewer GDDR7 weight reads & FP4 unpacks per expert!
+                // Prefill N=32 path: 4x fewer GDDR7 weight reads & FP4 unpacks per expert + Zipf grid.z=4 split!
+                static int s_env_zipf_f16 = -1;
+                if (s_env_zipf_f16 < 0) {
+                    const char* env_z = std::getenv("EXTENSA_MOE_ZIPF_SPLIT");
+                    s_env_zipf_f16 = (env_z && env_z[0] != '\0' && std::atoi(env_z) == 0) ? 0 : 1;
+                }
+                const uint32_t f16_z = (s_env_zipf_f16 != 0 && batch >= 256u) ? 4u : 1u;
+                const dim3 grid_gu_z(grid_gu.x, grid_gu.y, f16_z);
+                const dim3 grid_d_z(grid_d.x, grid_d.y, f16_z);
                 if (has_softcap) {
-                    nvfp4_grouped_gate_up_f16_tc_n32_kernel<true, 0u><<<grid_gu, 128u, 0, cs>>>(
+                    nvfp4_grouped_gate_up_f16_tc_n32_kernel<true, 0u><<<grid_gu_z, 128u, 0, cs>>>(
                         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                         x_f16_dev, inter_f16, hidden_size, inter_size,
                         gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
                         gate_softcap, up_softcap);
                 } else {
-                    nvfp4_grouped_gate_up_f16_tc_n32_kernel<false, 0u><<<grid_gu, 128u, 0, cs>>>(
+                    nvfp4_grouped_gate_up_f16_tc_n32_kernel<false, 0u><<<grid_gu_z, 128u, 0, cs>>>(
                         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                         x_f16_dev, inter_f16, hidden_size, inter_size,
                         gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
@@ -4036,7 +4078,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                     err = std::string("nvfp4_grouped_gate_up_f16_tc_n32 launch: ") + cudaGetErrorString(e);
                     return false;
                 }
-                nvfp4_grouped_down_accum_f16_tc_n32_kernel<0u><<<grid_d, 128u, 0, cs>>>(
+                nvfp4_grouped_down_accum_f16_tc_n32_kernel<0u><<<grid_d_z, 128u, 0, cs>>>(
                     unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
                     inter_f16, out_dev, hidden_size, inter_size,
                     down_data_off, down_scale_off, meta_off);

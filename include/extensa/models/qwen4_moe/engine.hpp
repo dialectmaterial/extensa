@@ -132,6 +132,25 @@ uint32_t compute_promo_burst_limit(float round_miss_rate,
                                    uint32_t base_burst = 18u,
                                    uint32_t max_burst = 72u);
 
+// Phase 9C reuse-gated admission helper:
+// Prevents transient burst misses from evicting hot resident VRAM slots unless the candidate
+// demonstrates multi-token demand or recent repeat demand AND clears the hysteresis margin.
+inline bool should_admit_expert_swap(float cand_score,
+                                     float victim_score,
+                                     uint32_t miss_cnt,
+                                     uint32_t steps_since_last_miss,
+                                     bool severe_spike,
+                                     float steady_hyst = 1.15f,
+                                     float spike_hyst = 1.06f,
+                                     uint32_t max_recency_steps = 32u) {
+    if (victim_score < 0.0f) return true;
+    const bool proven_reuse =
+        (miss_cnt >= 2u) || (steps_since_last_miss > 0u && steps_since_last_miss <= max_recency_steps);
+    if (!proven_reuse) return false;
+    const float hyst = severe_spike ? spike_hyst : steady_hyst;
+    return cand_score >= victim_score * hyst;
+}
+
 // Phase 4 selective multi-token PCIe miss-splitting gate for decode verification:
 // Streams a missed expert once over copy_stream_ to Blackwell when routed by >= min_cnt tokens
 // on pinned host memory and a promote-in-place victim slot or staging slot is available.
@@ -336,7 +355,7 @@ private:
                                     uint32_t n_tok,
                                     uint8_t* dst_fp8,
                                     std::string& err);
-    bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err);
+    bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready = false);
     bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
     bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false);
@@ -725,8 +744,10 @@ private:
     };
     std::vector<uint32_t> promo_queue_;
     std::vector<uint8_t> promo_queued_bit_;
+    std::vector<uint32_t> expert_last_miss_step_;
     std::vector<PendingPromo> pending_round_promos_;
     std::vector<PendingPromo> in_place_round_promos_;
+    bool promo_wait_recorded_{false};
     int32_t try_claim_inplace_victim(uint32_t layer_idx, float proj_score, float hyst);
     void publish_in_place_promos();
     bool drain_round_promotions(bool blocking, std::string& err);
@@ -736,6 +757,7 @@ private:
     PleCacheLayout ple_cache_layout_{};
     std::vector<uint64_t> ple_cache_tags_;
     std::vector<uint8_t> ple_cache_data_;
+    std::vector<uint8_t> ple_mega_buf_;
 
     // Reusable host logits buffer (only used when temperature > 0)
     std::vector<float> h_logits_;

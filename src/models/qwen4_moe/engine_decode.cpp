@@ -12,16 +12,19 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numeric>
 
 namespace extensa::models::qwen4_moe {
 
-bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err) {
+bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready) {
     using S = Qwen4A3BShape;
     const float eps = w_->config.rms_norm_eps;
-    if (!kernels::rmsnorm_per_stream(d_R_, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return false;
+    if (!xn_ready) {
+        if (!kernels::rmsnorm_per_stream(d_R_, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return false;
+    }
     if (!ops::gemv_q6(hc.down, d_xn_, d_hc_lo_, stream_, err)) return false;
     if (!kernels::gr_down_silu(d_hc_lo_, S::kHcLowRank, S::kHcCount, stream_, err)) return false;
     if (!ops::gemv_fp8(hc.up, d_hc_lo_, d_hc_gate_, stream_, err)) return false;
@@ -279,6 +282,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
 
     uint32_t gdn_idx = 0;
     uint32_t qsa_idx = 0;
+    bool attn_xn_ready = false;
 
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
         const auto& lw = w_->layers[l];
@@ -306,7 +310,8 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
 
         // Attention Hyper-Connection Read
         prof_start();
-        if (!run_hyper_conn_read(lw.attn_hc, /*has_inject=*/true, err)) return false;
+        if (!run_hyper_conn_read(lw.attn_hc, /*has_inject=*/true, err, attn_xn_ready)) return false;
+        attn_xn_ready = false;
         prof_end(stats_.prof_hc_ms);
         // Qwen4-DFlash2 expects the learned HC mixed attention input entering layer l (for target_layer_id = l-1)!
         if (drafter_ && l > 0) {
@@ -393,10 +398,12 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
             ++qsa_idx;
         }
 
-        // Attention Hyper-Connection Write + MLP Hyper-Connection Read
+        // Fused Attention Hyper-Connection Write + MLP Hyper-Connection Read
         prof_start();
-        if (!kernels::gr_post_residual(d_R_, d_block_out_, d_hc_inject_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
-        if (!run_hyper_conn_read(lw.mlp_hc, /*has_inject=*/true, err)) return false;
+        if (!kernels::gr_post_residual_rmsnorm(d_R_, d_block_out_, d_hc_inject_, lw.mlp_hc.hc_norm,
+                                               d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err))
+            return false;
+        if (!run_hyper_conn_read(lw.mlp_hc, /*has_inject=*/true, err, /*xn_ready=*/true)) return false;
         prof_end(stats_.prof_hc_ms);
 
         // Overlap PLE NVMe io_uring fetch with Layer 0's GPU attention + hyper-connection work!
@@ -407,9 +414,25 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         // MoE (Router + Shared Expert + Top-8 Routed NVFP4 Experts)
         if (!resolve_and_run_moe(l, err)) return false;
 
-        // MLP Hyper-Connection Write
+        // Fused MLP Hyper-Connection Write + next layer's Attn HC (or final_hc_mixer) RMSNorm!
         prof_start();
-        if (!kernels::gr_post_residual(d_R_, d_block_out_, d_hc_inject_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
+        if (l + 1u < S::kNumLayers && (l + 1u) != S::kPleLayerIndex) {
+            if (!kernels::gr_post_residual_rmsnorm(d_R_, d_block_out_, d_hc_inject_,
+                                                   w_->layers[l + 1u].attn_hc.hc_norm, d_xn_,
+                                                   S::kHiddenSize, S::kHcCount, eps, stream_, err))
+                return false;
+            attn_xn_ready = true;
+        } else if (l + 1u == S::kNumLayers && compute_logits) {
+            if (!kernels::gr_post_residual_rmsnorm(d_R_, d_block_out_, d_hc_inject_,
+                                                   w_->final_hc_mixer.hc_norm, d_xn_,
+                                                   S::kHiddenSize, S::kHcCount, eps, stream_, err))
+                return false;
+            attn_xn_ready = true;
+        } else {
+            if (!kernels::gr_post_residual(d_R_, d_block_out_, d_hc_inject_, S::kHiddenSize, S::kHcCount, stream_, err))
+                return false;
+            attn_xn_ready = false;
+        }
         prof_end(stats_.prof_hc_ms);
 
         if (drafter_ && l + 1u == S::kNumLayers) {
@@ -426,7 +449,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
 
     if (compute_logits) {
         prof_start();
-        if (!run_hyper_conn_read(w_->final_hc_mixer, /*has_inject=*/false, err)) return false;
+        if (!run_hyper_conn_read(w_->final_hc_mixer, /*has_inject=*/false, err, attn_xn_ready)) return false;
         if (!ops::gemv_q6(w_->lm_head, d_mixed_, d_logits_, stream_, err)) return false;
         prof_end(stats_.prof_lm_head_ms);
     }
@@ -727,17 +750,23 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             });
         }
 
+        static const bool reuse_gate_enabled = []() {
+            const char* env = std::getenv("EXTENSA_CACHE_REUSE_GATE");
+            return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+        }();
         const bool can_pcie_split = (verify_mode && !all_vram && decode_pcie_min_cnt_ > 0u &&
                                      d_decode_pcie_stage_ != nullptr && d_p_unique_slots_ != nullptr &&
                                      cache_base != nullptr && host_base != nullptr);
         const bool severe_spike_now =
             (decode_miss_ema_ >= 0.42f || (rounds_since_prefill_ <= 4u && decode_miss_ema_ >= 0.30f));
-        const float inplace_hyst = severe_spike_now ? 1.02f : 1.05f;
+        const float inplace_hyst = reuse_gate_enabled ? (severe_spike_now ? 1.06f : 1.15f)
+                                                      : (severe_spike_now ? 1.02f : 1.05f);
         const bool gpu_out_zeroed = (use_device_plan || num_unique_hits > 0u);
 
         uint32_t u_pcie = 0u;
         uint32_t stage_used = 0u;
         uint32_t total_pcie_pairs = 0u;
+        PinnedArena::H2DBatchCopy pcie_copies[kMaxDecodePciePerLayer];
 
         const uint8_t* m_slots[S::kNumExperts];
         uint32_t m_off[S::kNumExperts];
@@ -778,7 +807,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
 
             if (pcie_dst != nullptr) {
-                if (!w_->pinned_experts.copy_h2d_async(pcie_dst, exp_off, S::kExpertSlotBytes, copy_stream_, err)) return false;
+                pcie_copies[u_pcie] = PinnedArena::H2DBatchCopy{pcie_dst, exp_off, S::kExpertSlotBytes};
                 h_p_unique_slots_[u_pcie] = pcie_dst;
                 h_p_unique_off_[u_pcie] = total_pcie_pairs;
                 h_p_unique_cnt_[u_pcie] = cnt;
@@ -806,8 +835,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
         }
 
-        // Launch PCIe-split GPU misses IMMEDIATELY on stream_ (overlaps copy_stream_ DMA & Blackwell compute with cpu_pool_!)
+        // Launch PCIe-split GPU misses IMMEDIATELY on stream_ (batched DMA on copy_stream_ overlaps Blackwell compute with cpu_pool_!)
         if (u_pcie > 0u) {
+            if (!w_->pinned_experts.copy_h2d_batch_async(pcie_copies, u_pcie, copy_stream_, err)) return false;
             if (!cuda_event_record(ev_pcie_dma_done_, copy_stream_, err)) return false;
             if (!cuda_copy_h2d_async(d_p_unique_slots_, h_p_unique_slots_, 6144u, stream_, err)) return false;
             if (!cuda_stream_wait_event(stream_, ev_pcie_dma_done_, err)) return false;
@@ -949,15 +979,24 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (c_ms > g_ms) lj.cpu_bound_calls += 1;
     }
 
-    // 6. Phase 3 Burst-Adaptive Round-Boundary Expert Promotion (overlaps lm_head + DFlash2 draft!):
-    //    Queues up to 2 qualifying misses per layer (immediate admission when miss_cnt >= 2 in a batch,
-    //    strict 2-hit filter on single-token misses so T>0 never thrashes one-hit wonders!).
+    // 6. Phase 3 + Phase 9C Reuse-Gated Round-Boundary Expert Promotion (planned off-path after lm_head!):
+    //    Queues up to 2 qualifying misses per layer; requires proven reuse (miss_cnt >= 2 or recent repeat
+    //    within 32 steps) AND hysteresis margin over the coldest resident VRAM victim to prevent burst thrashing.
     if (num_unique_misses > 0 && n_slots >= S::kTopK) {
+        if (expert_last_miss_step_.size() != S::kTotalExperts) {
+            expert_last_miss_step_.assign(S::kTotalExperts, 0u);
+        }
+        static const bool reuse_gate_enabled = []() {
+            const char* env = std::getenv("EXTENSA_CACHE_REUSE_GATE");
+            return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+        }();
+        const uint32_t cur_step = static_cast<uint32_t>(lrfu_step_counter_);
         const bool cache_full = (free_slot_cursor_ >= n_slots);
         if (cache_full && verify_mode && !force_midround) {
             const bool severe_spike = (decode_miss_ema_ >= 0.42f ||
                                        (rounds_since_prefill_ <= 4u && decode_miss_ema_ >= 0.30f));
-            const float thresh = heap_min_score() * (severe_spike ? 1.02f : 1.05f);
+            const float min_victim_sc = heap_min_score();
+            const float legacy_thresh = min_victim_sc * (severe_spike ? 1.02f : 1.05f);
             constexpr uint32_t kMaxLayerPromoCand = 2u;
             uint32_t cand_gids[kMaxLayerPromoCand]{};
             float cand_scores[kMaxLayerPromoCand]{};
@@ -966,12 +1005,24 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             for (uint32_t mi = 0; mi < num_unique_misses; ++mi) {
                 const uint32_t e = active_miss_exps[mi];
                 const uint32_t gid = layer_idx * S::kNumExperts + e;
-                if (miss_cnt[e] < 2u && miss_seen_bit_[gid] == 0) {
-                    miss_seen_bit_[gid] = 1;
-                    continue;
-                }
+                const uint32_t prev_step = expert_last_miss_step_[gid];
+                expert_last_miss_step_[gid] = cur_step;
+                const uint32_t steps_since =
+                    (prev_step > 0u && cur_step >= prev_step) ? (cur_step - prev_step) : 0xFFFFFFFFu;
                 const float sc = expert_lrfu_[gid];
-                if (promo_queued_bit_[gid] != 0 || sc < thresh) continue;
+                if (promo_queued_bit_[gid] != 0) continue;
+                if (reuse_gate_enabled) {
+                    if (!should_admit_expert_swap(sc, min_victim_sc, miss_cnt[e], steps_since, severe_spike)) {
+                        miss_seen_bit_[gid] = 1;
+                        continue;
+                    }
+                } else {
+                    if (miss_cnt[e] < 2u && miss_seen_bit_[gid] == 0) {
+                        miss_seen_bit_[gid] = 1;
+                        continue;
+                    }
+                    if (sc < legacy_thresh) continue;
+                }
 
                 // Keep top kMaxLayerPromoCand candidates in this layer by LRFU score.
                 if (n_cand < kMaxLayerPromoCand) {
@@ -1109,8 +1160,14 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         return false;
     }
 
+    static const bool promo_nowait = []() {
+        const char* env = std::getenv("EXTENSA_PROMO_NOWAIT");
+        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+    }();
     if (!wait_commit_on_stream(err)) return false;
-    if (!drain_round_promotions(/*blocking=*/verify_mode, err)) return false;
+    // Phase 9C NOWAIT drain: victims are already detached from expert_to_slot_ when DMA launches, so if a burst
+    // promo batch is still in flight on copy_stream_, never stall the next verify round waiting on it!
+    if (!drain_round_promotions(/*blocking=*/verify_mode && !promo_nowait, err)) return false;
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
     // Stage 5B: Sync 40 KB expert_to_slot_ mirror to GPU ONCE per round when frozen mid-round!
     if (verify_mode && free_slot_cursor_ >= active_expert_slots_ && d_expert_to_slot_ != nullptr) {
@@ -1447,10 +1504,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (!resolve_and_run_moe_batch(l, batch, err, verify_mode)) return false;
         prof_end(stats_.prof_moe_gpu_ms);
 
-        // Stage 4 C5: After Layer 39 MoE completes on stream_, kick off the idle-DDR5 round promotion burst
-        // on copy_stream_ so all 10 expert H2D copies overlap with lm_head + DFlash2::draft() (ZERO CPU DDR5 contention!)
+        // Phase 9C: Record ev_promo_wait_ immediately after Layer 39 MoE finishes on stream_, then launch
+        // final_hc_mixer + lm_head BEFORE host victim planning & batched DMA so planning is 100% off the critical path!
         if (l + 1u == S::kNumLayers && verify_mode) {
-            if (!flush_round_promotions(err)) return false;
+            if (!cuda_event_record(ev_promo_wait_, stream_, err)) return false;
+            promo_wait_recorded_ = true;
         }
 
         // Fused MLP HC Write + next layer's Attn HC (or final_hc_mixer) RMSNorm!
@@ -1524,6 +1582,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!ops::gemv_q6_batch(w_->lm_head, d_b_mixed_, d_logits_, batch, stream_, err)) return false;
         }
         prof_end(stats_.prof_lm_head_ms);
+        // Phase 9C: Off-path promotion planning + batched DMA submission while GPU runs lm_head + DFlash2::draft()!
+        if (!flush_round_promotions(err)) return false;
     } else {
         if (drafter_) {
             if (!drafter_->commit(batch, base_pos, stream_, err)) return false;

@@ -247,6 +247,165 @@ bool PinnedArena::copy_h2d_async(void* dst_dev, uint64_t offset, uint64_t bytes,
     return true;
 }
 
+namespace {
+
+int read_dma_batch_mode() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    static int s_mode = -1;
+    if (s_mode < 0) {
+        const char* env_v = std::getenv("EXTENSA_DMA_BATCH");
+        if (env_v && env_v[0] != '\0') {
+            const int v = std::atoi(env_v);
+            s_mode = (v <= 0) ? 0 : ((v >= 2) ? 2 : 1);
+        } else {
+#if CUDART_VERSION >= 13040
+            s_mode = 2;  // Batch + PreferOverlapWithCompute hint on CUDA 13.4+
+#else
+            s_mode = 1;  // Plain batch on CUDA 13.0..13.3
+#endif
+        }
+    }
+    return s_mode;
+#else
+    return 0;
+#endif
+}
+
+}  // namespace
+
+bool PinnedArena::copy_h2d_batch_async(const H2DBatchCopy* copies, size_t count, void* stream, std::string& err) const {
+    if (count == 0u) return true;
+    if (copies == nullptr || host_base_ == nullptr) {
+        err = "PinnedArena::copy_h2d_batch_async invalid arguments";
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto& c = copies[i];
+        if (c.bytes == 0u) continue;
+        if (c.dst_dev == nullptr || c.offset > capacity_ || c.bytes > capacity_ - c.offset) {
+            err = "PinnedArena::copy_h2d_batch_async range out of bounds";
+            return false;
+        }
+    }
+
+    auto fallback_individual = [&]() -> bool {
+        for (size_t i = 0; i < count; ++i) {
+            if (copies[i].bytes == 0u) continue;
+            if (!copy_h2d_async(copies[i].dst_dev, copies[i].offset, copies[i].bytes, stream, err)) return false;
+        }
+        return true;
+    };
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    const int mode = read_dma_batch_mode();
+    static std::atomic<bool> s_batch_runtime_disabled{false};
+    if (mode == 0 || stream == nullptr || file_backed_ ||
+        (!pinned_ && registered_slabs_.empty()) ||
+        s_batch_runtime_disabled.load(std::memory_order_relaxed)) {
+        return fallback_individual();
+    }
+
+    // Expand copies into slab-boundary-safe pinned segments; if any copy touches unpinned memory,
+    // fall back to individual copies (cudaMemcpyBatchAsync is only profitable for pinned H2D!).
+    constexpr size_t kMaxBatchChunk = 128u;
+    void* dst_arr[kMaxBatchChunk]{};
+    const void* src_arr[kMaxBatchChunk]{};
+    size_t sz_arr[kMaxBatchChunk]{};
+    size_t n_seg = 0u;
+
+    auto flush_chunk = [&]() -> bool {
+        if (n_seg == 0u) return true;
+        if (n_seg == 1u) {
+            const bool ok = cuda_copy_h2d_async(dst_arr[0], src_arr[0], sz_arr[0], stream, err);
+            n_seg = 0u;
+            return ok;
+        }
+        cudaMemcpyAttributes attr{};
+        attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+#if CUDART_VERSION >= 13040
+        attr.flags = (mode >= 2) ? cudaMemcpyFlagPreferOverlapWithCompute : cudaMemcpyFlagDefault;
+#else
+        attr.flags = cudaMemcpyFlagDefault;
+#endif
+        size_t attr_idx = 0u;
+        const cudaError_t st = cudaMemcpyBatchAsync(
+            dst_arr, src_arr, sz_arr, n_seg, &attr, &attr_idx, 1u, static_cast<cudaStream_t>(stream));
+        if (st == cudaErrorNotSupported || st == cudaErrorInvalidValue) {
+            // Driver/runtime rejected batched copy (e.g. older driver or unsupported memory type):
+            // gracefully fall back to individual copies for this chunk and disable batching.
+            (void) cudaGetLastError();
+            s_batch_runtime_disabled.store(true, std::memory_order_relaxed);
+            for (size_t k = 0; k < n_seg; ++k) {
+                if (!cuda_copy_h2d_async(dst_arr[k], src_arr[k], sz_arr[k], stream, err)) {
+                    n_seg = 0u;
+                    return false;
+                }
+            }
+            n_seg = 0u;
+            return true;
+        }
+        if (st != cudaSuccess) {
+            err = std::string("cudaMemcpyBatchAsync(H2D) failed: ") + cudaGetErrorString(st);
+            n_seg = 0u;
+            return false;
+        }
+        n_seg = 0u;
+        return true;
+    };
+
+    for (size_t i = 0; i < count; ++i) {
+        if (copies[i].bytes == 0u) continue;
+        if (!is_range_fully_pinned(copies[i].offset, copies[i].bytes)) {
+            if (!flush_chunk()) return false;
+            if (!copy_h2d_async(copies[i].dst_dev, copies[i].offset, copies[i].bytes, stream, err)) return false;
+            continue;
+        }
+        auto* dst = static_cast<uint8_t*>(copies[i].dst_dev);
+        uint64_t cur = copies[i].offset;
+        const uint64_t end = copies[i].offset + copies[i].bytes;
+        if (pinned_ && registered_slabs_.size() <= 1u) {
+            if (n_seg >= kMaxBatchChunk && !flush_chunk()) return false;
+            dst_arr[n_seg] = dst;
+            src_arr[n_seg] = host_base_ + cur;
+            sz_arr[n_seg] = static_cast<size_t>(end - cur);
+            ++n_seg;
+            continue;
+        }
+        while (cur < end) {
+            uint64_t slab_end = pinned_bytes_;
+            if (slab_bytes_ > 0) {
+                const size_t idx = static_cast<size_t>(cur / slab_bytes_);
+                if (idx < registered_slabs_.size()) {
+                    const auto& s = registered_slabs_[idx];
+                    if (cur >= s.offset && cur < s.offset + s.bytes) {
+                        slab_end = s.offset + s.bytes;
+                    }
+                }
+            } else {
+                for (const auto& s : registered_slabs_) {
+                    if (cur >= s.offset && cur < s.offset + s.bytes) {
+                        slab_end = s.offset + s.bytes;
+                        break;
+                    }
+                }
+            }
+            const uint64_t seg_end = std::min(end, slab_end);
+            const uint64_t seg_bytes = seg_end - cur;
+            if (n_seg >= kMaxBatchChunk && !flush_chunk()) return false;
+            dst_arr[n_seg] = dst;
+            src_arr[n_seg] = host_base_ + cur;
+            sz_arr[n_seg] = static_cast<size_t>(seg_bytes);
+            ++n_seg;
+            dst += seg_bytes;
+            cur = seg_end;
+        }
+    }
+    return flush_chunk();
+#else
+    return fallback_individual();
+#endif
+}
+
 bool PinnedArena::copy_h2d(void* dst_dev, uint64_t offset, uint64_t bytes, std::string& err) const {
     if (bytes == 0) return true;
     if (host_base_ == nullptr || offset > capacity_ || bytes > capacity_ - offset) {
@@ -312,7 +471,11 @@ bool PinnedArena::init(uint64_t capacity_bytes,
         }
         if (const char* env_mp = std::getenv("EXTENSA_PIN_MAX_MIB")) {
             const long v = std::atol(env_mp);
-            if (v >= 0l) eff_max_pin = static_cast<uint64_t>(v) << 20;
+            if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
+        }
+        if (const char* env_cl = std::getenv("EXTENSA_PIN_CEILING_MIB")) {
+            const long v = std::atol(env_cl);
+            if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
         }
     }
 
@@ -364,22 +527,34 @@ bool PinnedArena::init(uint64_t capacity_bytes,
                 }
 
                 // Zero-cliff slab-by-slab registration: pin contiguous 2 MiB THP slabs up to plan.target_pin_bytes.
-                registered_slabs_.reserve(plan.num_slabs);
-                for (uint64_t off = 0; off < plan.target_pin_bytes; off += plan.slab_bytes) {
-                    const uint64_t len = std::min(plan.slab_bytes, plan.target_pin_bytes - off);
+                // If a large 512 MiB slab fails under OS THP fragmentation, step down to 64 MiB slabs
+                // so pinned memory doesn't swing wildly by 1-2 GiB across runs!
+                registered_slabs_.reserve(plan.num_slabs + 8u);
+                bool uniform_slabs = true;
+                uint64_t off = 0;
+                uint64_t cur_slab = plan.slab_bytes;
+                constexpr uint64_t kFallbackSlab = 64ull << 20;
+                while (off < plan.target_pin_bytes) {
+                    const uint64_t len = std::min(cur_slab, plan.target_pin_bytes - off);
                     if (!already_faulted) {
                         fault_thp_range(host_base_ + off, len);
                     }
                     if (cudaHostRegister(host_base_ + off, len, cudaHostRegisterDefault) == cudaSuccess) {
                         registered_slabs_.push_back(RegisteredSlab{off, len});
-                        pinned_bytes_ = off + len;
+                        off += len;
+                        pinned_bytes_ = off;
                     } else {
                         (void) cudaGetLastError();
+                        if (cur_slab > kFallbackSlab) {
+                            cur_slab = kFallbackSlab;
+                            uniform_slabs = false;
+                            continue;
+                        }
                         break;
                     }
                 }
                 if (pinned_bytes_ > 0) {
-                    slab_bytes_ = plan.slab_bytes;
+                    slab_bytes_ = uniform_slabs ? plan.slab_bytes : 0ull;
                     registered_ = true;
                     pinned_ = (pinned_bytes_ >= aligned_cap);
                 }
@@ -672,6 +847,17 @@ void cuda_graph_exec_destroy(void* graph_exec) {
     if (graph_exec != nullptr) {
         cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(graph_exec));
     }
+}
+
+bool cuda_get_device(int& out_device, std::string& err) {
+    int dev = 0;
+    if (!check_cuda(cudaGetDevice(&dev), "cudaGetDevice", err)) return false;
+    out_device = dev;
+    return true;
+}
+
+bool cuda_set_device(int device, std::string& err) {
+    return check_cuda(cudaSetDevice(device), "cudaSetDevice", err);
 }
 
 void cuda_device_reset() {

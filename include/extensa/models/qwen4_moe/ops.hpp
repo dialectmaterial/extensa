@@ -53,6 +53,7 @@ bool gr_pre_gated_mix(const float* xn_dev,
                       uint32_t batch = 1);
 
 // Vectorized HC gated mix reading BF16 gate (halves hc.up output + mix input GDDR7 bandwidth!).
+// If mixed_bf16_dev != nullptr, simultaneously emits BF16 copy in-register (eliminates separate F32->BF16 pass!).
 bool gr_pre_gated_mix_bf16_gate(const float* xn_dev,
                                 const uint16_t* gate_bf16_dev,
                                 float* mixed_dev,
@@ -60,9 +61,11 @@ bool gr_pre_gated_mix_bf16_gate(const float* xn_dev,
                                 uint32_t hc,
                                 void* stream,
                                 std::string& err,
-                                uint32_t batch = 1);
+                                uint32_t batch = 1,
+                                uint16_t* mixed_bf16_dev = nullptr);
 
 // Phase 7C: Vectorized HC gated mix reading BOTH BF16 xn & BF16 gate (halves xn bandwidth & keeps tile L2-resident!).
+// If mixed_bf16_dev != nullptr, simultaneously emits BF16 copy in-register (eliminates separate F32->BF16 pass!).
 bool gr_pre_gated_mix_bf16_xn_gate(const uint16_t* xn_bf16_dev,
                                    const uint16_t* gate_bf16_dev,
                                    float* mixed_dev,
@@ -70,7 +73,8 @@ bool gr_pre_gated_mix_bf16_xn_gate(const uint16_t* xn_bf16_dev,
                                    uint32_t hc,
                                    void* stream,
                                    std::string& err,
-                                   uint32_t batch = 1);
+                                   uint32_t batch = 1,
+                                   uint16_t* mixed_bf16_dev = nullptr);
 
 // Phase 7C: Single-CTA-per-token fused HC prefill kernel (hidden==2048, hc==4):
 //   - Optional post-residual update: R[b,c,d] += block_out[b,d] * (2 * sigmoid(prev_inject[b,c] / 4))
@@ -141,6 +145,39 @@ bool ple_gate_broadcast(const float* key_dev,
                         void* stream,
                         std::string& err,
                         uint32_t batch = 1);
+
+// Phase 8C: Fused PLE post-GEMM glue (replaces rmsnorm(key) + rmsnorm(query) + ple_gate_broadcast + rmsnorm(gated)):
+//   Reads key_raw [batch, hc*H], R [batch, hc*H], val [batch, H] ONCE in registers and writes ONLY:
+//     - norm_out_dev [batch, hc*H] (input to dilated conv1d)
+//     - gate_scalars_dev [batch, hc] (per-stream scalar g_c for fused residual broadcast)
+bool ple_norm_gate_conv_norm(const float* key_raw_dev,
+                             const float* R_dev,
+                             const float* val_dev,
+                             const float* norm_key_dev,
+                             const float* norm_query_dev,
+                             const float* norm_conv_dev,
+                             float* norm_out_dev,
+                             float* gate_scalars_dev,
+                             uint32_t hidden,
+                             uint32_t hc,
+                             float eps,
+                             void* stream,
+                             std::string& err,
+                             uint32_t batch = 1);
+
+// Phase 8C: Batched PLE dilated conv1d + gated val residual (eliminates 275 MB materialized `gated` buffer!).
+bool ple_dilated_conv_residual_gated_window(float* hist_dev,
+                                            const float* norm_dev,
+                                            const float* conv_w_dev,
+                                            const float* val_dev,
+                                            const float* gate_scalars_dev,
+                                            float* R_dev,
+                                            uint32_t hidden,
+                                            uint32_t hc,
+                                            uint32_t batch,
+                                            void* stream,
+                                            std::string& err,
+                                            bool write_hist = true);
 
 // PLE dilated conv1d (kernel=4, dilation=3, 9-row history) + SiLU + in-place R residual + history shift.
 // hist_dev layout: [hc_dim, 9] (channel-major, 9 oldest-to-newest normalized history slots).
