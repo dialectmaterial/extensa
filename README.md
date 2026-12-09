@@ -76,15 +76,18 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwe
 ```
 
 #### Windows (Native MSVC + Ninja + IOCP)
-Open an **x64 Native Tools Command Prompt for VS 2022/2026** (or run `vcvars64.bat`), install PCRE2 with `vcpkg`, and build natively — no MSYS2 or MinGW required:
+Open an **x64 Native Tools Command Prompt for VS 2022** (or run `vcvars64.bat`, or source MSVC + CUDA into an MSYS2/UCRT64 shell), install PCRE2 with `vcpkg`, and build natively:
 ```bat
-vcpkg install pcre2:x64-windows
+:: Recommended: static MSVC runtime (/MT) + static PCRE2 (no pcre2-8.dll / vcruntime DLL dependency; works in PowerShell & MSYS2)
+vcpkg install pcre2:x64-windows-static
+python configure.py --models=qwen4_moe --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
+ninja
+build\extensa-test.exe
 
+:: Or dynamic (/MD + pcre2-8.dll on PATH):
+vcpkg install pcre2:x64-windows
 python configure.py --models=qwen4_moe --pcre2-dir C:\vcpkg\installed\x64-windows
 ninja
-
-:: Ensure pcre2-8.dll is on PATH (or pass --pcre2-static with pcre2:x64-windows-static)
-build\extensa-test.exe
 ```
 Windows uses native **IOCP overlapped async I/O** (`FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`, or `--buffered-ple`), **Winsock2** (`WSAPoll`), `CreateFileMappingA`/`MapViewOfFile`, `GetLogicalProcessorInformationEx` hybrid P+E core discovery, and dynamic `vulkan-1.dll` loading for opt-in Vulkan iGPU offload (`EXTENSA_IGPU=1`).
 

@@ -3244,6 +3244,10 @@ void test_top3_vk_igpu_nvfp4_parity() {
     };
     const double r_full = rel_l2(y_igpu, y_cpu);
     const double r_hyb = rel_l2(y_hyb, y_cpu);
+    if (!(r_full < 0.025 && r_hyb < 0.02)) {
+        std::fprintf(stderr, "[FAIL] top3_vk_igpu_nvfp4_parity (%s | full_rel=%.4f, hyb_rel=%.4f)\n",
+                     info.c_str(), r_full, r_hyb);
+    }
     EXTENSA_ASSERT(r_full < 0.025 && r_hyb < 0.02);
     igpu.release();
     std::printf("[PASS] top3_vk_igpu_nvfp4_parity (%s | full_rel=%.4f, hyb_rel=%.4f)\n",

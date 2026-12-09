@@ -10,6 +10,16 @@ jobs:
   build-windows:
     # Pin windows-2022 (VS 2022 / MSVC 14.4x) because CUDA 12.8's cudafe++ crashes on VS 2026 (MSVC 14.52) STL headers.
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: dynamic-md
+            triplet: x64-windows
+            extra_flags: ""
+          - name: static-mt
+            triplet: x64-windows-static
+            extra_flags: "--static"
     steps:
       - uses: actions/checkout@v4
 
@@ -18,11 +28,11 @@ jobs:
         with:
           arch: x64
 
-      - name: Install Ninja & PCRE2 (vcpkg)
+      - name: Install Ninja & PCRE2 (vcpkg ${{ matrix.triplet }})
         shell: cmd
         run: |
           choco install -y ninja
-          vcpkg install pcre2:x64-windows
+          vcpkg install pcre2:${{ matrix.triplet }}
 
       - name: Install CUDA Toolkit
         uses: Jimver/cuda-toolkit@v0.2.21
@@ -30,10 +40,10 @@ jobs:
           cuda: '12.8.0'
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
 
-      - name: Configure Ninja build (MSVC + NVCC, all models)
+      - name: Configure Ninja build (MSVC + NVCC, ${{ matrix.name }})
         shell: cmd
         run: |
-          python configure.py --models=qwen4_moe,inkling2_mini --cuda-arch=89 --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\x64-windows"
+          python configure.py --models=qwen4_moe,inkling2_mini --cuda-arch=89 --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\${{ matrix.triplet }}" ${{ matrix.extra_flags }}
 
       - name: Build extensa.exe and extensa-test.exe
         shell: cmd

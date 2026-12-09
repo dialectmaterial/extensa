@@ -114,6 +114,33 @@ struct VkPhysicalDeviceMaintenance3Properties {
     uint32_t maxPerSetDescriptors;
     VkDeviceSize maxMemoryAllocationSize;
 };
+struct VkPhysicalDeviceSubgroupProperties {
+    uint32_t sType;
+    void* pNext;
+    uint32_t subgroupSize;
+    VkFlags supportedStages;
+    VkFlags supportedOperations;
+    VkBool32 quadOperationsInAllStages;
+};
+struct VkPhysicalDeviceSubgroupSizeControlProperties {
+    uint32_t sType;
+    void* pNext;
+    uint32_t minSubgroupSize;
+    uint32_t maxSubgroupSize;
+    uint32_t maxComputeWorkgroupSubgroups;
+    VkFlags requiredSubgroupSizeStages;
+};
+struct VkPhysicalDeviceSubgroupSizeControlFeatures {
+    uint32_t sType;
+    void* pNext;
+    VkBool32 subgroupSizeControl;
+    VkBool32 computeFullSubgroups;
+};
+struct VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
+    uint32_t sType;
+    void* pNext;
+    uint32_t requiredSubgroupSize;
+};
 struct VkExternalMemoryBufferCreateInfo {
     uint32_t sType;
     const void* pNext;
@@ -443,6 +470,8 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     uint32_t comp_qf = 0;
     uint64_t min_host_align = 4096;
     uint64_t max_alloc_bytes = 0;
+    bool use_req_sg32 = false;
+    bool need_sg_ctrl_ext = false;
     std::string dev_name;
 
     for (VkPhysicalDevice pd : pdevs) {
@@ -452,17 +481,17 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
         const uint32_t dtype = *reinterpret_cast<uint32_t*>(props + 16);
         if (dtype != 1u) continue;  // VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU only!
         if (api_ver < ((1u << 22) | (2u << 12))) continue;
+        const bool has_vk13 = (api_ver >= ((1u << 22) | (3u << 12)));
 
         uint32_t n_ext = 0;
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &n_ext, nullptr);
         std::vector<VkExtensionProperties> exts(n_ext);
         if (n_ext > 0) vkEnumerateDeviceExtensionProperties(pd, nullptr, &n_ext, exts.data());
         bool has_ext_host = false;
+        bool has_sg_ctrl_ext = false;
         for (const auto& e : exts) {
-            if (std::strcmp(e.extensionName, "VK_EXT_external_memory_host") == 0) {
-                has_ext_host = true;
-                break;
-            }
+            if (std::strcmp(e.extensionName, "VK_EXT_external_memory_host") == 0) has_ext_host = true;
+            if (std::strcmp(e.extensionName, "VK_EXT_subgroup_size_control") == 0) has_sg_ctrl_ext = true;
         }
         if (!has_ext_host) continue;
 
@@ -479,15 +508,28 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
         }
         if (found_qf < 0) continue;
 
-        VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh{1000178002, nullptr, 4096};
+        // Shaders require 32-lane subgroups (tid & 31, subgroupShuffle, subgroupAdd).
+        // Intel Iris Xe on Windows defaults Gen12 compute shaders to SIMD16 unless requiredSubgroupSize=32 is requested.
+        VkPhysicalDeviceSubgroupSizeControlProperties sg_ctrl{1000225000, nullptr, 0, 0, 0, 0};
+        VkPhysicalDeviceSubgroupProperties sg_props{
+            1000094000, (has_vk13 || has_sg_ctrl_ext) ? static_cast<void*>(&sg_ctrl) : nullptr, 0, 0, 0, 0};
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh{1000178002, &sg_props, 4096};
         VkPhysicalDeviceMaintenance3Properties m3{1000168000, &emh, 0, 0};
         VkPhysicalDeviceProperties2 p2{1000059001, &m3, {}};
         vkGetPhysicalDeviceProperties2(pd, &p2);
+
+        const bool can_req_sg32 = (has_vk13 || has_sg_ctrl_ext) &&
+                                  sg_ctrl.minSubgroupSize <= 32u &&
+                                  sg_ctrl.maxSubgroupSize >= 32u &&
+                                  (sg_ctrl.requiredSubgroupSizeStages & 0x20u) != 0u;
+        if (!can_req_sg32 && sg_props.subgroupSize != 32u) continue;
 
         igpu = pd;
         comp_qf = static_cast<uint32_t>(found_qf);
         min_host_align = std::max<uint64_t>(4096, emh.minImportedHostPointerAlignment);
         max_alloc_bytes = m3.maxMemoryAllocationSize;
+        use_req_sg32 = can_req_sg32;
+        need_sg_ctrl_ext = (can_req_sg32 && !has_vk13);
         dev_name = reinterpret_cast<const char*>(props + 20);
         break;
     }
@@ -495,7 +537,7 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     if (!igpu) {
         vkDestroyInstance(inst, nullptr);
         extensa::compat::dl_close(lib);
-        info = "no integrated Vulkan GPU with VK_EXT_external_memory_host";
+        info = "no integrated Vulkan GPU with VK_EXT_external_memory_host + subgroupSize=32";
         return false;
     }
 
@@ -520,12 +562,15 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     VkDeviceQueueCreateInfo qci{2, nullptr, 0, comp_qf, 1, &prio};
     VkPhysicalDeviceFeatures feats{};
     feats.f[48] = 1;  // shaderInt64
+    VkPhysicalDeviceSubgroupSizeControlFeatures sg_feat{1000225002, nullptr, 1, 0};
     VkPhysicalDeviceVulkan12Features v12{};
     v12.sType = 51;  // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+    v12.pNext = use_req_sg32 ? static_cast<void*>(&sg_feat) : nullptr;
     v12.shaderFloat16 = 1;
     v12.bufferDeviceAddress = 1;
-    const char* dev_exts[] = {"VK_EXT_external_memory_host"};
-    VkDeviceCreateInfo dci{3, &v12, 0, 1, &qci, 0, nullptr, 1, dev_exts, &feats};
+    const char* dev_exts[2] = {"VK_EXT_external_memory_host", "VK_EXT_subgroup_size_control"};
+    const uint32_t dev_ext_count = need_sg_ctrl_ext ? 2u : 1u;
+    VkDeviceCreateInfo dci{3, &v12, 0, 1, &qci, 0, nullptr, dev_ext_count, dev_exts, &feats};
     VkDevice dev = nullptr;
     if (vkCreateDevice(igpu, &dci, nullptr, &dev) != 0 || !dev) {
         vkDestroyInstance(inst, nullptr);
@@ -734,8 +779,10 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
         info = "failed to create SPIR-V shader modules";
         return false;
     }
-    VkComputePipelineCreateInfo pgu_ci{29, nullptr, 0, {18, nullptr, 0, 0x20, impl_->sm_gu, "main", nullptr}, impl_->pl, 0, -1};
-    VkComputePipelineCreateInfo pda_ci{29, nullptr, 0, {18, nullptr, 0, 0x20, impl_->sm_da, "main", nullptr}, impl_->pl, 0, -1};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg32{1000225001, nullptr, 32u};
+    const void* stage_pnext = use_req_sg32 ? static_cast<const void*>(&req_sg32) : nullptr;
+    VkComputePipelineCreateInfo pgu_ci{29, nullptr, 0, {18, stage_pnext, 0, 0x20, impl_->sm_gu, "main", nullptr}, impl_->pl, 0, -1};
+    VkComputePipelineCreateInfo pda_ci{29, nullptr, 0, {18, stage_pnext, 0, 0x20, impl_->sm_da, "main", nullptr}, impl_->pl, 0, -1};
     if (vkCreateComputePipelines(dev, 0, 1, &pgu_ci, nullptr, &impl_->pipe_gu) != 0 ||
         vkCreateComputePipelines(dev, 0, 1, &pda_ci, nullptr, &impl_->pipe_da) != 0) {
         release();
@@ -795,6 +842,8 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
         vkCmdBindPipeline(cmd, 1, impl_->pipe_da);
         vkCmdBindDescriptorSets(cmd, 1, impl_->pl, 0, 1, &impl_->dsets[1], 0, nullptr);
         vkCmdDispatch(cmd, 512u, 1u, 1u);
+        VkMemoryBarrier mb_host{46, nullptr, 0x40u, 0x2000u};  // SHADER_WRITE -> HOST_READ
+        vkCmdPipelineBarrier(cmd, 0x800u, 0x4000u, 0, 1, &mb_host, 0, nullptr, 0, nullptr);
         vkEndCommandBuffer(cmd);
     }
 
@@ -809,9 +858,10 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     ready_ = true;
     in_flight_ = false;
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "%s (zero-copy %.2f GiB BDA=0x%llx, mt=%u)",
+    std::snprintf(buf, sizeof(buf), "%s (zero-copy %.2f GiB BDA=0x%llx, mt=%u, sg=32%s)",
                   device_name_.c_str(), static_cast<double>(host_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
-                  static_cast<unsigned long long>(impl_->arena_bda), import_mt);
+                  static_cast<unsigned long long>(impl_->arena_bda), import_mt,
+                  use_req_sg32 ? "req" : "def");
     info = buf;
     return true;
 }

@@ -69,27 +69,86 @@ def _version_key(path):
     return (0, 0)
 
 
+def _is_windows_host():
+    return sys.platform in ("win32", "msys", "cygwin")
+
+
+def _normalize_win_path(path):
+    """Convert MSYS/Git-Bash paths like /c/Program Files/... to C:\\Program Files\\..."""
+    if not path:
+        return path
+    m = re.match(r"^/([a-zA-Z])(?:/(.*))?$", path)
+    if m:
+        drive = m.group(1).upper()
+        rest = (m.group(2) or "").replace("/", "\\")
+        return f"{drive}:\\{rest}" if rest else f"{drive}:\\"
+    return path.replace("/", "\\")
+
+
+def _win_path_exists(path):
+    if not path:
+        return False
+    if os.path.exists(path):
+        return True
+    norm = _normalize_win_path(path)
+    if norm != path and os.path.exists(norm):
+        return True
+    if sys.platform != "win32":
+        posix = norm.replace("\\", "/")
+        if os.path.exists(posix):
+            return True
+        m = re.match(r"^([a-zA-Z]):/(.*)$", posix)
+        if m and os.path.exists(f"/{m.group(1).lower()}/{m.group(2)}"):
+            return True
+    return False
+
+
+def _win_dir_exists(path):
+    if not path:
+        return False
+    if os.path.isdir(path):
+        return True
+    norm = _normalize_win_path(path)
+    if norm != path and os.path.isdir(norm):
+        return True
+    if sys.platform != "win32":
+        posix = norm.replace("\\", "/")
+        if os.path.isdir(posix):
+            return True
+        m = re.match(r"^([a-zA-Z]):/(.*)$", posix)
+        if m and os.path.isdir(f"/{m.group(1).lower()}/{m.group(2)}"):
+            return True
+    return False
+
+
 def detect_cuda_path(target_os="linux"):
-    host_is_win = sys.platform == "win32"
+    host_is_win = _is_windows_host()
     if target_os == "windows":
         env_home = os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME")
         if env_home:
-            if host_is_win and os.path.exists(os.path.join(env_home, "bin", "nvcc.exe")):
-                return env_home.rstrip("\\/")
-            if not host_is_win and not env_home.startswith("/"):
-                return env_home.rstrip("\\/")
+            env_norm = _normalize_win_path(env_home).rstrip("\\/")
+            if host_is_win and _win_path_exists(_win_join(env_norm, "bin", "nvcc.exe")):
+                return env_norm
+            if not host_is_win and (not env_home.startswith("/") or re.match(r"^/[a-zA-Z]/", env_home)):
+                return env_norm
         if host_is_win:
             nvcc_bin = shutil.which("nvcc.exe") or shutil.which("nvcc")
             if nvcc_bin:
-                cand = os.path.dirname(os.path.dirname(os.path.realpath(nvcc_bin)))
-                if os.path.exists(os.path.join(cand, "include", "cuda_runtime.h")):
-                    return cand.rstrip("\\/")
-            prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-            cuda_root = os.path.join(prog_files, "NVIDIA GPU Computing Toolkit", "CUDA")
-            versions = sorted(glob.glob(os.path.join(cuda_root, "v*")), key=_version_key, reverse=True)
+                cand = _normalize_win_path(os.path.dirname(os.path.dirname(os.path.realpath(nvcc_bin)))).rstrip("\\/")
+                if _win_path_exists(_win_join(cand, "include", "cuda_runtime.h")):
+                    return cand
+            prog_files = _normalize_win_path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+            cuda_root = _win_join(prog_files, "NVIDIA GPU Computing Toolkit", "CUDA")
+            search_root = cuda_root
+            if sys.platform in ("msys", "cygwin"):
+                m = re.match(r"^([a-zA-Z]):\\(.*)$", cuda_root)
+                if m:
+                    search_root = f"/{m.group(1).lower()}/{m.group(2).replace(chr(92), '/')}"
+            versions = sorted(glob.glob(os.path.join(search_root, "v*")), key=_version_key, reverse=True)
             for cand in versions:
-                if os.path.exists(os.path.join(cand, "bin", "nvcc.exe")):
-                    return cand.rstrip("\\/")
+                cand_win = _normalize_win_path(cand).rstrip("\\/")
+                if _win_path_exists(_win_join(cand_win, "bin", "nvcc.exe")):
+                    return cand_win
         return r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0"
 
     env_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
@@ -106,48 +165,69 @@ def detect_cuda_path(target_os="linux"):
     return "/opt/cuda"
 
 
-def detect_pcre2_windows(pcre2_dir=None, pcre2_static=False):
-    """Locate PCRE2 include/lib prefix and library name on Windows."""
-    host_is_win = sys.platform == "win32"
+def detect_pcre2_windows(pcre2_dir=None, pcre2_static=False, static_crt=False):
+    """Locate PCRE2 include/lib prefix, library filename, static-PCRE2 flag, and /MT CRT flag on Windows."""
+    host_is_win = _is_windows_host()
+    want_static = bool(pcre2_static or static_crt)
     candidates = []
     if pcre2_dir:
-        candidates.append(pcre2_dir)
+        candidates.append(_normalize_win_path(pcre2_dir))
     if os.environ.get("PCRE2_DIR"):
-        candidates.append(os.environ["PCRE2_DIR"])
-    triplet = "x64-windows-static" if pcre2_static else "x64-windows"
+        candidates.append(_normalize_win_path(os.environ["PCRE2_DIR"]))
+    triplet = "x64-windows-static" if want_static else "x64-windows"
     for env_var in ("VCPKG_ROOT", "VCPKG_INSTALLATION_ROOT"):
         root = os.environ.get(env_var)
         if root:
-            candidates.append(os.path.join(root, "installed", triplet))
-            if not pcre2_static:
-                candidates.append(os.path.join(root, "installed", "x64-windows-static"))
+            root_w = _normalize_win_path(root)
+            candidates.append(_win_join(root_w, "installed", triplet))
+            if not want_static:
+                candidates.append(_win_join(root_w, "installed", "x64-windows-static"))
     if host_is_win:
-        candidates.append(os.path.join(r"C:\vcpkg\installed", triplet))
-        if not pcre2_static:
+        candidates.append(_win_join(r"C:\vcpkg\installed", triplet))
+        if not want_static:
             candidates.append(r"C:\vcpkg\installed\x64-windows-static")
 
     chosen = None
+    explicit_norm = _normalize_win_path(pcre2_dir).rstrip("\\/") if pcre2_dir else None
     for cand in candidates:
         cand = cand.rstrip("\\/")
         if not cand:
             continue
-        if pcre2_dir and cand == pcre2_dir.rstrip("\\/"):
+        if explicit_norm and cand == explicit_norm:
             chosen = cand
             break
-        if os.path.exists(os.path.join(cand, "include", "pcre2.h")):
+        if _win_path_exists(_win_join(cand, "include", "pcre2.h")):
             chosen = cand
             break
 
-    is_static = bool(pcre2_static)
+    chosen_lower = (chosen or "").lower()
+    is_static_triplet = ("-static" in chosen_lower)
+    is_static_md_triplet = ("-static-md" in chosen_lower)
+
+    is_static = bool(want_static or is_static_triplet)
+    use_mt = bool(static_crt or (is_static and not is_static_md_triplet))
+
     lib_name = "pcre2-8-static.lib" if is_static else "pcre2-8.lib"
-    if chosen and os.path.isdir(os.path.join(chosen, "lib")):
-        lib_dir = os.path.join(chosen, "lib")
-        if not is_static and not os.path.exists(os.path.join(lib_dir, "pcre2-8.lib")):
-            if os.path.exists(os.path.join(lib_dir, "pcre2-8-static.lib")):
-                is_static = True
+    if chosen and _win_dir_exists(_win_join(chosen, "lib")):
+        lib_dir = _win_join(chosen, "lib")
+        has_static_name = _win_path_exists(_win_join(lib_dir, "pcre2-8-static.lib"))
+        has_plain_name = _win_path_exists(_win_join(lib_dir, "pcre2-8.lib"))
+        if is_static:
+            # vcpkg x64-windows-static installs static library as pcre2-8.lib (or pcre2-8-static.lib in some builds)
+            if has_static_name:
                 lib_name = "pcre2-8-static.lib"
+            elif has_plain_name:
+                lib_name = "pcre2-8.lib"
+        else:
+            if has_plain_name:
+                lib_name = "pcre2-8.lib"
+            elif has_static_name:
+                lib_name = "pcre2-8-static.lib"
+                is_static = True
+                if not is_static_md_triplet:
+                    use_mt = True
 
-    return chosen, lib_name, is_static
+    return chosen, lib_name, is_static, use_mt
 
 
 def detect_cuda_arch():
@@ -200,15 +280,16 @@ def _win_join(base, *rest):
 
 
 def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines):
-    pcre2_dir, pcre2_lib, pcre2_is_static = detect_pcre2_windows(
-        pcre2_dir=args.pcre2_dir, pcre2_static=args.pcre2_static
+    pcre2_dir, pcre2_lib, pcre2_is_static, use_mt = detect_pcre2_windows(
+        pcre2_dir=args.pcre2_dir, pcre2_static=args.pcre2_static, static_crt=args.static
     )
 
-    cuda_root = args.cuda_path.rstrip("\\/")
+    cuda_root = _normalize_win_path(args.cuda_path).rstrip("\\/")
     cuda_inc = _win_join(cuda_root, "include")
     cuda_lib = _win_join(cuda_root, "lib", "x64")
     nvcc = _win_join(cuda_root, "bin", "nvcc.exe")
     gencode = f"arch=compute_{args.cuda_arch},code=sm_{args.cuda_arch}"
+    crt_flag = "/MT" if use_mt else "/MD"
 
     msvc_defs = ["NOMINMAX", "WIN32_LEAN_AND_MEAN", "_CRT_SECURE_NO_WARNINGS"] + defines
     if pcre2_is_static:
@@ -232,7 +313,7 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines):
 
     link_debug = "/DEBUG " if args.debug else ""
     xcompiler = (
-        f"/std:c++20,/utf-8,{cu_host_opt},/EHsc,/GR-,/MD,"
+        f"/std:c++20,/utf-8,{cu_host_opt},/EHsc,/GR-,{crt_flag},"
         "/DNOMINMAX,/DWIN32_LEAN_AND_MEAN,/D_CRT_SECURE_NO_WARNINGS"
     )
 
@@ -243,7 +324,7 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines):
         "cxx = cl.exe",
         f"nvcc = {nvcc}",
         "link = link.exe",
-        f"cxxflags = /nologo /std:c++20 /utf-8 {cxx_opt} /EHsc /GR- /MD /W3 {inc_flags} {def_cxx}",
+        f"cxxflags = /nologo /std:c++20 /utf-8 {cxx_opt} /EHsc /GR- {crt_flag} /W3 {inc_flags} {def_cxx}",
         f"nvccflags = -std=c++20 {cu_opt} -gencode {gencode} --expt-relaxed-constexpr -allow-unsupported-compiler -Xcompiler {xcompiler} {cu_inc_flags} {def_cu}",
         f"ldflags = {link_debug}{libpath_flags} cudart.lib cublas.lib {pcre2_lib} ws2_32.lib kernel32.lib",
         "",
@@ -285,7 +366,8 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines):
 
     summary = (
         f"Configured {args.out}: target=windows, models={models}, cuda='{cuda_root}', "
-        f"arch=sm_{args.cuda_arch}, pcre2='{pcre2_dir or 'env'}' ({pcre2_lib}), cxx='{cxx_opt}'"
+        f"arch=sm_{args.cuda_arch}, pcre2='{pcre2_dir or 'env'}' ({pcre2_lib}, static={pcre2_is_static}), "
+        f"crt={crt_flag}, cxx='{cxx_opt}'"
     )
     return lines, summary
 
@@ -370,13 +452,15 @@ def main():
     ap.add_argument("--pcre2-dir", default=None,
                     help="PCRE2 prefix containing include/ and lib/ on Windows (e.g. C:\\vcpkg\\installed\\x64-windows)")
     ap.add_argument("--pcre2-static", action="store_true",
-                    help="Link against static PCRE2 (pcre2-8-static.lib + /DPCRE2_STATIC) on Windows")
+                    help="Link against static PCRE2 (+ /DPCRE2_STATIC, /MT unless x64-windows-static-md) on Windows")
+    ap.add_argument("--static", action="store_true",
+                    help="Build Windows binaries with static MSVC runtime (/MT) and static PCRE2 (x64-windows-static)")
     ap.add_argument("--portable", action="store_true", help="Build portable x86_64 AVX2 binary (no -march=native/-mavxvnni)")
     ap.add_argument("--lto", action="store_true", help="Enable GCC link-time optimization (-flto=auto) for C++ translation units on Linux")
     ap.add_argument("--debug", action="store_true", help="Build with debug symbols")
     args = ap.parse_args()
 
-    target_os = ("windows" if sys.platform == "win32" else "linux") if args.target_os == "auto" else args.target_os
+    target_os = ("windows" if _is_windows_host() else "linux") if args.target_os == "auto" else args.target_os
     if args.cuda_path is None:
         args.cuda_path = detect_cuda_path(target_os=target_os)
     if args.cuda_arch is None:
