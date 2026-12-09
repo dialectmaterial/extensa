@@ -1,6 +1,7 @@
 #include "extensa/core/expert_store.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
+#include "extensa/ops/gemv.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/core/sampling.hpp"
@@ -890,6 +891,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         engine.reset();
         drafter.reset();
         weights.reset();
+        ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
         cuda_device_reset();
         std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");
     };
@@ -1302,6 +1304,7 @@ int cmd_serve_inkling2(const std::string& model_dir,
         facade = server::ServeEngine{};
         engine.reset();
         weights.reset();
+        ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
         cuda_device_reset();
         std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");
     };

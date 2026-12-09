@@ -410,13 +410,8 @@ void launch_screen_stage1(uint32_t batch,
 
 // -----------------------------------------------------------------------------
 // Q6_32 Sector-Aligned Q6Block1024 (800 B = exact 25 x 32-B GDDR7 sectors!) TC GEMV
+// (Q6Block1024Pod is defined in gemv_common.cuh)
 // -----------------------------------------------------------------------------
-struct Q6Block1024Pod {
-    uint2 lo[64];      // 512 B: 16 exact 32-B sectors (half2-interleaved low-4-bits)
-    uint2 hi_pair[32]; // 256 B: 8 exact 32-B sectors (paired K=64 even/odd high-2-bits)
-    uint8_t gs[32];    //  32 B: 1 exact 32-B sector (32 FP8-E4M3 group scales)
-};
-static_assert(sizeof(Q6Block1024Pod) == 800);
 
 // Parallel 3-instruction half2 Q6 unpack: unpacks (even, odd) 6-bit weights simultaneously!
 // (Reverted q6_h2_unpack_fma: extra nb0/nb1 registers regressed hc/gdn/qsa by +2.4-4.8% on sm_120a.)
@@ -798,23 +793,6 @@ gemv_q6_tc_batch8_gather_kernel(const uint8_t* __restrict__ blocks,
     ::extensa::pdl_trigger();
 }
 
-// Monotonic uint64 order key for fused lm_head argmax/top-K (bit-exact with ops.cu f32_id_order_key).
-__device__ __forceinline__ uint64_t q6_lmhead_order_key(float v, uint32_t id) {
-    if (isnan(v)) v = -FLT_MAX;
-    if (v == 0.0f) v = 0.0f;
-    const uint32_t bits = __float_as_uint(v);
-    const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-    return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - id);
-}
-__device__ __forceinline__ float q6_lmhead_key_to_f32(uint64_t key) {
-    const uint32_t ordered = static_cast<uint32_t>(key >> 32);
-    const uint32_t bits = (ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered;
-    return __uint_as_float(bits);
-}
-__device__ __forceinline__ int32_t q6_lmhead_key_to_id(uint64_t key) {
-    return static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key & 0xFFFFFFFFull));
-}
-
 // Zero-loop 16-rows/CTA 4-warp Split-K fused Q6_32 lm_head + exact argmax:
 // Identical inner loop & occupancy to gemv_q6_tc_batch8_small_kernel, except warp 0 reduces its 16 rows
 // via 3 warp shuffles and writes 1 uint64_t order key per batch column (16x less DRAM traffic than FP32 logits!).
@@ -959,26 +937,6 @@ gemv_q6_lmhead_argmax_finalize_kernel(const uint64_t* __restrict__ cta_best,
             if (o > wb) wb = o;
         }
         if (tid == 0u) out_ids[b] = q6_lmhead_key_to_id(wb);
-    }
-}
-
-// Helper: in-place descending bitonic sort of 128 uint64_t keys in shared memory using 128 threads (64 active pairs).
-__device__ __forceinline__ void bitonic_sort_128_desc_128t(uint64_t* s_arr, uint32_t tid) {
-    for (uint32_t k_len = 2u; k_len <= 128u; k_len <<= 1) {
-        for (uint32_t j_step = k_len >> 1; j_step > 0u; j_step >>= 1) {
-            if (tid < 64u) {
-                const uint32_t lo = ((tid & ~(j_step - 1u)) << 1) | (tid & (j_step - 1u));
-                const uint32_t hi = lo | j_step;
-                const bool desc = ((lo & k_len) == 0u);
-                const uint64_t a = s_arr[lo];
-                const uint64_t b = s_arr[hi];
-                if (desc ? (a < b) : (a > b)) {
-                    s_arr[lo] = b;
-                    s_arr[hi] = a;
-                }
-            }
-            __syncthreads();
-        }
     }
 }
 
@@ -1563,6 +1521,9 @@ bool gemv_q6_batch(const Q6Matrix& w,
         err = "gemv_q6_batch requires cols % 1024 == 0";
         return false;
     }
+    if (detail::sm61_device()) {
+        return detail::gemv_q6_batch_sm61(w, x_dev, y_dev, batch, stream, err);
+    }
     auto cs = static_cast<cudaStream_t>(stream);
     uint32_t off = 0;
     while (off < batch) {
@@ -1608,6 +1569,9 @@ bool gemv_q6_gather_batch(const Q6Matrix& w,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
+    if (detail::sm61_device()) {
+        return detail::gemv_q6_gather_batch_sm61(w, row_ids_dev, n_rows_dev, max_rows, x_dev, y_dev, batch, cs, err);
+    }
     const uint32_t grid = (max_rows + 15u) / 16u;
     uint32_t off = 0;
     while (off < batch) {
@@ -1639,8 +1603,12 @@ bool gemv_q6_lmhead_argmax_batch(const Q6Matrix& w,
     auto cs = static_cast<cudaStream_t>(stream);
     auto* cta_best = static_cast<uint64_t*>(scratch_dev);
     const uint32_t num_ctas = (w.rows + 15u) / 16u;
-    gemv_q6_lmhead_argmax_tile16_kernel<<<num_ctas, 128u, 0, cs>>>(
-        w.blocks, w.row_scales, x_dev, cta_best, batch, w.rows, w.cols);
+    if (detail::sm61_device()) {
+        if (!detail::gemv_q6_lmhead_argmax_tile16_sm61(w, x_dev, batch, cta_best, num_ctas, cs, err)) return false;
+    } else {
+        gemv_q6_lmhead_argmax_tile16_kernel<<<num_ctas, 128u, 0, cs>>>(
+            w.blocks, w.row_scales, x_dev, cta_best, batch, w.rows, w.cols);
+    }
     gemv_q6_lmhead_argmax_finalize_kernel<<<batch, 256u, 0, cs>>>(cta_best, num_ctas, out_ids_dev);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -1669,12 +1637,18 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
     const size_t x_f16_bytes = (static_cast<size_t>(batch) * w.cols * sizeof(uint16_t) + 255ull) & ~255ull;
     auto* cta_topk = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch_dev) + x_f16_bytes);
 
-    const uint32_t total_x = batch * w.cols;
-    launch_f32_to_f16_vec(x_dev, x_f16, total_x, cs);
     const uint32_t max_tiles = (w.rows + 15u) / 16u;
     const uint32_t num_ctas = (max_tiles < 104u) ? max_tiles : 104u;
-    gemv_q6_lmhead_topk_persistent_kernel<<<num_ctas, 128u, 0, cs>>>(
-        w.blocks, w.row_scales, x_f16, cta_topk, batch, top_k, w.rows, w.cols);
+    if (detail::sm61_device()) {
+        if (!detail::gemv_q6_lmhead_topk_persistent_sm61(w, x_dev, cta_topk, batch, top_k, num_ctas, cs, err)) {
+            return false;
+        }
+    } else {
+        const uint32_t total_x = batch * w.cols;
+        launch_f32_to_f16_vec(x_dev, x_f16, total_x, cs);
+        gemv_q6_lmhead_topk_persistent_kernel<<<num_ctas, 128u, 0, cs>>>(
+            w.blocks, w.row_scales, x_f16, cta_topk, batch, top_k, w.rows, w.cols);
+    }
     gemv_q6_lmhead_topk_finalize_kernel<<<batch, 256u, 0, cs>>>(cta_topk, num_ctas, top_k, out_ids_dev, out_vals_dev);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -1787,6 +1761,10 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
+    if (detail::sm61_device()) {
+        return detail::hc_read_fused_q6_fp8_batch_sm61(
+            down, up, xn_dev, partial_dev, mixed_dev, batch, cs, err, block_inject_bf16, inject_out_dev);
+    }
     const uint32_t grid_down = (block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 68u : 64u;
     hc_down_splitk_q6_tc_kernel<<<grid_down, 128u, 0, cs>>>(
         down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev);

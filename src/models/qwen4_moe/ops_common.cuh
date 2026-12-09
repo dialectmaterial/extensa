@@ -51,7 +51,11 @@ __device__ __forceinline__ float f16_to_f32(uint16_t b) {
 }
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    return ::extensa::ops::fp8_e4m3_to_f32_fast(static_cast<uint32_t>(b));
+#else
     return __half2float(::extensa::ops::fp8_e4m3_to_halfraw(b));
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(
@@ -67,9 +71,37 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
 #else
-    (void) d0; (void) d1; (void) d2; (void) d3;
-    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
-    __trap();
+    // Software warp-level fallback for pre-sm_80 targets (identical PTX m16n8k16 fragment layout).
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+    const uint32_t c0 = 2u * t;
+    const uint32_t c1 = c0 + 1u;
+#pragma unroll
+    for (uint32_t k_half = 0u; k_half < 2u; ++k_half) {
+        const uint32_t a_lo = (k_half == 0u) ? a0 : a2;
+        const uint32_t a_hi = (k_half == 0u) ? a1 : a3;
+        const uint32_t b_cur = (k_half == 0u) ? b0 : b1;
+#pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint32_t av0 = __shfl_sync(0xffffffffu, a_lo, static_cast<int>((g << 2) | s));
+            const uint32_t av1 = __shfl_sync(0xffffffffu, a_hi, static_cast<int>((g << 2) | s));
+            const uint32_t bv0 = __shfl_sync(0xffffffffu, b_cur, static_cast<int>((c0 << 2) | s));
+            const uint32_t bv1 = __shfl_sync(0xffffffffu, b_cur, static_cast<int>((c1 << 2) | s));
+            const float a0x = bf16_to_f32(static_cast<uint16_t>(av0 & 0xFFFFu));
+            const float a0y = bf16_to_f32(static_cast<uint16_t>(av0 >> 16));
+            const float a1x = bf16_to_f32(static_cast<uint16_t>(av1 & 0xFFFFu));
+            const float a1y = bf16_to_f32(static_cast<uint16_t>(av1 >> 16));
+            const float b0x = bf16_to_f32(static_cast<uint16_t>(bv0 & 0xFFFFu));
+            const float b0y = bf16_to_f32(static_cast<uint16_t>(bv0 >> 16));
+            const float b1x = bf16_to_f32(static_cast<uint16_t>(bv1 & 0xFFFFu));
+            const float b1y = bf16_to_f32(static_cast<uint16_t>(bv1 >> 16));
+            d0 = fmaf(a0x, b0x, fmaf(a0y, b0y, d0));
+            d1 = fmaf(a0x, b1x, fmaf(a0y, b1y, d1));
+            d2 = fmaf(a1x, b0x, fmaf(a1y, b0y, d2));
+            d3 = fmaf(a1x, b1x, fmaf(a1y, b1y, d3));
+        }
+    }
 #endif
 }
 
@@ -86,9 +118,33 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
 #else
-    (void) d0; (void) d1; (void) d2; (void) d3;
-    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
-    __trap();
+    // Software warp-level fallback for pre-sm_80 targets (identical PTX m16n8k16 fragment layout).
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+    const uint32_t c0 = 2u * t;
+    const uint32_t c1 = c0 + 1u;
+#pragma unroll
+    for (uint32_t k_half = 0u; k_half < 2u; ++k_half) {
+        const uint32_t a_lo = (k_half == 0u) ? a0 : a2;
+        const uint32_t a_hi = (k_half == 0u) ? a1 : a3;
+        const uint32_t b_cur = (k_half == 0u) ? b0 : b1;
+#pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint32_t av0 = __shfl_sync(0xffffffffu, a_lo, static_cast<int>((g << 2) | s));
+            const uint32_t av1 = __shfl_sync(0xffffffffu, a_hi, static_cast<int>((g << 2) | s));
+            const uint32_t bv0 = __shfl_sync(0xffffffffu, b_cur, static_cast<int>((c0 << 2) | s));
+            const uint32_t bv1 = __shfl_sync(0xffffffffu, b_cur, static_cast<int>((c1 << 2) | s));
+            const float2 a0f = __half22float2(*reinterpret_cast<const __half2*>(&av0));
+            const float2 a1f = __half22float2(*reinterpret_cast<const __half2*>(&av1));
+            const float2 b0f = __half22float2(*reinterpret_cast<const __half2*>(&bv0));
+            const float2 b1f = __half22float2(*reinterpret_cast<const __half2*>(&bv1));
+            d0 = fmaf(a0f.x, b0f.x, fmaf(a0f.y, b0f.y, d0));
+            d1 = fmaf(a0f.x, b1f.x, fmaf(a0f.y, b1f.y, d1));
+            d2 = fmaf(a1f.x, b0f.x, fmaf(a1f.y, b0f.y, d2));
+            d3 = fmaf(a1f.x, b1f.x, fmaf(a1f.y, b1f.y, d3));
+        }
+    }
 #endif
 }
 

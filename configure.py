@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate build.ninja for Extensa (C++20 + CUDA sm_86/sm_89/sm_120a) on Linux & Windows (MSVC + Ninja)."""
+"""Generate build.ninja for Extensa (C++20 + CUDA sm_61/sm_86/sm_89/sm_120a) on Linux & Windows (MSVC + Ninja)."""
 import argparse
 import glob
 import os
@@ -29,6 +29,7 @@ CORE_CU = [
     "src/ops/gemv_fp8_bf16.cu",
     "src/ops/gemv_moe_nvfp4.cu",
     "src/ops/gemv_q6.cu",
+    "src/ops/gemv_sm61.cu",
     "src/ops/gemm.cu",
 ]
 
@@ -246,7 +247,7 @@ def detect_pcre2_windows(pcre2_dir=None, pcre2_static=False, static_crt=False):
 
 
 def detect_cuda_arch():
-    cc_map = {"8.6": "86", "8.9": "89", "12.0": "120a", "12.1": "121a"}
+    cc_map = {"6.1": "61", "8.6": "86", "8.9": "89", "12.0": "120a", "12.1": "121a"}
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],

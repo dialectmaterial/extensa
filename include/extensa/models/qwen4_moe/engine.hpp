@@ -168,7 +168,8 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     uint32_t drafter_window,
                                                     uint32_t drafter_num_taps,
                                                     bool hybrid_cpu_enabled = false,
-                                                    uint32_t max_batch_cap = PrefillMegaBatchPlan::kHardMaxBatch);
+                                                    uint32_t max_batch_cap = PrefillMegaBatchPlan::kHardMaxBatch,
+                                                    bool pf_f32 = false);
 
 struct PrefillMoeSplit {
     uint32_t cpu_experts{0u};

@@ -3098,6 +3098,17 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
     }
     const bool has_softcap = (gate_softcap > 0.0f || up_softcap > 0.0f);
 
+    if (detail::sm61_device() && x_f16_dev != nullptr && (hidden_size & 15u) == 0 && (inter_size & 15u) == 0) {
+        return detail::nvfp4_experts_batch_grouped_f16_sm61(
+            unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique,
+            pair_tok_dev, pair_w_dev, x_dev, inter_dev, out_dev,
+            batch, hidden_size, inter_size,
+            gate_data_off, gate_scale_off, up_data_off, up_scale_off,
+            down_data_off, down_scale_off, meta_off,
+            cs, err, x_f16_dev, x_f16_ready, num_unique_dev,
+            has_softcap, gate_softcap, up_softcap);
+    }
+
     if ((hidden_size & 63u) == 0 && (inter_size & 63u) == 0) {
         const dim3 grid_gu((inter_size + 31u) / 32u, num_unique);
         const dim3 grid_d((hidden_size + 63u) / 64u, num_unique);
@@ -3433,6 +3444,9 @@ bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
         err = "gemv_nvfp4_batch requires cols % 64 == 0";
         return false;
     }
+    if (detail::sm61_device()) {
+        return detail::gemv_nvfp4_batch_sm61(w, x_dev, y_dev, batch, stream, err);
+    }
     auto cs = static_cast<cudaStream_t>(stream);
     uint32_t off = 0;
     while (off < batch) {
@@ -3480,6 +3494,9 @@ bool gemv_nvfp4_gate_up_swiglu_batch(const Nvfp4Matrix& gate_w,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
+    if (detail::sm61_device()) {
+        return detail::gemv_nvfp4_gate_up_swiglu_batch_sm61(gate_w, up_w, x_dev, out_dev, batch, cs, err);
+    }
     const uint32_t grid = (gate_w.rows + 15u) / 16u;
     uint32_t off = 0;
     while (off < batch) {

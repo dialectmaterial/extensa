@@ -1211,10 +1211,6 @@ gemv_fp8_f16in_tc_batch8_small_kernel(const uint8_t* __restrict__ w_data,
     }
 }
 
-__device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
-    return __uint_as_float(static_cast<uint32_t>(e) << 23);
-}
-
 // Block-32 OCP MXFP8 single-token GEMV: 1 warp per output row, 4 warps/block (W8A32).
 __global__ void gemv_mxfp8_warp_kernel(const uint8_t* __restrict__ w_data,
                                        const uint8_t* __restrict__ w_scales,
@@ -1816,7 +1812,7 @@ bool gemv_fp8_batch(const Fp8Matrix& w,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    const bool can_tc = ((w.cols & 63u) == 0) && (w.rows >= 64u);
+    const bool can_tc = !detail::sm61_device() && ((w.cols & 63u) == 0) && (w.rows >= 64u);
     uint32_t off = 0;
     while (off < batch) {
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
@@ -1869,6 +1865,10 @@ bool hc_read_fused_fp8_batch(const Fp8Matrix& down,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
+    if (detail::sm61_device()) {
+        return detail::hc_read_fused_fp8_batch_sm61(
+            down, up, xn_dev, partial_dev, mixed_dev, batch, cs, err, block_inject_bf16, inject_out_dev);
+    }
     const uint32_t grid_down = (block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 132u : 128u;
     hc_down_splitk_fp8_tc_kernel<<<grid_down, 128u, 0, cs>>>(
         down.data, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev);
@@ -2043,6 +2043,10 @@ bool shared_expert_fused_fp8_batch(const Fp8Matrix& gate_w,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
+    if (detail::sm61_device()) {
+        return detail::shared_expert_fused_fp8_batch_sm61(
+            gate_w, up_w, down_w, expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, out_dev, gate_scalar_dev, batch, cs, err);
+    }
     const uint32_t total_x = batch * gate_w.cols;
     f32_to_f16_vec_kernel<<<(total_x + 1023u) / 1024u, 256u, 0, cs>>>(x_dev, x_f16_dev, total_x);
     const uint32_t n_gu_blocks = (gate_w.rows + 15u) / 16u;
@@ -2150,6 +2154,11 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
+    if (detail::sm61_device() &&
+        gate_w.bf16_ref == nullptr && up_w.bf16_ref == nullptr && down_w.bf16_ref == nullptr) {
+        return detail::shared_expert_fused_mxfp8_batch_sm61(
+            gate_w, up_w, down_w, expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, out_dev, gate_scalar_dev, batch, cs, err);
+    }
     const uint32_t total_x = batch * gate_w.cols;
     // Always populate x_f16_dev (reused by nvfp4_experts_batch_grouped with x_f16_ready=true!).
     f32_to_f16_vec_kernel<<<(total_x + 1023u) / 1024u, 256u, 0, cs>>>(x_dev, x_f16_dev, total_x);

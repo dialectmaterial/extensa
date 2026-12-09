@@ -23,6 +23,7 @@ public:
     bool init(void* stream, std::string& err);
     bool set_workspace(void* ws_dev, uint64_t bytes, std::string& err);
     void release();
+    bool is_sm61() const { return is_sm61_; }
 
     // Y[B, rows] = X[B, cols] @ (W_fp8[rows, cols] * row_scales[rows])^T
     // Uses `w_bf16_scratch` (at least rows * cols * 2 bytes) and `x_bf16_scratch` (at least B * cols * 2 bytes)
@@ -163,7 +164,24 @@ public:
                               void* stream,
                               std::string& err);
 
+    // sm_61 FP32 prefill hoist: dequant ONCE per layer into a big borrowed buffer, then per-tile
+    // raw FP32 Sgemm — skips per-tile BF16 re-staging of weights+activations entirely
+    // (Pascal has no BF16 tensor cores; cublasSgemm on FP32 is the fast path).
+    bool dequant_q6_to_f32(const Q6Matrix& w, float* dst_f32, void* stream, std::string& err);
+    bool dequant_fp8_to_f32(const Fp8Matrix& w, float* dst_f32, void* stream, std::string& err);
+    bool dequant_mxfp8_to_f32(const MxFp8Matrix& w, float* dst_f32, void* stream, std::string& err);
+    bool convert_bf16_to_f32(const uint16_t* src_bf16, float* dst_f32, uint32_t numel, void* stream, std::string& err);
+    bool gemm_f32_raw(const float* w_f32_dev,
+                      const float* x_f32_dev,
+                      float* y_f32_dev,
+                      uint32_t batch,
+                      uint32_t rows,
+                      uint32_t cols,
+                      void* stream,
+                      std::string& err);
+
 private:
+    bool ensure_sm61_ws(void*& ws_ptr, uint64_t& ws_cap, std::string& err);
     bool gemm_fp8_impl(const uint8_t* w_fp8_dev,
                        const float* w_row_scales_dev,
                        const uint8_t* x_fp8_dev,
@@ -180,8 +198,11 @@ private:
     void* handle_{nullptr};
     void* lt_handle_{nullptr};
     void* lt_cache_{nullptr};
+    bool is_sm61_{false};
     void* ws_dev_{nullptr};
     uint64_t ws_bytes_{0};
+    void* fallback_ws_dev_{nullptr};
+    uint64_t fallback_ws_bytes_{0};
     int cc_{0};
 };
 

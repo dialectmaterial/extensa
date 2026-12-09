@@ -35,19 +35,46 @@ __device__ __forceinline__ float warp_max(float v) {
 }
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    return fp8_e4m3_to_f32_fast(static_cast<uint32_t>(b));
+#else
     return __half2float(fp8_e4m3_to_halfraw(b));
+#endif
 }
 
 __device__ __forceinline__ float2 fp8x2_to_f32x2(uint16_t pair) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    return make_float2(fp8_e4m3_to_f32(static_cast<uint8_t>(pair & 0xFFu)),
+                       fp8_e4m3_to_f32(static_cast<uint8_t>(pair >> 8)));
+#else
     const __half2 h2 = __half2(fp8x2_e4m3_to_halfraw2(pair));
     return __half22float2(h2);
+#endif
 }
 
 // Native Blackwell sm_120a hardware cvt.rn.f16x2.e2m1x2 (>= sm_100) or branchless SWAR unpack (< sm_100).
 // Low nibble -> .x (even index), high nibble -> .y (odd index).
 __device__ __forceinline__ float2 fp4x2_to_f32x2(uint8_t byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    // GP104: construct fp32 bits directly; E2M1 magnitudes are exact in fp32.
+    const uint32_t u = static_cast<uint32_t>(byte);
+    const uint32_t lo = u & 0xFu;
+    const uint32_t hi = (u >> 4) & 0xFu;
+    const uint32_t e0 = (lo >> 1) & 3u, m0 = lo & 1u;
+    const uint32_t e1 = (hi >> 1) & 3u, m1 = hi & 1u;
+    const uint32_t exp0 = e0 ? (126u + e0) : (m0 ? 126u : 0u);
+    const uint32_t exp1 = e1 ? (126u + e1) : (m1 ? 126u : 0u);
+    const uint32_t bits0 = ((lo & 8u) << 28) | (exp0 << 23) | (e0 ? (m0 << 22) : 0u);
+    const uint32_t bits1 = ((hi & 8u) << 28) | (exp1 << 23) | (e1 ? (m1 << 22) : 0u);
+    return make_float2(__uint_as_float(bits0), __uint_as_float(bits1));
+#else
     const __half2 h2 = __half2(fp4x2_e2m1_to_halfraw2(byte));
     return __half22float2(h2);
+#endif
+}
+
+__device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
+    return __uint_as_float(static_cast<uint32_t>(e) << 23);
 }
 
 __device__ __forceinline__ float2 bf16x2_to_f32x2(uint32_t pair) {
@@ -116,14 +143,47 @@ __device__ __forceinline__ uint32_t fp8x2_to_f16x2_u32(uint16_t pair) {
     return *reinterpret_cast<const uint32_t*>(&h2);
 }
 
+__device__ __forceinline__ float h16_lane_to_f32(uint32_t bits, int hi) {
+    const uint16_t u = static_cast<uint16_t>(hi ? (bits >> 16) : (bits & 0xffffu));
+    return __half2float(__ushort_as_half(u));
+}
+
 __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4],
                                                  uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                  uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    constexpr uint32_t mask = 0xffffffffu;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const float fa0[2] = {h16_lane_to_f32(a0, 0), h16_lane_to_f32(a0, 1)};
+    const float fa1[2] = {h16_lane_to_f32(a1, 0), h16_lane_to_f32(a1, 1)};
+    const float fa2[2] = {h16_lane_to_f32(a2, 0), h16_lane_to_f32(a2, 1)};
+    const float fa3[2] = {h16_lane_to_f32(a3, 0), h16_lane_to_f32(a3, 1)};
+    const float fb0[2] = {h16_lane_to_f32(b0, 0), h16_lane_to_f32(b0, 1)};
+    const float fb1[2] = {h16_lane_to_f32(b1, 0), h16_lane_to_f32(b1, 1)};
+    float d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const int hi = k & 1;
+        const int tig = (k & 7) >> 1;
+        const float av = __shfl_sync(mask, (k < 8 ? fa0 : fa2)[hi], 4 * g + tig);
+        const float av8 = __shfl_sync(mask, (k < 8 ? fa1 : fa3)[hi], 4 * g + tig);
+        const float bv0 = __shfl_sync(mask, (k < 8 ? fb0 : fb1)[hi], 4 * (2 * t) + tig);
+        const float bv1 = __shfl_sync(mask, (k < 8 ? fb0 : fb1)[hi], 4 * (2 * t + 1) + tig);
+        d0 = fmaf(av, bv0, d0);
+        d1 = fmaf(av, bv1, d1);
+        d2 = fmaf(av8, bv0, d2);
+        d3 = fmaf(av8, bv1, d3);
+    }
+    d[0] = d0; d[1] = d1; d[2] = d2; d[3] = d3;
+#endif
 }
 
 __device__ __forceinline__ uint16_t f32_to_f16_clamped(float v) {
@@ -158,7 +218,179 @@ __device__ __forceinline__ uint32_t fp4x2_scaled_to_f16x2_u32(uint8_t byte, __ha
 }
 
 
+struct Q6Block1024Pod {
+    uint2 lo[64];      // 512 B: 16 exact 32-B sectors (half2-interleaved low-4-bits)
+    uint2 hi_pair[32]; // 256 B: 8 exact 32-B sectors (paired K=64 even/odd high-2-bits)
+    uint8_t gs[32];    //  32 B: 1 exact 32-B sector (32 FP8-E4M3 group scales)
+};
+static_assert(sizeof(Q6Block1024Pod) == 800);
+
+// Monotonic uint64 order key for fused lm_head argmax/top-K (bit-exact with ops_hc_ple.cu f32_id_order_key).
+__device__ __forceinline__ uint64_t q6_lmhead_order_key(float v, uint32_t id) {
+    if (isnan(v)) v = -FLT_MAX;
+    if (v == 0.0f) v = 0.0f;
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - id);
+}
+__device__ __forceinline__ float q6_lmhead_key_to_f32(uint64_t key) {
+    const uint32_t ordered = static_cast<uint32_t>(key >> 32);
+    const uint32_t bits = (ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered;
+    return __uint_as_float(bits);
+}
+__device__ __forceinline__ int32_t q6_lmhead_key_to_id(uint64_t key) {
+    return static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key & 0xFFFFFFFFull));
+}
+
+// Helper: in-place descending bitonic sort of 128 uint64_t keys in shared memory using 128 threads (64 active pairs).
+__device__ __forceinline__ void bitonic_sort_128_desc_128t(uint64_t* s_arr, uint32_t tid) {
+    for (uint32_t k_len = 2u; k_len <= 128u; k_len <<= 1) {
+        for (uint32_t j_step = k_len >> 1; j_step > 0u; j_step >>= 1) {
+            if (tid < 64u) {
+                const uint32_t lo = ((tid & ~(j_step - 1u)) << 1) | (tid & (j_step - 1u));
+                const uint32_t hi = lo | j_step;
+                const bool desc = ((lo & k_len) == 0u);
+                const uint64_t a = s_arr[lo];
+                const uint64_t b = s_arr[hi];
+                if (desc ? (a < b) : (a > b)) {
+                    s_arr[lo] = b;
+                    s_arr[hi] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 void launch_f32_to_f16_vec(const float* src, uint16_t* dst, uint32_t n, cudaStream_t cs);
+
+// Runtime Pascal (< sm_70) probe and dedicated sm_61 dispatch entrypoints (implemented in gemv_sm61.cu).
+bool sm61_device();
+
+bool hc_read_fused_fp8_batch_sm61(const Fp8Matrix& down,
+                                  const Fp8Matrix& up,
+                                  const float* xn_dev,
+                                  float* partial_dev,
+                                  float* mixed_dev,
+                                  uint32_t batch,
+                                  cudaStream_t cs,
+                                  std::string& err,
+                                  const uint16_t* block_inject_bf16,
+                                  float* inject_out_dev);
+
+bool shared_expert_fused_fp8_batch_sm61(const Fp8Matrix& gate_w,
+                                        const Fp8Matrix& up_w,
+                                        const Fp8Matrix& down_w,
+                                        const uint16_t* expert_gate_bf16,
+                                        const float* x_dev,
+                                        uint16_t* x_f16_dev,
+                                        uint16_t* inter_f16_dev,
+                                        float* out_dev,
+                                        float* gate_scalar_dev,
+                                        uint32_t batch,
+                                        cudaStream_t cs,
+                                        std::string& err);
+
+bool shared_expert_fused_mxfp8_batch_sm61(const MxFp8Matrix& gate_w,
+                                          const MxFp8Matrix& up_w,
+                                          const MxFp8Matrix& down_w,
+                                          const uint16_t* expert_gate_bf16,
+                                          const float* x_dev,
+                                          uint16_t* x_f16_dev,
+                                          uint16_t* inter_f16_dev,
+                                          float* out_dev,
+                                          float* gate_scalar_dev,
+                                          uint32_t batch,
+                                          cudaStream_t cs,
+                                          std::string& err);
+
+bool nvfp4_experts_batch_grouped_f16_sm61(const uint8_t* const* unique_slots_dev,
+                                          const uint32_t* unique_off_dev,
+                                          const uint32_t* unique_cnt_dev,
+                                          uint32_t num_unique,
+                                          const uint32_t* pair_tok_dev,
+                                          const float* pair_w_dev,
+                                          const float* x_dev,
+                                          float* inter_dev,
+                                          float* out_dev,
+                                          uint32_t batch,
+                                          uint32_t hidden_size,
+                                          uint32_t inter_size,
+                                          uint64_t gate_data_off,
+                                          uint64_t gate_scale_off,
+                                          uint64_t up_data_off,
+                                          uint64_t up_scale_off,
+                                          uint64_t down_data_off,
+                                          uint64_t down_scale_off,
+                                          uint64_t meta_off,
+                                          cudaStream_t cs,
+                                          std::string& err,
+                                          uint16_t* x_f16_dev,
+                                          bool x_f16_ready,
+                                          const uint32_t* num_unique_dev,
+                                          bool has_softcap,
+                                          float gate_softcap,
+                                          float up_softcap);
+
+bool gemv_nvfp4_batch_sm61(const Nvfp4Matrix& w,
+                           const float* x_dev,
+                           float* y_dev,
+                           uint32_t batch,
+                           void* stream,
+                           std::string& err);
+
+bool gemv_nvfp4_gate_up_swiglu_batch_sm61(const Nvfp4Matrix& gate_w,
+                                          const Nvfp4Matrix& up_w,
+                                          const float* x_dev,
+                                          float* out_dev,
+                                          uint32_t batch,
+                                          cudaStream_t cs,
+                                          std::string& err);
+
+bool gemv_q6_batch_sm61(const Q6Matrix& w,
+                        const float* x_dev,
+                        float* y_dev,
+                        uint32_t batch,
+                        void* stream,
+                        std::string& err);
+
+bool gemv_q6_gather_batch_sm61(const Q6Matrix& w,
+                               const int32_t* row_ids_dev,
+                               const uint32_t* n_rows_dev,
+                               uint32_t max_rows,
+                               const float* x_dev,
+                               float* y_dev,
+                               uint32_t batch,
+                               cudaStream_t cs,
+                               std::string& err);
+
+bool gemv_q6_lmhead_argmax_tile16_sm61(const Q6Matrix& w,
+                                       const float* x_dev,
+                                       uint32_t batch,
+                                       uint64_t* cta_best,
+                                       uint32_t num_ctas,
+                                       cudaStream_t cs,
+                                       std::string& err);
+
+bool gemv_q6_lmhead_topk_persistent_sm61(const Q6Matrix& w,
+                                         const float* x_dev,
+                                         uint64_t* cta_topk,
+                                         uint32_t batch,
+                                         uint32_t top_k,
+                                         uint32_t num_ctas,
+                                         cudaStream_t cs,
+                                         std::string& err);
+
+bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
+                                     const Fp8Matrix& up,
+                                     const float* xn_dev,
+                                     float* partial_dev,
+                                     float* mixed_dev,
+                                     uint32_t batch,
+                                     cudaStream_t cs,
+                                     std::string& err,
+                                     const uint16_t* block_inject_bf16,
+                                     float* inject_out_dev);
 
 }  // namespace detail
 }  // namespace extensa::ops

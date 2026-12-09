@@ -518,18 +518,42 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             return false;
         }
     }
+    const bool use_sm61_q8 = blas_.is_sm61();
+    auto* d_x_q8 = reinterpret_cast<uint8_t*>(d_x_bf16_scratch_);
+    const size_t x_q8_bytes = ((static_cast<size_t>(batch) * S::kHiddenSize) + 255ull) & ~255ull;
+    auto* d_x_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_x_bf16_scratch_) + x_q8_bytes);
+    auto* d_inter_q8 = reinterpret_cast<uint8_t*>(d_b_moe_inter_);
+    const size_t inter_q8_bytes = ((static_cast<size_t>(batch) * S::kTopK * S::kMoeInter) + 255ull) & ~255ull;
+    auto* d_inter_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + inter_q8_bytes);
+
     if (use_device_plan) {
-        if (!ops::nvfp4_experts_batch_grouped(d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
-                                              batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
-                                              d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
-                                              batch, S::kHiddenSize, S::kMoeInter,
-                                              S::kGateDataOff, S::kGateScaleOff,
-                                              S::kUpDataOff, S::kUpScaleOff,
-                                              S::kDownDataOff, S::kDownScaleOff,
-                                              S::kMetaOff, stream_, err, /*zero_out=*/true,
-                                              /*x_f16_dev=*/d_x_bf16_scratch_,
-                                              /*x_f16_ready=*/true,
-                                              /*num_unique_dev=*/d_num_unique_hits_)) {
+        bool ok_hits = false;
+        if (use_sm61_q8) {
+            ok_hits = ops::nvfp4_experts_batch_grouped_q8(
+                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                d_b_mixed_, d_x_q8, d_x_sc, d_inter_q8, d_inter_sc, d_b_block_out_,
+                batch, S::kHiddenSize, S::kMoeInter,
+                S::kGateDataOff, S::kGateScaleOff,
+                S::kUpDataOff, S::kUpScaleOff,
+                S::kDownDataOff, S::kDownScaleOff,
+                S::kMetaOff, stream_, err, /*zero_out=*/true,
+                /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_);
+        } else {
+            ok_hits = ops::nvfp4_experts_batch_grouped(
+                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                batch, S::kHiddenSize, S::kMoeInter,
+                S::kGateDataOff, S::kGateScaleOff,
+                S::kUpDataOff, S::kUpScaleOff,
+                S::kDownDataOff, S::kDownScaleOff,
+                S::kMetaOff, stream_, err, /*zero_out=*/true,
+                /*x_f16_dev=*/d_x_bf16_scratch_,
+                /*x_f16_ready=*/true,
+                /*num_unique_dev=*/d_num_unique_hits_);
+        }
+        if (!ok_hits) {
             return false;
         }
         if (join_prof) {
@@ -653,15 +677,31 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (num_unique_hits > 0) {
             // Single contiguous 6 KB H2D copy for all 5 grouped metadata arrays (replaces 5 separate CUDA calls!)
             if (!cuda_copy_h2d_async(d_g_unique_slots_, h_g_unique_slots_, 6144u, stream_, err)) return false;
-            if (!ops::nvfp4_experts_batch_grouped(d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, num_unique_hits,
-                                                  d_g_pair_tok_, d_g_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
-                                                  batch, S::kHiddenSize, S::kMoeInter,
-                                                  S::kGateDataOff, S::kGateScaleOff,
-                                                  S::kUpDataOff, S::kUpScaleOff,
-                                                  S::kDownDataOff, S::kDownScaleOff,
-                                                  S::kMetaOff, stream_, err, /*zero_out=*/true,
-                                                  /*x_f16_dev=*/d_x_bf16_scratch_,
-                                                  /*x_f16_ready=*/true)) {
+            bool ok_hits = false;
+            if (use_sm61_q8) {
+                ok_hits = ops::nvfp4_experts_batch_grouped_q8(
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, num_unique_hits,
+                    d_g_pair_tok_, d_g_pair_w_,
+                    d_b_mixed_, d_x_q8, d_x_sc, d_inter_q8, d_inter_sc, d_b_block_out_,
+                    batch, S::kHiddenSize, S::kMoeInter,
+                    S::kGateDataOff, S::kGateScaleOff,
+                    S::kUpDataOff, S::kUpScaleOff,
+                    S::kDownDataOff, S::kDownScaleOff,
+                    S::kMetaOff, stream_, err, /*zero_out=*/true,
+                    /*x_q8_ready=*/false);
+            } else {
+                ok_hits = ops::nvfp4_experts_batch_grouped(
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, num_unique_hits,
+                    d_g_pair_tok_, d_g_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                    batch, S::kHiddenSize, S::kMoeInter,
+                    S::kGateDataOff, S::kGateScaleOff,
+                    S::kUpDataOff, S::kUpScaleOff,
+                    S::kDownDataOff, S::kDownScaleOff,
+                    S::kMetaOff, stream_, err, /*zero_out=*/true,
+                    /*x_f16_dev=*/d_x_bf16_scratch_,
+                    /*x_f16_ready=*/true);
+            }
+            if (!ok_hits) {
                 return false;
             }
         }
@@ -771,15 +811,31 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             if (!cuda_event_record(ev_pcie_dma_done_, copy_stream_, err)) return false;
             if (!cuda_copy_h2d_async(d_p_unique_slots_, h_p_unique_slots_, 6144u, stream_, err)) return false;
             if (!cuda_stream_wait_event(stream_, ev_pcie_dma_done_, err)) return false;
-            if (!ops::nvfp4_experts_batch_grouped(d_p_unique_slots_, d_p_unique_off_, d_p_unique_cnt_, u_pcie,
-                                                  d_p_pair_tok_, d_p_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
-                                                  batch, S::kHiddenSize, S::kMoeInter,
-                                                  S::kGateDataOff, S::kGateScaleOff,
-                                                  S::kUpDataOff, S::kUpScaleOff,
-                                                  S::kDownDataOff, S::kDownScaleOff,
-                                                  S::kMetaOff, stream_, err, /*zero_out=*/!gpu_out_zeroed,
-                                                  /*x_f16_dev=*/d_x_bf16_scratch_,
-                                                  /*x_f16_ready=*/true)) {
+            bool ok_pcie = false;
+            if (use_sm61_q8) {
+                ok_pcie = ops::nvfp4_experts_batch_grouped_q8(
+                    d_p_unique_slots_, d_p_unique_off_, d_p_unique_cnt_, u_pcie,
+                    d_p_pair_tok_, d_p_pair_w_,
+                    d_b_mixed_, d_x_q8, d_x_sc, d_inter_q8, d_inter_sc, d_b_block_out_,
+                    batch, S::kHiddenSize, S::kMoeInter,
+                    S::kGateDataOff, S::kGateScaleOff,
+                    S::kUpDataOff, S::kUpScaleOff,
+                    S::kDownDataOff, S::kDownScaleOff,
+                    S::kMetaOff, stream_, err, /*zero_out=*/!gpu_out_zeroed,
+                    /*x_q8_ready=*/gpu_out_zeroed);
+            } else {
+                ok_pcie = ops::nvfp4_experts_batch_grouped(
+                    d_p_unique_slots_, d_p_unique_off_, d_p_unique_cnt_, u_pcie,
+                    d_p_pair_tok_, d_p_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                    batch, S::kHiddenSize, S::kMoeInter,
+                    S::kGateDataOff, S::kGateScaleOff,
+                    S::kUpDataOff, S::kUpScaleOff,
+                    S::kDownDataOff, S::kDownScaleOff,
+                    S::kMetaOff, stream_, err, /*zero_out=*/!gpu_out_zeroed,
+                    /*x_f16_dev=*/d_x_bf16_scratch_,
+                    /*x_f16_ready=*/true);
+            }
+            if (!ok_pcie) {
                 return false;
             }
             if (join_prof) {
