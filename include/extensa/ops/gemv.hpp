@@ -254,6 +254,9 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
 // (default enabled on sm_100+, toggleable via EXTENSA_PREFILL_FP4_TC=1/0).
 bool prefill_fp4_tc_enabled();
 
+// Toggle legacy N=32 FP4 TC path (for A/B micro-benchmarks and diagnostics; default false = wide-tile fused N=64).
+void set_prefill_fp4_tc_legacy_mode(bool legacy);
+
 // Scratch bytes required for quantized NVFP4 activations of shape [n_rows, cols] (data + UE4M3 scales + FP32 row scales).
 inline uint64_t nvfp4_act_scratch_bytes(uint32_t n_rows, uint32_t cols) {
     const uint64_t data_b = (static_cast<uint64_t>(n_rows) * (cols >> 1) + 255ull) & ~255ull;
