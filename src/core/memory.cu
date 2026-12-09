@@ -107,67 +107,295 @@ uint64_t query_host_mem_available() {
     return query_host_mem_info().available_bytes;
 }
 
+PartialPinPlan compute_partial_pin_plan(uint64_t capacity_bytes,
+                                        uint64_t mem_avail_bytes,
+                                        uint64_t ram_headroom_bytes,
+                                        uint64_t slab_bytes,
+                                        uint64_t max_pin_bytes) {
+    constexpr uint64_t kThp = 2ull << 20;
+    PartialPinPlan plan{};
+    if (capacity_bytes == 0) return plan;
+
+    const bool thp_eligible = (capacity_bytes >= (4ull << 20));
+    const uint64_t total = thp_eligible ? align_up(capacity_bytes, kThp) : align_up(capacity_bytes, 4096);
+    plan.total_bytes = total;
+
+    if (!thp_eligible) {
+        const bool fits = (mem_avail_bytes == 0) || (mem_avail_bytes >= total + ram_headroom_bytes);
+        if (fits && max_pin_bytes >= total) {
+            plan.target_pin_bytes = total;
+            plan.slab_bytes = total;
+            plan.num_slabs = 1u;
+        }
+        return plan;
+    }
+
+    uint64_t eff_slab = (slab_bytes >= kThp) ? (slab_bytes & ~(kThp - 1ull)) : kThp;
+    if (eff_slab > total) eff_slab = total;
+
+    uint64_t budget = total;
+    if (mem_avail_bytes > 0) {
+        if (mem_avail_bytes <= ram_headroom_bytes) {
+            budget = 0;
+        } else {
+            budget = std::min(total, mem_avail_bytes - ram_headroom_bytes);
+        }
+    }
+    if (max_pin_bytes < budget) budget = max_pin_bytes;
+
+    // Round down to 2 MiB THP boundary so every cudaHostRegister slab is hugepage-aligned.
+    budget &= ~(kThp - 1ull);
+    if (budget == 0) return plan;
+
+    plan.target_pin_bytes = budget;
+    plan.slab_bytes = eff_slab;
+    plan.num_slabs = static_cast<uint32_t>((budget + eff_slab - 1ull) / eff_slab);
+    return plan;
+}
+
+namespace {
+
+void fault_thp_range(void* base, uint64_t bytes) {
+    const uint64_t n_pages = bytes >> 21;
+    if (n_pages == 0) return;
+    const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+    const uint32_t nt = (n_pages >= 64u) ? std::min<uint32_t>(8u, hw) : 1u;
+    auto* p = static_cast<volatile uint8_t*>(base);
+    if (nt == 1u) {
+        for (uint64_t i = 0; i < n_pages; ++i) p[i << 21] = 0;
+        return;
+    }
+    std::vector<std::thread> ts;
+    ts.reserve(nt);
+    for (uint32_t ti = 0; ti < nt; ++ti) {
+        const uint64_t b0 = (n_pages * ti) / nt;
+        const uint64_t b1 = (n_pages * (ti + 1u)) / nt;
+        ts.emplace_back([p, b0, b1]() {
+            for (uint64_t i = b0; i < b1; ++i) p[i << 21] = 0;
+        });
+    }
+    for (auto& t : ts) t.join();
+}
+
+}  // namespace
+
 PinnedArena::~PinnedArena() { release(); }
 
-bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& err, uint64_t ram_headroom_bytes) {
+bool PinnedArena::is_range_pinned(uint64_t offset, uint64_t bytes) const {
+    if (file_backed_ || bytes == 0 || offset > capacity_ || bytes > capacity_ - offset) return false;
+    if (pinned_ && registered_slabs_.size() <= 1u) return true;
+    const uint64_t end = offset + bytes;
+    if (end > pinned_bytes_ || registered_slabs_.empty()) return false;
+    if (slab_bytes_ > 0) {
+        const size_t idx = static_cast<size_t>(offset / slab_bytes_);
+        if (idx < registered_slabs_.size()) {
+            const auto& s = registered_slabs_[idx];
+            if (offset >= s.offset && end <= s.offset + s.bytes) return true;
+        }
+        return false;
+    }
+    for (const auto& s : registered_slabs_) {
+        if (offset >= s.offset && end <= s.offset + s.bytes) return true;
+    }
+    return false;
+}
+
+bool PinnedArena::is_range_fully_pinned(uint64_t offset, uint64_t bytes) const {
+    if (file_backed_ || bytes == 0 || offset > pinned_bytes_ || bytes > pinned_bytes_ - offset) return false;
+    return pinned_ || !registered_slabs_.empty();
+}
+
+bool PinnedArena::copy_h2d_async(void* dst_dev, uint64_t offset, uint64_t bytes, void* stream, std::string& err) const {
+    if (bytes == 0) return true;
+    if (host_base_ == nullptr || offset > capacity_ || bytes > capacity_ - offset) {
+        err = "PinnedArena::copy_h2d_async range out of bounds";
+        return false;
+    }
+    if (file_backed_ || registered_slabs_.empty() || (pinned_ && registered_slabs_.size() <= 1u)) {
+        return cuda_copy_h2d_async(dst_dev, host_base_ + offset, bytes, stream, err);
+    }
+    auto* dst = static_cast<uint8_t*>(dst_dev);
+    uint64_t cur = offset;
+    const uint64_t end = offset + bytes;
+    while (cur < end) {
+        uint64_t seg_end = end;
+        if (cur < pinned_bytes_) {
+            uint64_t slab_end = pinned_bytes_;
+            if (slab_bytes_ > 0) {
+                const size_t idx = static_cast<size_t>(cur / slab_bytes_);
+                if (idx < registered_slabs_.size()) {
+                    const auto& s = registered_slabs_[idx];
+                    if (cur >= s.offset && cur < s.offset + s.bytes) {
+                        slab_end = s.offset + s.bytes;
+                    }
+                }
+            } else {
+                for (const auto& s : registered_slabs_) {
+                    if (cur >= s.offset && cur < s.offset + s.bytes) {
+                        slab_end = s.offset + s.bytes;
+                        break;
+                    }
+                }
+            }
+            seg_end = std::min(end, slab_end);
+        }
+        const uint64_t seg_bytes = seg_end - cur;
+        if (!cuda_copy_h2d_async(dst, host_base_ + cur, seg_bytes, stream, err)) return false;
+        dst += seg_bytes;
+        cur = seg_end;
+    }
+    return true;
+}
+
+bool PinnedArena::copy_h2d(void* dst_dev, uint64_t offset, uint64_t bytes, std::string& err) const {
+    if (bytes == 0) return true;
+    if (host_base_ == nullptr || offset > capacity_ || bytes > capacity_ - offset) {
+        err = "PinnedArena::copy_h2d range out of bounds";
+        return false;
+    }
+    if (file_backed_ || registered_slabs_.empty() || (pinned_ && registered_slabs_.size() <= 1u)) {
+        return cuda_copy_h2d(dst_dev, host_base_ + offset, bytes, err);
+    }
+    auto* dst = static_cast<uint8_t*>(dst_dev);
+    uint64_t cur = offset;
+    const uint64_t end = offset + bytes;
+    while (cur < end) {
+        uint64_t seg_end = end;
+        if (cur < pinned_bytes_) {
+            uint64_t slab_end = pinned_bytes_;
+            if (slab_bytes_ > 0) {
+                const size_t idx = static_cast<size_t>(cur / slab_bytes_);
+                if (idx < registered_slabs_.size()) {
+                    const auto& s = registered_slabs_[idx];
+                    if (cur >= s.offset && cur < s.offset + s.bytes) {
+                        slab_end = s.offset + s.bytes;
+                    }
+                }
+            } else {
+                for (const auto& s : registered_slabs_) {
+                    if (cur >= s.offset && cur < s.offset + s.bytes) {
+                        slab_end = s.offset + s.bytes;
+                        break;
+                    }
+                }
+            }
+            seg_end = std::min(end, slab_end);
+        }
+        const uint64_t seg_bytes = seg_end - cur;
+        if (!cuda_copy_h2d(dst, host_base_ + cur, seg_bytes, err)) return false;
+        dst += seg_bytes;
+        cur = seg_end;
+    }
+    return true;
+}
+
+bool PinnedArena::init(uint64_t capacity_bytes,
+                       bool gpu_mapped,
+                       std::string& err,
+                       uint64_t ram_headroom_bytes,
+                       uint64_t max_pin_bytes,
+                       uint64_t slab_bytes) {
     release();
     capacity_bytes = align_up(capacity_bytes, 4096);
-    const uint64_t mem_avail = query_host_mem_available();
-    const bool try_pin = (mem_avail == 0) || (mem_avail >= capacity_bytes + ram_headroom_bytes);
 
-    if (try_pin) {
-        // Stage 5A: On large host arenas (>= 4 MiB), prefer 2 MiB THP-backed posix_memalign + madvise(MADV_HUGEPAGE)
-        // + touch + cudaHostRegister so CPU MoE gets 512x fewer dTLB misses (8,650 2 MiB pages vs 4.5M 4 KB pages)!
-        const bool disable_thp_pin = (std::getenv("EXTENSA_DISABLE_THP_PIN") != nullptr &&
-                                      std::atoi(std::getenv("EXTENSA_DISABLE_THP_PIN")) != 0);
-        if (!disable_thp_pin && capacity_bytes >= (4ull << 20)) {
-            const uint64_t aligned_cap = align_up(capacity_bytes, 2ull << 20);
-            void* p = compat::aligned_alloc_bytes(2ull << 20, aligned_cap);
-            if (p != nullptr) {
-                compat::advise_hugepage(p, aligned_cap);
-                // Fault 1 byte per 2 MiB stride in parallel BEFORE cudaHostRegister so Linux allocates true 2 MiB hugepages fast!
-                const uint64_t n_pages = aligned_cap >> 21;
-                const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
-                const uint32_t nt = (n_pages >= 64u) ? std::min<uint32_t>(8u, hw) : 1u;
-                auto* bytes = static_cast<volatile uint8_t*>(p);
-                if (nt == 1u) {
-                    for (uint64_t i = 0; i < n_pages; ++i) bytes[i << 21] = 0;
-                } else {
-                    std::vector<std::thread> ts;
-                    ts.reserve(nt);
-                    for (uint32_t ti = 0; ti < nt; ++ti) {
-                        const uint64_t b0 = (n_pages * ti) / nt;
-                        const uint64_t b1 = (n_pages * (ti + 1u)) / nt;
-                        ts.emplace_back([bytes, b0, b1]() {
-                            for (uint64_t i = b0; i < b1; ++i) bytes[i << 21] = 0;
-                        });
-                    }
-                    for (auto& t : ts) t.join();
-                }
-                const unsigned int rflags = gpu_mapped ? cudaHostRegisterMapped : cudaHostRegisterDefault;
-                if (cudaHostRegister(p, aligned_cap, rflags) == cudaSuccess) {
-                    host_base_ = static_cast<uint8_t*>(p);
-                    capacity_ = aligned_cap;
-                    pinned_ = true;
-                    registered_ = true;
-                    if (gpu_mapped) {
-                        void* dp = nullptr;
-                        if (cudaHostGetDevicePointer(&dp, p, 0) == cudaSuccess) {
-                            dev_base_ = static_cast<uint8_t*>(dp);
-                        }
-                    }
-                    return true;
-                }
-                (void) cudaGetLastError();
-                compat::aligned_free_bytes(p);
-            }
+    uint64_t eff_headroom = ram_headroom_bytes;
+    uint64_t eff_max_pin = max_pin_bytes;
+    uint64_t eff_slab = slab_bytes;
+    if (max_pin_bytes == UINT64_MAX) {
+        if (const char* env_hm = std::getenv("EXTENSA_PIN_HEADROOM_MIB")) {
+            const long v = std::atol(env_hm);
+            if (v >= 256l && v <= 16384l) eff_headroom = static_cast<uint64_t>(v) << 20;
         }
+        if (const char* env_sl = std::getenv("EXTENSA_PIN_SLAB_MIB")) {
+            const long v = std::atol(env_sl);
+            if (v >= 2l && v <= 4096l) eff_slab = static_cast<uint64_t>(v) << 20;
+        }
+        if (const char* env_mp = std::getenv("EXTENSA_PIN_MAX_MIB")) {
+            const long v = std::atol(env_mp);
+            if (v >= 0l) eff_max_pin = static_cast<uint64_t>(v) << 20;
+        }
+    }
 
+    const uint64_t mem_avail = query_host_mem_available();
+    const PartialPinPlan plan = compute_partial_pin_plan(capacity_bytes, mem_avail, eff_headroom, eff_slab, eff_max_pin);
+
+    // Stage 5A + Phase 3 zero-cliff partial 2 MiB THP pinning:
+    // On large host arenas (>= 4 MiB), allocate ONE contiguous 2 MiB THP-backed buffer and register either
+    // the entire arena (when it fits) or as many contiguous 2 MiB-aligned slabs (default 512 MiB) as safely
+    // fit leaving ~2.5 GiB OS headroom!
+    const bool disable_thp_pin = (std::getenv("EXTENSA_DISABLE_THP_PIN") != nullptr &&
+                                  std::atoi(std::getenv("EXTENSA_DISABLE_THP_PIN")) != 0);
+    if (!disable_thp_pin && capacity_bytes >= (4ull << 20)) {
+        const uint64_t aligned_cap = plan.total_bytes;
+        void* p = compat::aligned_alloc_bytes(2ull << 20, aligned_cap);
+        if (p != nullptr) {
+            compat::advise_hugepage(p, aligned_cap);
+            host_base_ = static_cast<uint8_t*>(p);
+            dev_base_ = nullptr;
+            capacity_ = aligned_cap;
+            pinned_ = false;
+            registered_ = false;
+            pinned_bytes_ = 0;
+            slab_bytes_ = 0;
+            registered_slabs_.clear();
+
+            if (plan.target_pin_bytes > 0) {
+                bool already_faulted = false;
+                if (plan.target_pin_bytes == aligned_cap) {
+                    // Fast single-registration path: 0 slab boundaries and full GPU-mapped VA when requested.
+                    fault_thp_range(p, aligned_cap);
+                    already_faulted = true;
+                    const unsigned int rflags = gpu_mapped ? cudaHostRegisterMapped : cudaHostRegisterDefault;
+                    if (cudaHostRegister(p, aligned_cap, rflags) == cudaSuccess) {
+                        registered_slabs_.push_back(RegisteredSlab{0, aligned_cap});
+                        slab_bytes_ = aligned_cap;
+                        pinned_bytes_ = aligned_cap;
+                        pinned_ = true;
+                        registered_ = true;
+                        if (gpu_mapped) {
+                            void* dp = nullptr;
+                            if (cudaHostGetDevicePointer(&dp, p, 0) == cudaSuccess) {
+                                dev_base_ = static_cast<uint8_t*>(dp);
+                            }
+                        }
+                        return true;
+                    }
+                    (void) cudaGetLastError();
+                }
+
+                // Zero-cliff slab-by-slab registration: pin contiguous 2 MiB THP slabs up to plan.target_pin_bytes.
+                registered_slabs_.reserve(plan.num_slabs);
+                for (uint64_t off = 0; off < plan.target_pin_bytes; off += plan.slab_bytes) {
+                    const uint64_t len = std::min(plan.slab_bytes, plan.target_pin_bytes - off);
+                    if (!already_faulted) {
+                        fault_thp_range(host_base_ + off, len);
+                    }
+                    if (cudaHostRegister(host_base_ + off, len, cudaHostRegisterDefault) == cudaSuccess) {
+                        registered_slabs_.push_back(RegisteredSlab{off, len});
+                        pinned_bytes_ = off + len;
+                    } else {
+                        (void) cudaGetLastError();
+                        break;
+                    }
+                }
+                if (pinned_bytes_ > 0) {
+                    slab_bytes_ = plan.slab_bytes;
+                    registered_ = true;
+                    pinned_ = (pinned_bytes_ >= aligned_cap);
+                }
+            }
+            return true;
+        }
+    }
+
+    if (plan.target_pin_bytes >= capacity_bytes) {
         void* p = nullptr;
         const unsigned int flags = gpu_mapped ? cudaHostAllocMapped : cudaHostAllocDefault;
         if (cudaHostAlloc(&p, capacity_bytes, flags) == cudaSuccess && p != nullptr) {
             host_base_ = static_cast<uint8_t*>(p);
             capacity_ = capacity_bytes;
+            pinned_bytes_ = capacity_bytes;
+            slab_bytes_ = capacity_bytes;
             pinned_ = true;
             registered_ = false;
             if (gpu_mapped) {
@@ -195,6 +423,8 @@ bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& er
     host_base_ = static_cast<uint8_t*>(p);
     dev_base_ = nullptr;
     capacity_ = capacity_bytes;
+    pinned_bytes_ = 0;
+    slab_bytes_ = 0;
     pinned_ = false;
     registered_ = false;
     return true;
@@ -236,6 +466,9 @@ bool PinnedArena::init_file_backed(const std::string& path, uint64_t file_offset
     host_base_ = static_cast<uint8_t*>(p);
     dev_base_ = nullptr;
     capacity_ = capacity_bytes;
+    pinned_bytes_ = 0;
+    slab_bytes_ = 0;
+    registered_slabs_.clear();
     pinned_ = false;
     registered_ = false;
     file_backed_ = true;
@@ -264,6 +497,11 @@ void PinnedArena::release() {
 #ifndef _WIN32
             (void) ::munmap(host_base_, capacity_);
 #endif
+        } else if (!registered_slabs_.empty()) {
+            for (const auto& slab : registered_slabs_) {
+                (void) cudaHostUnregister(host_base_ + slab.offset);
+            }
+            compat::aligned_free_bytes(host_base_);
         } else if (registered_) {
             (void) cudaHostUnregister(host_base_);
             compat::aligned_free_bytes(host_base_);
@@ -276,6 +514,9 @@ void PinnedArena::release() {
     }
     dev_base_ = nullptr;
     capacity_ = 0;
+    pinned_bytes_ = 0;
+    slab_bytes_ = 0;
+    registered_slabs_.clear();
     pinned_ = false;
     registered_ = false;
     file_backed_ = false;

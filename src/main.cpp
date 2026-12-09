@@ -272,11 +272,21 @@ int cmd_load_test_qwen4(const std::string& model_dir,
                     static_cast<double>(w.lora_effective_scale),
                     w.lora_merged_pairs, w.lora_total_pairs, w.lora_merge_sec);
     }
+    std::string pin_desc = "pageable-safe";
+    if (w.pinned_experts.is_file_backed()) {
+        pin_desc = "file-backed (--expert-store mmap)";
+    } else if (w.pinned_experts.is_pinned()) {
+        pin_desc = "yes";
+    } else if (w.pinned_experts.is_partially_pinned()) {
+        char pbuf[64];
+        std::snprintf(pbuf, sizeof(pbuf), "partial (%.2f/%.2f GiB, %u slabs)",
+                      gib(w.pinned_experts.pinned_bytes()), gib(w.pinned_experts.capacity()),
+                      w.pinned_experts.pinned_slab_count());
+        pin_desc = pbuf;
+    }
     std::printf("  Host NVFP4 Experts:     %.2f GiB (10,240 slots packed in %.2fs, pinned=%s, GPU-mapped=%s)\n",
                 gib(w.pinned_experts.capacity()), w.experts_load_sec,
-                w.pinned_experts.is_file_backed() ? "file-backed (--expert-store mmap)"
-                : w.pinned_experts.is_pinned()    ? "yes"
-                                                  : "pageable-safe",
+                pin_desc.c_str(),
                 w.pinned_experts.dev_base() ? "yes" : "no");
     std::printf("  VRAM Expert Cache:      %u / %u slots (%.2f GiB, bulk-DMA verified)\n",
                 w.expert_cache_slots, Qwen4A3BShape::kTotalExperts, gib(w.expert_cache_vram.capacity()));

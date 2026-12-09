@@ -8480,6 +8480,153 @@ void test_phase5_kernel_floor_and_pdl() {
     std::printf("[PASS] phase5_kernel_floor_and_pdl (cc=%d.%d, pdl_hw=%d, bf_norm=%.2e, conv0=%.2e, conv1=%.2e, swa6=%.2e, pdl_graph_diff=%.2e)\n",
                 dev.cc_major, dev.cc_minor, expect_hw_pdl ? 1 : 0, bf_diff, conv_diff0, conv_diff1, swa6_diff, pdl_diff);
 }
+
+void test_phase3_decode_spec_promo_and_partial_pin() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+
+    // 1. Confidence-gated dynamic verify window V in {3..8}
+    {
+        const float hi[7] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
+        EXTENSA_ASSERT(compute_dynamic_verify_window(hi, 8u, 0.18f, 3u) == 8u);
+
+        const float med[7] = {0.80f, 0.65f, 0.55f, 0.45f, 0.40f, 0.35f, 0.30f};
+        // cum: 0.80, 0.52, 0.286 (>=0.18 -> V=4), 0.1287 (<0.18 -> stop!)
+        EXTENSA_ASSERT(compute_dynamic_verify_window(med, 8u, 0.18f, 3u) == 4u);
+        // Tighter threshold trims to V=3
+        EXTENSA_ASSERT(compute_dynamic_verify_window(med, 8u, 0.30f, 3u) == 3u);
+        // Disabled threshold (0.0) keeps full max_V
+        EXTENSA_ASSERT(compute_dynamic_verify_window(med, 8u, 0.0f, 3u) == 8u);
+
+        const float lo[7] = {0.40f, 0.35f, 0.30f, 0.25f, 0.20f, 0.20f, 0.20f};
+        EXTENSA_ASSERT(compute_dynamic_verify_window(lo, 8u, 0.18f, 3u) == 3u);
+
+        const float zeros[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        EXTENSA_ASSERT(compute_dynamic_verify_window(zeros, 8u, 0.18f, 3u) == 3u);
+        EXTENSA_ASSERT(compute_dynamic_verify_window(zeros, 2u, 0.18f, 3u) == 2u);
+        EXTENSA_ASSERT(compute_dynamic_verify_window(zeros, 8u, 0.0f, 3u) == 8u);
+
+        // Baseline inclusive stochastic verify window for T > 0 Block Verification:
+        // preserves crossing token at cum < 0.015 || pr < 0.14 with min_V = (p0 >= 0.35 ? 4 : 3)
+        const float stoch_chat[7] = {0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f};
+        EXTENSA_ASSERT(compute_stochastic_verify_window(stoch_chat, 8u) == 8u);
+        const float stoch_med[7] = {0.50f, 0.40f, 0.30f, 0.20f, 0.20f, 0.20f, 0.20f};
+        // cum: 0.50 (V=2), 0.20 (V=3), 0.06 (V=4), 0.012 (<0.015 -> inclusive V=5!)
+        EXTENSA_ASSERT(compute_stochastic_verify_window(stoch_med, 8u) == 5u);
+        const float stoch_lo[7] = {0.20f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+        // p0 < 0.35 -> min_V=3; p=1 has pr=0.10 < 0.14 -> inclusive V=3!
+        EXTENSA_ASSERT(compute_stochastic_verify_window(stoch_lo, 8u) == 3u);
+        std::printf("[PASS] phase3_dynamic_verify_window (greedy V in {3..8} & inclusive stochastic Block Verify gate)\n");
+    }
+
+    // 2. Burst-adaptive expert cache promotion budget (transient spike bursts, zero steady-state spillover!)
+    {
+        // Warm steady state -> 18/round (100% hidden behind lm_head + draft)
+        EXTENSA_ASSERT(compute_promo_burst_limit(0.15f, 0.18f, 50u, 18u, 72u) == 18u);
+        // Steady-state T=0.7 (~31% miss, no sudden spike, post-warmup) -> gentle 24/round (NO 72-96 spillover!)
+        EXTENSA_ASSERT(compute_promo_burst_limit(0.31f, 0.30f, 50u, 18u, 72u) == 24u);
+        // Post-prefill cold warm-up -> 3x burst (54/round), severe cold -> 4x burst (72/round)
+        EXTENSA_ASSERT(compute_promo_burst_limit(0.28f, 0.25f, 3u, 18u, 72u) == 54u);
+        EXTENSA_ASSERT(compute_promo_burst_limit(0.38f, 0.30f, 3u, 18u, 72u) == 72u);
+        // Sudden topic-switch spike mid-session -> 3x/4x burst
+        EXTENSA_ASSERT(compute_promo_burst_limit(0.40f, 0.22f, 50u, 18u, 72u) == 54u);
+        EXTENSA_ASSERT(compute_promo_burst_limit(0.48f, 0.22f, 50u, 18u, 72u) == 72u);
+        // Severe cold cache (ema >= 0.42) -> 4x burst
+        EXTENSA_ASSERT(compute_promo_burst_limit(0.44f, 0.43f, 50u, 18u, 72u) == 72u);
+        // Caps and disable
+        EXTENSA_ASSERT(compute_promo_burst_limit(0.50f, 0.50f, 1u, 18u, 48u) == 48u);
+        EXTENSA_ASSERT(compute_promo_burst_limit(0.50f, 0.50f, 1u, 18u, 0u) == 0u);
+        std::printf("[PASS] phase3_burst_adaptive_promo_budget (18/24 steady-state, 54-72 transient spike)\n");
+    }
+
+    // 3. Zero-cliff partial 2 MiB THP pin planner
+    {
+        const uint64_t arena_16_88g = static_cast<uint64_t>(Qwen4A3BShape::kTotalExperts) * Qwen4A3BShape::kExpertSlotBytes;
+        const uint64_t headroom = 2560ull << 20;  // 2.5 GiB
+        const uint64_t slab = 512ull << 20;
+
+        // Ample RAM -> 100% pinned
+        const auto p_full = compute_partial_pin_plan(arena_16_88g, 24ull << 30, headroom, slab);
+        EXTENSA_ASSERT(p_full.target_pin_bytes == p_full.total_bytes);
+        EXTENSA_ASSERT((p_full.total_bytes & ((2ull << 20) - 1ull)) == 0ull);
+
+        // 17.5 GiB free (< old 18.9 GiB cliff!) -> 15.0 GiB pinned in 30 x 512 MiB slabs!
+        const auto p_part = compute_partial_pin_plan(arena_16_88g, (17ull << 30) + (512ull << 20), headroom, slab);
+        EXTENSA_ASSERT(p_part.target_pin_bytes == (15ull << 30));
+        EXTENSA_ASSERT(p_part.num_slabs == 30u);
+        EXTENSA_ASSERT(p_part.slab_bytes == slab);
+
+        // Tight 2.0 GiB free (< 2.5 GiB headroom) -> 0 pinned (laptop-safe pageable)
+        const auto p_low = compute_partial_pin_plan(arena_16_88g, 2ull << 30, headroom, slab);
+        EXTENSA_ASSERT(p_low.target_pin_bytes == 0ull && p_low.num_slabs == 0u);
+        std::printf("[PASS] phase3_partial_pin_plan (full/partial/low-RAM zero-cliff math)\n");
+    }
+
+    // 4. Live PinnedArena partial 2 MiB THP slab registration + slab-boundary check + H2D/D2H round-trip
+    {
+        std::string err;
+        PinnedArena pa;
+        constexpr uint64_t kCap = 32ull << 20;
+        constexpr uint64_t kMaxPin = 16ull << 20;
+        constexpr uint64_t kSlab = 8ull << 20;
+        EXTENSA_ASSERT_MSG(pa.init(kCap, /*gpu_mapped=*/true, err, /*ram_headroom_bytes=*/(256ull << 20), kMaxPin, kSlab),
+                           err.c_str());
+        EXTENSA_ASSERT(pa.capacity() == kCap);
+        EXTENSA_ASSERT(!pa.is_pinned());
+        EXTENSA_ASSERT(pa.is_partially_pinned());
+        EXTENSA_ASSERT(pa.is_thp_registered());
+        EXTENSA_ASSERT(pa.pinned_bytes() == kMaxPin);
+        EXTENSA_ASSERT(pa.pinned_slab_count() == 2u);
+        EXTENSA_ASSERT((reinterpret_cast<uintptr_t>(pa.host_base()) & ((2ull << 20) - 1ull)) == 0ull);
+
+        // Range containment: inside slab 0, straddling slab 0|1, inside slab 1, straddling pinned|tail, in tail
+        EXTENSA_ASSERT(pa.is_range_pinned(0ull, 1ull << 20));
+        EXTENSA_ASSERT(pa.is_range_pinned(0ull, kSlab));
+        EXTENSA_ASSERT(!pa.is_range_pinned(7ull << 20, 2ull << 20));
+        EXTENSA_ASSERT(pa.is_range_fully_pinned(7ull << 20, 2ull << 20));
+        EXTENSA_ASSERT(pa.is_range_pinned(kSlab, kSlab));
+        EXTENSA_ASSERT(!pa.is_range_pinned(15ull << 20, 2ull << 20));
+        EXTENSA_ASSERT(!pa.is_range_fully_pinned(15ull << 20, 2ull << 20));
+        EXTENSA_ASSERT(!pa.is_range_pinned(kMaxPin, 1ull << 20));
+
+        // Verify slab-boundary-safe copy_h2d_async & copy_h2d across:
+        //   (a) slab 0 | slab 1 boundary [7 MiB, 9 MiB)
+        //   (b) slab 1 | unpinned tail boundary [15 MiB, 17 MiB)
+        //   (c) full span [6 MiB, 18 MiB) crossing BOTH slab0|slab1 AND pinned|unpinned boundaries!
+        constexpr uint64_t kCrossBytes = 2ull << 20;
+        constexpr uint64_t kSpanOff = 6ull << 20;
+        constexpr uint64_t kSpanBytes = 12ull << 20;
+        uint8_t* h_base = pa.host_base();
+        for (uint64_t i = 0; i < kSpanBytes; ++i) {
+            h_base[kSpanOff + i] = static_cast<uint8_t>(((i * 37u) ^ (i >> 11) ^ 0x5Au) & 0xFFu);
+        }
+        VramArena dv;
+        EXTENSA_ASSERT_MSG(dv.init(kSpanBytes + 2ull * kCrossBytes + 4096ull, err), err.c_str());
+        auto* d_cross_slab = static_cast<uint8_t*>(dv.alloc(kCrossBytes, 256));
+        auto* d_cross_tail = static_cast<uint8_t*>(dv.alloc(kCrossBytes, 256));
+        auto* d_span = static_cast<uint8_t*>(dv.alloc(kSpanBytes, 256));
+
+        void* st = nullptr;
+        EXTENSA_ASSERT_MSG(cuda_stream_create(st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(pa.copy_h2d_async(d_cross_slab, 7ull << 20, kCrossBytes, st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(pa.copy_h2d_async(d_cross_tail, 15ull << 20, kCrossBytes, st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(st, err), err.c_str());
+        cuda_stream_destroy(st);
+        EXTENSA_ASSERT_MSG(pa.copy_h2d(d_span, kSpanOff, kSpanBytes, err), err.c_str());
+
+        std::vector<uint8_t> rb0(kCrossBytes), rb1(kCrossBytes), rb_span(kSpanBytes);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(rb0.data(), d_cross_slab, kCrossBytes, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(rb1.data(), d_cross_tail, kCrossBytes, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(rb_span.data(), d_span, kSpanBytes, err), err.c_str());
+        EXTENSA_ASSERT(std::memcmp(rb0.data(), h_base + (7ull << 20), kCrossBytes) == 0);
+        EXTENSA_ASSERT(std::memcmp(rb1.data(), h_base + (15ull << 20), kCrossBytes) == 0);
+        EXTENSA_ASSERT(std::memcmp(rb_span.data(), h_base + kSpanOff, kSpanBytes) == 0);
+
+        pa.release();
+        EXTENSA_ASSERT(pa.pinned_bytes() == 0ull && pa.pinned_slab_count() == 0u && !pa.is_partially_pinned());
+        std::printf("[PASS] phase3_partial_thp_pin_arena (16/32 MiB in 2 slabs, cross-slab & pinned|tail DMA verified)\n");
+    }
+}
 #endif
 
 int main() {
@@ -8523,6 +8670,7 @@ int main() {
     test_gdn_wy_prefill_parity_and_bench();
     test_int4_kv_and_fp8_qsa_parity();
     test_phase5_kernel_floor_and_pdl();
+    test_phase3_decode_spec_promo_and_partial_pin();
     test_qwen4_vision_and_multimodal();
     test_qwen4_lora_config_and_synthetic_merge();
     test_real_qwen4_lora_adapter();

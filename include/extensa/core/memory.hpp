@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace extensa {
 
@@ -60,9 +61,26 @@ enum class MapAdvice : uint8_t {
     Sequential = 2,
 };
 
+// Planning result for zero-cliff partial 2 MiB THP pinning.
+struct PartialPinPlan {
+    uint64_t total_bytes{0};
+    uint64_t target_pin_bytes{0};
+    uint64_t slab_bytes{0};
+    uint32_t num_slabs{0};
+};
+
+// Compute how many contiguous 2 MiB THP slabs (of `slab_bytes`, default 512 MiB) can be safely
+// pinned via cudaHostRegister while leaving at least `ram_headroom_bytes` for the OS.
+PartialPinPlan compute_partial_pin_plan(uint64_t capacity_bytes,
+                                        uint64_t mem_avail_bytes,
+                                        uint64_t ram_headroom_bytes,
+                                        uint64_t slab_bytes = (512ull << 20),
+                                        uint64_t max_pin_bytes = UINT64_MAX);
+
 // Host RAM arena for offloaded experts:
-// Uses GPU-mapped page-locked RAM when MemAvailable comfortably exceeds capacity + headroom,
-// and gracefully falls back to 4 KiB-aligned pageable RAM (never OOM-killing desktop apps).
+// Uses 2 MiB THP-backed page-locked RAM when MemAvailable comfortably exceeds capacity + headroom,
+// pins as many contiguous 2 MiB THP slabs as safely fit under RAM pressure (zero-cliff partial pin),
+// and gracefully falls back to 2 MiB-aligned pageable THP RAM when RAM is severely tight.
 class PinnedArena {
 public:
     PinnedArena() = default;
@@ -71,7 +89,12 @@ public:
     PinnedArena(const PinnedArena&) = delete;
     PinnedArena& operator=(const PinnedArena&) = delete;
 
-    bool init(uint64_t capacity_bytes, bool gpu_mapped, std::string& err, uint64_t ram_headroom_bytes = (2ull << 30));
+    bool init(uint64_t capacity_bytes,
+              bool gpu_mapped,
+              std::string& err,
+              uint64_t ram_headroom_bytes = (2560ull << 20),
+              uint64_t max_pin_bytes = UINT64_MAX,
+              uint64_t slab_bytes = (512ull << 20));
     // Opt-in `--expert-store mmap`: read-only MAP_SHARED view of `capacity_bytes` at page-aligned `file_offset`
     // in a prebuilt expert store file. Never pinned or GPU-mapped: the page cache backs it instead of RAM + swap.
     // `advice` applies to the whole mapping. POSIX only: returns false with `err` set on Windows.
@@ -86,13 +109,35 @@ public:
     uint8_t* dev_base() const { return dev_base_; }
     uint64_t capacity() const { return capacity_; }
     bool is_pinned() const { return pinned_; }
+    bool is_partially_pinned() const { return !pinned_ && pinned_bytes_ > 0; }
     bool is_thp_registered() const { return registered_; }
     bool is_file_backed() const { return file_backed_; }
+    uint64_t pinned_bytes() const { return pinned_bytes_; }
+    uint32_t pinned_slab_count() const { return static_cast<uint32_t>(registered_slabs_.size()); }
+    // True iff [offset, offset + bytes) lies entirely within a single pinned registration/slab
+    // (safe for raw cudaMemcpyAsync without cross-registration boundary issues).
+    bool is_range_pinned(uint64_t offset, uint64_t bytes) const;
+    // True iff [offset, offset + bytes) lies entirely within the pinned prefix [0, pinned_bytes_)
+    // (safe for zero-bounce async DMA via copy_h2d_async, which splits at slab boundaries).
+    bool is_range_fully_pinned(uint64_t offset, uint64_t bytes) const;
+    // Slab-boundary-safe H2D helpers: automatically split copies at registered_slabs_ and pinned_bytes_
+    // boundaries so CUDA never sees a single cudaMemcpy/cudaMemcpyAsync spanning two registrations
+    // or registered+pageable memory.
+    bool copy_h2d(void* dst_dev, uint64_t offset, uint64_t bytes, std::string& err) const;
+    bool copy_h2d_async(void* dst_dev, uint64_t offset, uint64_t bytes, void* stream, std::string& err) const;
 
 private:
+    struct RegisteredSlab {
+        uint64_t offset{0};
+        uint64_t bytes{0};
+    };
+
     uint8_t* host_base_{nullptr};
     uint8_t* dev_base_{nullptr};
     uint64_t capacity_{0};
+    uint64_t pinned_bytes_{0};
+    uint64_t slab_bytes_{0};
+    std::vector<RegisteredSlab> registered_slabs_;
     bool pinned_{false};
     bool registered_{false};
     bool file_backed_{false};

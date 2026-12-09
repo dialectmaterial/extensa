@@ -66,6 +66,71 @@ PleCacheLayout compute_ple_cache_layout(uint32_t requested_mb) {
     return layout;
 }
 
+uint32_t compute_dynamic_verify_window(const float* draft_probs,
+                                       uint32_t max_V,
+                                       float conf_thresh,
+                                       uint32_t min_V) {
+    if (max_V <= 1u) return max_V;
+    const uint32_t eff_min = std::min<uint32_t>(std::max<uint32_t>(min_V, 1u), max_V);
+    if (draft_probs == nullptr || conf_thresh <= 0.0f || max_V <= eff_min) {
+        return max_V;
+    }
+    float cum = 1.0f;
+    uint32_t adapt_V = 1u;
+    for (uint32_t p = 0u; p + 1u < max_V; ++p) {
+        const float pr = std::clamp(draft_probs[p], 0.0f, 1.0f);
+        cum *= pr;
+        const uint32_t next_V = p + 2u;
+        if (next_V <= eff_min) {
+            adapt_V = next_V;
+            continue;
+        }
+        if (cum < conf_thresh) break;
+        adapt_V = next_V;
+    }
+    return adapt_V;
+}
+
+uint32_t compute_stochastic_verify_window(const float* draft_probs, uint32_t max_V) {
+    if (draft_probs == nullptr || max_V <= 3u) return max_V;
+    float cum = 1.0f;
+    uint32_t adapt_V = 1u;
+    const uint32_t min_V = (draft_probs[0] >= 0.35f) ? 4u : 3u;
+    for (uint32_t p = 0u; p + 1u < max_V; ++p) {
+        const float pr = draft_probs[p];
+        cum *= pr;
+        ++adapt_V;
+        if (adapt_V >= min_V && (cum < 0.015f || pr < 0.14f)) break;
+    }
+    return adapt_V;
+}
+
+uint32_t compute_promo_burst_limit(float round_miss_rate,
+                                   float miss_ema,
+                                   uint32_t rounds_since_prefill,
+                                   uint32_t base_burst,
+                                   uint32_t max_burst) {
+    if (max_burst == 0u) return 0u;
+    const uint32_t base = std::min<uint32_t>(std::max<uint32_t>(base_burst, 1u), max_burst);
+    const float rm = std::clamp(round_miss_rate, 0.0f, 1.0f);
+    const float em = std::clamp(miss_ema, 0.0f, 1.0f);
+    const float eff_miss = std::max(rm, em);
+    const bool sudden_spike = (rm >= em + 0.08f && rm >= 0.35f);
+    const bool post_prefill = (rounds_since_prefill <= 6u);
+
+    // Steady-state burst fits inside the ~2.9 ms lm_head + DFlash2 draft overlap window (0 PCIe spillover);
+    // burst 3x-4x ONLY during transient cold-start warm-up, sudden topic spikes, or severe (>42%) miss rates.
+    uint32_t target = base;
+    if (em >= 0.42f || (post_prefill && eff_miss >= 0.35f) || (sudden_spike && rm >= 0.45f)) {
+        target = base * 4u;  // 4x burst on severe cold spike (e.g. 72/round)
+    } else if ((post_prefill && eff_miss >= 0.22f) || sudden_spike) {
+        target = base * 3u;  // 3x burst on post-prefill cold warm-up or sudden topic switch (e.g. 54/round)
+    } else if (eff_miss >= 0.30f) {
+        target = (base * 4u) / 3u;  // mild 1.33x bump (e.g. 24/round, stays within overlap window)
+    }
+    return std::min<uint32_t>(target, max_burst);
+}
+
 Qwen4Engine::~Qwen4Engine() { release(); }
 
 void Qwen4Engine::release() {
@@ -460,11 +525,29 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     lrfu_step_counter_ = 0;
     free_slot_cursor_ = 0;
     rounds_since_prefill_ = 0;
+    round_decode_hits_ = 0;
+    round_decode_misses_ = 0;
+    decode_miss_ema_ = 0.25f;
+    spec_conf_thresh_ = 0.18f;
+    spec_conf_override_ = false;
+    if (const char* env_sc = std::getenv("EXTENSA_SPEC_CONF"); env_sc && env_sc[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env_sc, &end);
+        if (end != env_sc && std::isfinite(v)) {
+            spec_conf_thresh_ = std::clamp(v, 0.0f, 0.99f);
+            spec_conf_override_ = true;
+        }
+    }
+    promo_max_burst_ = 72u;
+    if (const char* env_pb = std::getenv("EXTENSA_PROMO_BURST"); env_pb && env_pb[0] != '\0') {
+        const int v = std::atoi(env_pb);
+        if (v >= 0 && v <= 256) promo_max_burst_ = static_cast<uint32_t>(v);
+    }
     slot_heap_pos_.assign(w_->expert_cache_slots, -1);
     heap_slot_.clear();
     heap_slot_.reserve(w_->expert_cache_slots);
     promo_queue_.clear();
-    promo_queue_.reserve(64);
+    promo_queue_.reserve(160);
     promo_queued_bit_.assign(S::kTotalExperts, 0);
     pending_round_promos_.clear();
 
@@ -483,7 +566,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                     return false;
                 }
             }
-        } else if (!cuda_copy_h2d(w_->expert_cache_vram.base(), w_->pinned_experts.host_base(), total_exp_bytes, err)) {
+        } else if (!w_->pinned_experts.copy_h2d(w_->expert_cache_vram.base(), 0ull, total_exp_bytes, err)) {
             return false;
         }
         for (uint32_t gid = 0; gid < S::kTotalExperts; ++gid) {
@@ -916,6 +999,9 @@ bool Qwen4Engine::reset(std::string& err) {
     prev_tok2_ = -1;
     draft_oov_rej_ = 0;
     draft_oov_rounds_ = 0;
+    round_decode_hits_ = 0;
+    round_decode_misses_ = 0;
+    decode_miss_ema_ = 0.25f;
     stoch_beta_ema_[0].fill(0.0f);
     stoch_beta_ema_[1].fill(0.0f);
     stoch_beta_low_ = 0.45f;
@@ -1132,6 +1218,9 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     }
     draft_oov_rej_ = 0;
     draft_oov_rounds_ = 0;
+    round_decode_hits_ = 0;
+    round_decode_misses_ = 0;
+    decode_miss_ema_ = 0.25f;
     stoch_beta_ema_[0].fill(0.0f);
     stoch_beta_ema_[1].fill(0.0f);
     stoch_beta_low_ = 0.45f;
@@ -1235,7 +1324,6 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
 
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
-    const bool pinned = w_->pinned_experts.is_pinned();
 
     // --expert-store mmap (MADV_RANDOM): pipeline readahead with a bounded sliding window (~54 MiB)
     // so large warm caches do not over-prefetch and evict early pages before the copy loop reaches them.
@@ -1250,24 +1338,28 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     }
 
     // Bulk-DMA top `to_load` hot experts over copy_stream_ (~0.25s for 3,200+ experts on PCIe Gen4!)
+    // Uses direct pinned DMA on pinned slabs and ring-bounces only unpinned tail / boundary-straddling slots.
+    uint32_t bounce_seq = 0u;
     for (uint32_t slot = 0; slot < to_load; ++slot) {
         if (file_backed && slot + kWarmLookahead < to_load) {
             w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot + kWarmLookahead]) * S::kExpertSlotBytes,
                                                S::kExpertSlotBytes);
         }
         const uint32_t gid = order[slot];
-        const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+        const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+        const uint8_t* src_host = host_base + exp_off;
         uint8_t* dst_vram = cache_base + static_cast<uint64_t>(slot) * S::kExpertSlotBytes;
-        if (pinned) {
-            if (!cuda_copy_h2d_async(dst_vram, src_host, S::kExpertSlotBytes, copy_stream_, err)) return false;
+        if (w_->pinned_experts.is_range_fully_pinned(exp_off, S::kExpertSlotBytes)) {
+            if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, err)) return false;
         } else {
-            auto& ps = promo_ring_[slot % kPromoRing];
-            if (slot >= kPromoRing) {
+            auto& ps = promo_ring_[bounce_seq % kPromoRing];
+            if (bounce_seq >= kPromoRing) {
                 if (!cuda_event_sync(ps.ev_done, err)) return false;
             }
             std::memcpy(ps.h_bounce, src_host, S::kExpertSlotBytes);
             if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, S::kExpertSlotBytes, copy_stream_, err)) return false;
             if (!cuda_event_record(ps.ev_done, copy_stream_, err)) return false;
+            ++bounce_seq;
         }
         expert_to_slot_[gid] = static_cast<int32_t>(slot);
         slot_to_expert_[slot] = static_cast<int32_t>(gid);
@@ -1431,6 +1523,13 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
 bool Qwen4Engine::flush_round_promotions(std::string& err) {
     using S = Qwen4A3BShape;
     ++rounds_since_prefill_;
+
+    // Update round miss rate EMA for miss-spike-aware burst adaptation.
+    const uint64_t round_total = round_decode_hits_ + round_decode_misses_;
+    const float round_miss_rate =
+        (round_total > 0u) ? (static_cast<float>(round_decode_misses_) / static_cast<float>(round_total)) : decode_miss_ema_;
+    decode_miss_ema_ = 0.70f * decode_miss_ema_ + 0.30f * round_miss_rate;
+
     if (promo_queue_.empty()) return true;
     auto clear_queue = [&]() {
         for (uint32_t gid : promo_queue_) promo_queued_bit_[gid] = 0;
@@ -1450,20 +1549,37 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         return expert_lrfu_[a] > expert_lrfu_[b];
     });
 
-    const bool pinned = w_->pinned_experts.is_pinned();
-    // Idle-DDR5 burst: promote up to 18 highest-LRFU per-layer candidates at round boundary (~2.1 ms DMA,
-    // fitting completely inside the ~2.9 ms lm_head + DFlash2::draft() window with 0 CPU DDR5 contention!)
-    const uint32_t max_burst = pinned ? 18u : 2u;
-    const float hyst = 1.05f;
+    // Miss-spike-aware round-boundary burst promoter:
+    // Steady-state 18-24/round fits inside the lm_head + DFlash2 draft overlap window (0 DDR5/PCIe spillover);
+    // bursts up to 54-72/round transiently during post-prefill cold warm-up or sudden miss spikes!
+    const uint32_t max_burst = compute_promo_burst_limit(
+        round_miss_rate, decode_miss_ema_, rounds_since_prefill_, /*base_burst=*/18u, promo_max_burst_);
+    if (max_burst == 0u) {
+        clear_queue();
+        return true;
+    }
+    const bool severe_spike = (decode_miss_ema_ >= 0.42f ||
+                               (rounds_since_prefill_ <= 4u && round_miss_rate >= 0.30f) ||
+                               (round_miss_rate >= decode_miss_ema_ + 0.08f && round_miss_rate >= 0.35f));
+    const float hyst = severe_spike ? 1.02f : 1.05f;
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
 
     bool waited_stream = false;
     uint32_t launched = 0u;
+    uint32_t bounce_cursor = 0u;
     for (uint32_t gid : promo_queue_) {
         if (launched >= max_burst) break;
-        if (!pinned && launched >= kPromoRing) break;
         if (expert_to_slot_[gid] >= 0) continue;
+
+        const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+        const bool exp_pinned = w_->pinned_experts.is_range_fully_pinned(exp_off, S::kExpertSlotBytes);
+        uint8_t* bounce_buf = nullptr;
+        if (!exp_pinned) {
+            while (bounce_cursor < kPromoRing && promo_ring_[bounce_cursor].active) ++bounce_cursor;
+            if (bounce_cursor >= kPromoRing) continue;  // Bounce ring full; still allow remaining pinned candidates!
+            bounce_buf = promo_ring_[bounce_cursor].h_bounce;
+        }
 
         int32_t victim = -1;
         if (free_slot_cursor_ < active_expert_slots_) {
@@ -1488,16 +1604,19 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
             if (!cuda_stream_wait_event(copy_stream_, ev_promo_wait_, err)) { clear_queue(); return false; }
             waited_stream = true;
         }
-        const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-        const void* h2d_src = src_host;
-        if (!pinned) {
-            std::memcpy(promo_ring_[launched].h_bounce, src_host, S::kExpertSlotBytes);
-            h2d_src = promo_ring_[launched].h_bounce;
-        }
         uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * S::kExpertSlotBytes;
-        if (!cuda_copy_h2d_async(dst_vram, h2d_src, S::kExpertSlotBytes, copy_stream_, err)) {
-            clear_queue();
-            return false;
+        if (exp_pinned) {
+            if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, err)) {
+                clear_queue();
+                return false;
+            }
+        } else {
+            std::memcpy(bounce_buf, host_base + exp_off, S::kExpertSlotBytes);
+            ++bounce_cursor;
+            if (!cuda_copy_h2d_async(dst_vram, bounce_buf, S::kExpertSlotBytes, copy_stream_, err)) {
+                clear_queue();
+                return false;
+            }
         }
         miss_seen_bit_[gid] = 0;
         pending_round_promos_.push_back(PendingPromo{static_cast<uint32_t>(victim), gid});
@@ -1876,14 +1995,14 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
             if (!cuda_event_record(free_ps->ev_wait, stream_, err)) return false;
             if (!cuda_stream_wait_event(copy_stream_, free_ps->ev_wait, err)) return false;
 
-            const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-            const void* h2d_src = src_host;
-            if (!w_->pinned_experts.is_pinned()) {
-                std::memcpy(free_ps->h_bounce, src_host, S::kExpertSlotBytes);
-                h2d_src = free_ps->h_bounce;
-            }
+            const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
             uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * S::kExpertSlotBytes;
-            if (!cuda_copy_h2d_async(dst_vram, h2d_src, S::kExpertSlotBytes, copy_stream_, err)) return false;
+            if (w_->pinned_experts.is_range_fully_pinned(exp_off, S::kExpertSlotBytes)) {
+                if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, err)) return false;
+            } else {
+                std::memcpy(free_ps->h_bounce, host_base + exp_off, S::kExpertSlotBytes);
+                if (!cuda_copy_h2d_async(dst_vram, free_ps->h_bounce, S::kExpertSlotBytes, copy_stream_, err)) return false;
+            }
             if (!cuda_event_record(free_ps->ev_done, copy_stream_, err)) return false;
             free_ps->vram_slot = static_cast<uint32_t>(victim);
             free_ps->expert_gid = gid;
@@ -2234,13 +2353,23 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     uint32_t active_miss_exps[S::kNumExperts];
     uint32_t num_unique_misses = 0;
 
-    // Stage 4 C1: O(1) lazy global LRFU decay (half-life ~173 rounds, zero 10,240-element scan!)
+    // Stage 4 C1 + Phase 3: O(1) lazy global LRFU decay (stable 0.996 in steady state; gentle 0.990
+    // ONLY during severe cold spikes so core hot experts are never eroded on T>0 workloads!).
     if (layer_idx == 0) {
+        if (verify_mode) {
+            round_decode_hits_ = 0;
+            round_decode_misses_ = 0;
+        }
         ++lrfu_step_counter_;
-        lrfu_inv_decay_ /= 0.996;
+        const bool cold_spike = (verify_mode && (decode_miss_ema_ >= 0.42f ||
+                                                 (rounds_since_prefill_ <= 4u && decode_miss_ema_ >= 0.30f)));
+        const double decay = cold_spike ? 0.990 : 0.996;
+        lrfu_inv_decay_ /= decay;
         maybe_rescale_lrfu();
     }
 
+    uint32_t layer_hit_pairs = 0;
+    uint32_t layer_miss_pairs = 0;
     for (uint32_t t = 0; t < batch; ++t) {
         uint32_t n_hit = 0;
         uint32_t n_miss = 0;
@@ -2259,6 +2388,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 hit_w[e][c] = h_b_weights_[t * S::kTopK + k];
                 hit_cnt[e] = c + 1u;
                 ++n_hit;
+                ++layer_hit_pairs;
                 ++stats_.expert_cache_hits;
                 if (verify_mode) ++stats_.decode_expert_hits;
             } else {
@@ -2268,12 +2398,17 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 miss_w[e][c] = h_b_weights_[t * S::kTopK + k];
                 miss_cnt[e] = c + 1u;
                 ++n_miss;
+                ++layer_miss_pairs;
                 ++stats_.expert_cache_misses;
                 if (verify_mode) ++stats_.decode_expert_misses;
             }
         }
         tok_n_hit[t] = n_hit;
         tok_has_miss[t] = n_miss > 0 ? 1 : 0;
+    }
+    if (verify_mode) {
+        round_decode_hits_ += layer_hit_pairs;
+        round_decode_misses_ += layer_miss_pairs;
     }
 
     // Launch grouped GPU hits IMMEDIATELY (skipped when Stage 5B device moe_plan already launched them!)
@@ -2446,14 +2581,20 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (c_ms > g_ms) lj.cpu_bound_calls += 1;
     }
 
-    // 6. Stage 4 C1+C5: Defer full-cache verify promotions to idle-DDR5 round boundary (overlaps lm_head + draft!)
+    // 6. Phase 3 Burst-Adaptive Round-Boundary Expert Promotion (overlaps lm_head + DFlash2 draft!):
+    //    Queues up to 2 qualifying misses per layer (immediate admission when miss_cnt >= 2 in a batch,
+    //    strict 2-hit filter on single-token misses so T>0 never thrashes one-hit wonders!).
     if (num_unique_misses > 0 && n_slots >= S::kTopK) {
         const bool cache_full = (free_slot_cursor_ >= n_slots);
         if (cache_full && verify_mode && !force_midround) {
-            // Pick the highest-LRFU qualifying miss in this layer that beats the global min-heap!
-            const float thresh = heap_min_score() * 1.05f;
-            int32_t best_gid = -1;
-            float best_sc = thresh;
+            const bool severe_spike = (decode_miss_ema_ >= 0.42f ||
+                                       (rounds_since_prefill_ <= 4u && decode_miss_ema_ >= 0.30f));
+            const float thresh = heap_min_score() * (severe_spike ? 1.02f : 1.05f);
+            constexpr uint32_t kMaxLayerPromoCand = 2u;
+            uint32_t cand_gids[kMaxLayerPromoCand]{};
+            float cand_scores[kMaxLayerPromoCand]{};
+            uint32_t n_cand = 0u;
+
             for (uint32_t mi = 0; mi < num_unique_misses; ++mi) {
                 const uint32_t e = active_miss_exps[mi];
                 const uint32_t gid = layer_idx * S::kNumExperts + e;
@@ -2461,14 +2602,34 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                     miss_seen_bit_[gid] = 1;
                     continue;
                 }
-                if (promo_queued_bit_[gid] == 0 && expert_lrfu_[gid] >= best_sc) {
-                    best_sc = expert_lrfu_[gid];
-                    best_gid = static_cast<int32_t>(gid);
+                const float sc = expert_lrfu_[gid];
+                if (promo_queued_bit_[gid] != 0 || sc < thresh) continue;
+
+                // Keep top kMaxLayerPromoCand candidates in this layer by LRFU score.
+                if (n_cand < kMaxLayerPromoCand) {
+                    uint32_t pos = n_cand++;
+                    while (pos > 0u && cand_scores[pos - 1u] < sc) {
+                        cand_scores[pos] = cand_scores[pos - 1u];
+                        cand_gids[pos] = cand_gids[pos - 1u];
+                        --pos;
+                    }
+                    cand_scores[pos] = sc;
+                    cand_gids[pos] = gid;
+                } else if (sc > cand_scores[kMaxLayerPromoCand - 1u]) {
+                    uint32_t pos = kMaxLayerPromoCand - 1u;
+                    while (pos > 0u && cand_scores[pos - 1u] < sc) {
+                        cand_scores[pos] = cand_scores[pos - 1u];
+                        cand_gids[pos] = cand_gids[pos - 1u];
+                        --pos;
+                    }
+                    cand_scores[pos] = sc;
+                    cand_gids[pos] = gid;
                 }
             }
-            if (best_gid >= 0) {
-                promo_queued_bit_[best_gid] = 1;
-                promo_queue_.push_back(static_cast<uint32_t>(best_gid));
+            for (uint32_t ci = 0u; ci < n_cand; ++ci) {
+                const uint32_t gid = cand_gids[ci];
+                promo_queued_bit_[gid] = 1;
+                promo_queue_.push_back(gid);
             }
         } else {
             auto is_used = [&](int32_t s) {
@@ -2531,14 +2692,14 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 device_expert_map_dirty_ = true;
                 if (!cuda_event_record(free_ps->ev_wait, stream_, err)) return false;
                 if (!cuda_stream_wait_event(copy_stream_, free_ps->ev_wait, err)) return false;
-                const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-                const void* h2d_src = src_host;
-                if (!w_->pinned_experts.is_pinned()) {
-                    std::memcpy(free_ps->h_bounce, src_host, S::kExpertSlotBytes);
-                    h2d_src = free_ps->h_bounce;
-                }
+                const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
                 uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * S::kExpertSlotBytes;
-                if (!cuda_copy_h2d_async(dst_vram, h2d_src, S::kExpertSlotBytes, copy_stream_, err)) return false;
+                if (w_->pinned_experts.is_range_fully_pinned(exp_off, S::kExpertSlotBytes)) {
+                    if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, err)) return false;
+                } else {
+                    std::memcpy(free_ps->h_bounce, host_base + exp_off, S::kExpertSlotBytes);
+                    if (!cuda_copy_h2d_async(dst_vram, free_ps->h_bounce, S::kExpertSlotBytes, copy_stream_, err)) return false;
+                }
                 if (!cuda_event_record(free_ps->ev_done, copy_stream_, err)) return false;
                 free_ps->vram_slot = static_cast<uint32_t>(victim);
                 free_ps->expert_gid = gid;
@@ -3232,18 +3393,14 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         has_stochastic_draft = use_stoch;
         stats_.prof_dflash_draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
 
-        // Adaptive Verify Window W in [3..max_V]:
-        if (max_V > 3u) {
-            float cum = 1.0f;
-            uint32_t adapt_V = 1u;
-            const uint32_t min_V = (draft_probs[0] >= 0.35f) ? 4u : 3u;
-            for (uint32_t p = 0; p + 1u < max_V; ++p) {
-                const float pr = draft_probs[p];
-                cum *= pr;
-                ++adapt_V;
-                if (adapt_V >= min_V && (cum < 0.015f || pr < 0.14f)) break;
-            }
-            V = adapt_V;
+        // Phase 3: Confidence-gated dynamic verify window V in [3..max_V] (configurable via EXTENSA_SPEC_CONF):
+        // Greedy uses spec_conf_thresh_ (default 0.18, min_V=3); stochastic Block Verification preserves the
+        // baseline inclusive (cum < 0.015 || pr < 0.14) rule unless EXTENSA_SPEC_CONF is explicitly overridden!
+        // SAM V=16 verbatim matches and greedy/stochastic exactness stay 100% intact.
+        if (has_stochastic_draft && !spec_conf_override_) {
+            V = compute_stochastic_verify_window(draft_probs, max_V);
+        } else {
+            V = compute_dynamic_verify_window(draft_probs, max_V, spec_conf_thresh_, /*min_V=*/3u);
         }
         // When JSON grammar is active on free-value spans, pre-prune invalid DFlash2 drafts AND fuse
         // any deterministic schema-forced suffix (e.g. `,"next_key":`) onto the tail of the SAME window!
@@ -4097,13 +4254,12 @@ bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
     for (uint32_t s = deferred_active_slots_; s < active_expert_slots_; ++s) {
         const int32_t gid = slot_to_expert_[s];
         if (gid < 0) continue;
+        const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
         if (file_backed) {
-            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * S::kExpertSlotBytes,
-                                               S::kExpertSlotBytes);
+            w_->pinned_experts.advise_willneed(exp_off, S::kExpertSlotBytes);
         }
-        const uint8_t* src = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
         uint8_t* dst = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-        if (!cuda_copy_h2d_async(dst, src, S::kExpertSlotBytes, copy_stream_, err)) return false;
+        if (!w_->pinned_experts.copy_h2d_async(dst, exp_off, S::kExpertSlotBytes, copy_stream_, err)) return false;
     }
     device_expert_map_dirty_ = true;
     deferred_active_slots_ = 0xFFFFFFFFu;
@@ -4294,7 +4450,6 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const uint32_t active_slots = std::min(n_slots - n_borrow, deferred_active_slots_);
     const uint32_t eff_borrow = n_slots - active_slots;
     uint8_t* cache_base = w_->expert_cache_vram.base();
-    const uint8_t* host_base = w_->pinned_experts.host_base();
     uint8_t* borrow_base = cache_base + static_cast<uint64_t>(n_slots - n_borrow) * S::kExpertSlotBytes;
     // --expert-store mmap maps experts with MADV_RANDOM; bulk H2D copies below queue readahead first.
     const bool file_backed_experts = w_->pinned_experts.is_file_backed();
@@ -4377,9 +4532,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             for (uint32_t s = active_slots; s < n_slots; ++s) {
                 const int32_t gid = slot_to_expert_[s];
                 if (gid >= 0) {
-                    const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+                    const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
                     uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-                    if (!cuda_copy_h2d_async(dst_vram, src_host, S::kExpertSlotBytes, copy_stream_, rerr)) return false;
+                    if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, rerr)) return false;
                 }
             }
             return cuda_stream_sync(copy_stream_, rerr);
@@ -4407,6 +4562,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             }
             lrfu_inv_decay_ = 1.0;
             rounds_since_prefill_ = 0;
+            decode_miss_ema_ = 0.25f;
         }
 
         // Collect all non-resident candidates sorted descending by blended prompt+warm score.
@@ -4448,9 +4604,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     const uint32_t gid = cand_nonres[i];
                     slot_to_expert_[s] = static_cast<int32_t>(gid);
                     expert_to_slot_[gid] = static_cast<int32_t>(s);
-                    const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+                    const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
                     uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-                    if (!cuda_copy_h2d_async(dst_vram, src_host, S::kExpertSlotBytes, copy_stream_, rerr)) return false;
+                    if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, rerr)) return false;
                 }
             }
         } else {
@@ -4472,9 +4628,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 const uint32_t gid = cand_nonres[c_idx];
                 slot_to_expert_[s] = static_cast<int32_t>(gid);
                 expert_to_slot_[gid] = static_cast<int32_t>(s);
-                const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+                const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
                 uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-                if (!cuda_copy_h2d_async(dst_vram, src_host, S::kExpertSlotBytes, copy_stream_, rerr)) return false;
+                if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, rerr)) return false;
             }
             (void) borrowed_occupied;
         }
@@ -4624,9 +4780,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             while (run_end < count && gids[run_end] == gids[run_end - 1u] + 1u) ++run_end;
             const uint32_t run_len = run_end - i;
             const uint64_t bytes = static_cast<uint64_t>(run_len) * S::kExpertSlotBytes;
-            const uint8_t* src = host_base + static_cast<uint64_t>(gids[i]) * S::kExpertSlotBytes;
+            const uint64_t off0 = static_cast<uint64_t>(gids[i]) * S::kExpertSlotBytes;
             uint8_t* dst = dst_base + static_cast<uint64_t>(i) * S::kExpertSlotBytes;
-            if (!cuda_copy_h2d_async(dst, src, bytes, copy_stream_, err)) return false;
+            if (!w_->pinned_experts.copy_h2d_async(dst, off0, bytes, copy_stream_, err)) return false;
             total_streamed_bytes += bytes;
             i = run_end;
         }
@@ -5456,9 +5612,9 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
         for (uint32_t s = active_slots; s < n_slots; ++s) {
             const int32_t gid = slot_to_expert_[s];
             if (gid >= 0) {
-                const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+                const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
                 uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-                if (!cuda_copy_h2d_async(dst_vram, src_host, S::kExpertSlotBytes, copy_stream_, rerr)) {
+                if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, rerr)) {
                     restore_ok = false;
                     break;
                 }

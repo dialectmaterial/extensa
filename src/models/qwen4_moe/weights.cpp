@@ -373,13 +373,26 @@ bool Qwen4Weights::load(const std::string& model_dir,
 #endif
             return false;
         }
+        constexpr uint64_t kPinHeadroomBytes = 2560ull << 20;  // 2.5 GiB OS headroom
         if (!file_store && hmem.available_bytes > 0 &&
-            hmem.available_bytes < plan.pinned_experts_ram_bytes + (2ull << 30)) {
-            std::fprintf(stderr,
-                         "[extensa] note: %s host RAM available (< %.1f GiB for pinned experts) — "
-                         "using laptop-safe pageable expert arena.\n",
-                         gib_str(hmem.available_bytes).c_str(),
-                         static_cast<double>(plan.pinned_experts_ram_bytes + (2ull << 30)) / (1024.0 * 1024.0 * 1024.0));
+            hmem.available_bytes < plan.pinned_experts_ram_bytes + kPinHeadroomBytes) {
+            const PartialPinPlan pp = compute_partial_pin_plan(
+                plan.pinned_experts_ram_bytes, hmem.available_bytes, kPinHeadroomBytes);
+            if (pp.target_pin_bytes > 0) {
+                std::fprintf(stderr,
+                             "[extensa] note: %s host RAM available (< %.1f GiB for full pin) — "
+                             "using partial 2 MiB THP pinning (%s / %s pinned across %u slabs, leaving 2.5 GiB OS headroom).\n",
+                             gib_str(hmem.available_bytes).c_str(),
+                             static_cast<double>(plan.pinned_experts_ram_bytes + kPinHeadroomBytes) / (1024.0 * 1024.0 * 1024.0),
+                             gib_str(pp.target_pin_bytes).c_str(),
+                             gib_str(pp.total_bytes).c_str(),
+                             pp.num_slabs);
+            } else {
+                std::fprintf(stderr,
+                             "[extensa] note: %s host RAM available (< 2.5 GiB headroom for pinning) — "
+                             "using laptop-safe pageable THP expert arena.\n",
+                             gib_str(hmem.available_bytes).c_str());
+            }
 #ifndef _WIN32
             if (hmem.available_bytes < plan.pinned_experts_ram_bytes) {
                 std::fprintf(stderr,
@@ -609,7 +622,15 @@ bool Qwen4Weights::load(const std::string& model_dir,
 //    - Sorts copies by file_offset so NVMe reads are strictly sequential within each shard.
 bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_bytes, std::string& err) {
     using S = Qwen4A3BShape;
-    if (!pinned_experts.init(arena_bytes, /*gpu_mapped=*/true, err)) return false;
+    constexpr uint64_t kPinHeadroomBytes = 2560ull << 20;  // Leave ~2.5 GiB OS headroom
+    if (!pinned_experts.init(arena_bytes, /*gpu_mapped=*/true, err, kPinHeadroomBytes)) return false;
+    if (pinned_experts.is_partially_pinned()) {
+        std::fprintf(stderr,
+                     "[extensa] partial 2 MiB THP expert pin active: %.2f / %.2f GiB pinned (%u slabs)\n",
+                     static_cast<double>(pinned_experts.pinned_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                     static_cast<double>(pinned_experts.capacity()) / (1024.0 * 1024.0 * 1024.0),
+                     pinned_experts.pinned_slab_count());
+    }
 
     struct ExpertCopyOp {
         uint64_t file_off;

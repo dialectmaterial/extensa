@@ -106,6 +106,28 @@ struct PleCacheLayout {
 // Compute power-of-2 PLE row cache layout from requested MiB (clamped to [1, 256], rounded down to power of 2).
 PleCacheLayout compute_ple_cache_layout(uint32_t requested_mb);
 
+// Confidence-gated dynamic verify window V in [min(min_V, max_V) .. max_V]:
+// Trims doomed tail draft tokens once cumulative draft confidence drops below `conf_thresh`
+// (conf_thresh <= 0 disables trimming and returns max_V).
+uint32_t compute_dynamic_verify_window(const float* draft_probs,
+                                       uint32_t max_V,
+                                       float conf_thresh,
+                                       uint32_t min_V = 3u);
+
+// Baseline inclusive stochastic verify window for T > 0 Block Verification:
+// Includes the crossing token at (cum < 0.015 || pr < 0.14) with min_V = (p0 >= 0.35 ? 4 : 3)
+// so high-acceptance stochastic chains are never over-trimmed.
+uint32_t compute_stochastic_verify_window(const float* draft_probs, uint32_t max_V);
+
+// Miss-spike-aware round-boundary expert promotion burst budget:
+// Steady-state `base_burst` (default 18) fits inside the lm_head + DFlash2 draft overlap window;
+// bursts 3x-4x up to `max_burst` (default 72) ONLY during transient cold-start or sudden miss spikes.
+uint32_t compute_promo_burst_limit(float round_miss_rate,
+                                   float miss_ema,
+                                   uint32_t rounds_since_prefill,
+                                   uint32_t base_burst = 18u,
+                                   uint32_t max_burst = 72u);
+
 class Qwen4Engine {
 public:
     Qwen4Engine() = default;
@@ -234,6 +256,11 @@ public:
     void set_profile(bool enabled) { profile_ = enabled; }
     void set_spec_window(uint32_t w) { spec_window_ = std::clamp(w, 2u, kMaxVerifyWindow); }
     uint32_t spec_window() const { return spec_window_; }
+    void set_spec_conf_thresh(float t) {
+        spec_conf_thresh_ = std::clamp(t, 0.0f, 0.99f);
+        spec_conf_override_ = true;
+    }
+    float spec_conf_thresh() const { return spec_conf_thresh_; }
 
     // Pre-warm the Unified VRAM Expert Cache from a saved 40x256 hot-expert profile (.extensa-warm-cache.bin).
     // Returns false only on CUDA error (missing file returns true with *out_loaded = 0).
@@ -370,6 +397,12 @@ private:
     bool commit_pending_{false};
     bool profile_{false};
     uint32_t spec_window_{8};
+    float spec_conf_thresh_{0.18f};
+    bool spec_conf_override_{false};
+    uint32_t promo_max_burst_{72u};
+    uint64_t round_decode_hits_{0};
+    uint64_t round_decode_misses_{0};
+    float decode_miss_ema_{0.25f};
     uint32_t draft_oov_rej_{0};
     uint32_t draft_oov_rounds_{0};
     // Stage 2 causal 6-grid EMA for lossless stochastic draft temperature calibration ({0.45,0.55,0.65,0.75,0.85,0.95})
