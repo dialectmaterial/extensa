@@ -277,7 +277,11 @@ private:
                              const uint16_t* vision_embs_bf16 = nullptr,
                              uint32_t* vision_cursor = nullptr,
                              uint32_t vision_emb_count = 0u,
-                             const int32_t* d_mrope_pos3d_all = nullptr);
+                             const int32_t* d_mrope_pos3d_all = nullptr,
+                             bool defer_restore = false);
+    // Safety net for >4K chunked prefill: restores any deferred low-water tail slots from host
+    // so cancellation, error, reset, or tiny-VRAM fallback exits never leave corrupted resident experts.
+    bool flush_deferred_borrowed_slots(std::string& err);
     bool rollback_verify_state(uint32_t accepted,
                                int32_t base_pos,
                                int32_t base_prev1,
@@ -413,6 +417,9 @@ private:
     uint32_t vram_kv_page_cap_{32};
     bool q4_kv_{false};
     uint32_t active_expert_slots_{0};
+    // >4K chunked prefill low-water mark: while restore is deferred between 4K chunks, slots
+    // [deferred_active_slots_ .. active_expert_slots_-1] hold scratch; 0xFFFFFFFF = clean.
+    uint32_t deferred_active_slots_{0xFFFFFFFFu};
     uint8_t** d_kv_page_ptrs_{nullptr};
     uint8_t** h_kv_page_ptrs_{nullptr};
     uint8_t** d_idx_page_ptrs_{nullptr};

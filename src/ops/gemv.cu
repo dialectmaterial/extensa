@@ -4265,8 +4265,9 @@ __global__ void screen_quant_x_kernel(const float* __restrict__ x,
     if ((tid & 31u) == 0) s_max[tid >> 5] = amax;
     __syncthreads();
     const float gmax = fmaxf(s_max[0], s_max[1]);
-    const float sc = (gmax > 0.0f) ? (gmax / 127.0f) : 1.0f;
-    const float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
+    const bool g_nz = (gmax > 1e-30f);
+    const float sc = g_nz ? (gmax / 127.0f) : 1.0f;
+    const float inv = g_nz ? (127.0f / gmax) : 0.0f;
 
     int q = __float2int_rn(val * inv);
     if (q > 127) q = 127;
@@ -4679,8 +4680,8 @@ __global__ void gemv_q6_warp_kernel(const uint8_t* __restrict__ blocks,
         const uint32_t c = lane & 3u;  // 0..3
         const uint2 hi01 = bp->hi_pair[lane];
         const uint32_t gs_w = reinterpret_cast<const uint32_t*>(bp->gs)[p];
-        const float gs0 = __half2float(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs_w >> ((c >> 1) * 8u)) & 0xFFu)));
-        const float gs1 = __half2float(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs_w >> ((2u + (c >> 1)) * 8u)) & 0xFFu)));
+        const float gs0 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((c >> 1) * 8u)) & 0xFFu));
+        const float gs1 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((2u + (c >> 1)) * 8u)) & 0xFFu));
 
         const uint2 lo0 = bp->lo[p * 8u + c];
         const uint32_t xb0 = (blk * 64u + p * 8u + c) * 4u;

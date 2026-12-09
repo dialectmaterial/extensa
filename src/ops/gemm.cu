@@ -33,7 +33,7 @@ __global__ void dequant_nvfp4_to_bf16_kernel(const uint8_t* __restrict__ src_dat
     if (idx >= total_g) return;
 
     const uint32_t row = static_cast<uint32_t>(idx / ngroups);
-    const float sc = row_scales[row] * __half2float(fp8_e4m3_to_halfraw(src_gscales[idx]));
+    const float sc = row_scales[row] * ue4m3_to_f32(src_gscales[idx]);
     const uint2 wb = reinterpret_cast<const uint2*>(src_data)[idx];
 
     uint4 out0, out1;
@@ -172,7 +172,7 @@ __global__ void dequant_q6_to_bf16_kernel(const uint8_t* __restrict__ src_blocks
     const auto* bp = reinterpret_cast<const Q6Block1024Pod*>(
         src_blocks + (static_cast<size_t>(row) * nblk + blk) * 800ull);
 
-    const float sc = row_scales[row] * __half2float(fp8_e4m3_to_halfraw(bp->gs[chk >> 1]));
+    const float sc = row_scales[row] * ue4m3_to_f32(bp->gs[chk >> 1]);
     const uint2 lo = bp->lo[chk];
     const uint32_t p = chk >> 3;
     const uint32_t half = (chk >> 2) & 1u;

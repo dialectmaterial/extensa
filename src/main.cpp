@@ -619,6 +619,20 @@ int cmd_generate_qwen4(const std::string& model_dir,
                      ds.prof_hc_ms / nr, ds.prof_gdn_ms / nr, ds.prof_qsa_ms / nr,
                      ds.prof_moe_gpu_ms / nr, ds.prof_lm_head_ms / nr, ds.prof_ple_gpu_ms / nr,
                      ds.miss_h2d_ms / nr, dec_hit_pct);
+        double join_bubble = 0.0, join_excess = 0.0, join_arm = 0.0, join_mcompute = 0.0;
+        uint64_t join_uhits = 0, join_umiss = 0;
+        for (const auto& lj : ds.layer_join) {
+            join_bubble += lj.cpu_bubble_ms;
+            join_excess += lj.gpu_excess_ms;
+            join_arm += lj.cpu_arm_ms;
+            join_mcompute += lj.cpu_compute_ms;
+            join_uhits += lj.unique_hits;
+            join_umiss += lj.unique_misses;
+        }
+        std::fprintf(stderr,
+                     "[joins  ms/round] cpu_bubble=%.2f gpu_excess=%.2f cpu_arm=%.2f cpu_miss=%.2f | unique hits/round=%.1f misses/round=%.1f\n",
+                     join_bubble / nr, join_excess / nr, join_arm / nr, join_mcompute / nr,
+                     static_cast<double>(join_uhits) / nr, static_cast<double>(join_umiss) / nr);
     } else if (profile && ds.tokens_processed > 0) {
         const double nt = static_cast<double>(ds.tokens_processed);
         std::fprintf(stderr,

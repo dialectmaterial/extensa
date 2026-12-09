@@ -77,6 +77,7 @@ void Qwen4Engine::release() {
     vision_.release();
     cpu_pool_.shutdown();
     blas_.release();
+    deferred_active_slots_ = 0xFFFFFFFFu;
     if (ev_a_) { cuda_event_destroy(ev_a_); ev_a_ = nullptr; }
     if (ev_b_) { cuda_event_destroy(ev_b_); ev_b_ = nullptr; }
     if (ev_gpu_done_) { cuda_event_destroy(ev_gpu_done_); ev_gpu_done_ = nullptr; }
@@ -907,6 +908,7 @@ void Qwen4Engine::ngram_rebuild() {
 
 bool Qwen4Engine::reset(std::string& err) {
     if (!sync_commit_stream(err)) return false;
+    if (!flush_deferred_borrowed_slots(err)) return false;
     pos_ = 0;
     rope_delta_ = 0;
     has_multimodal_history_ = false;
@@ -1108,6 +1110,7 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
         return false;
     }
     if (!sync_commit_stream(err)) return false;
+    if (!flush_deferred_borrowed_slots(err)) return false;
     if (!release_kv_pages(err)) return false;
     if (cp.pos > 0) {
         if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err)) return false;
@@ -4068,6 +4071,40 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     return true;
 }
 
+// Safety net for >4K chunked prefill: streams any deferred low-water tail slots back from host
+// so cancellation / error / fallback / reset exits never leave scratch-overwritten "resident" slots.
+bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
+    if (deferred_active_slots_ == 0xFFFFFFFFu) return true;
+    if (deferred_active_slots_ >= active_expert_slots_) {
+        deferred_active_slots_ = 0xFFFFFFFFu;
+        return true;
+    }
+    using S = Qwen4A3BShape;
+    const uint8_t* host_base = w_->pinned_experts.host_base();
+    uint8_t* cache_base = w_->expert_cache_vram.base();
+    const bool file_backed = w_->pinned_experts.is_file_backed();
+    if (host_base == nullptr || cache_base == nullptr) {
+        deferred_active_slots_ = 0xFFFFFFFFu;
+        return true;
+    }
+    if (!cuda_stream_sync(stream_, err)) return false;
+    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    for (uint32_t s = deferred_active_slots_; s < active_expert_slots_; ++s) {
+        const int32_t gid = slot_to_expert_[s];
+        if (gid < 0) continue;
+        if (file_backed) {
+            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * S::kExpertSlotBytes,
+                                               S::kExpertSlotBytes);
+        }
+        const uint8_t* src = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+        uint8_t* dst = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
+        if (!cuda_copy_h2d_async(dst, src, S::kExpertSlotBytes, copy_stream_, err)) return false;
+    }
+    device_expert_map_dirty_ = true;
+    deferred_active_slots_ = 0xFFFFFFFFu;
+    return cuda_stream_sync(copy_stream_, err);
+}
+
 bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                       uint32_t batch,
                                       bool compute_last_logits,
@@ -4077,33 +4114,42 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                       const uint16_t* vision_embs_bf16,
                                       uint32_t* vision_cursor,
                                       uint32_t vision_emb_count,
-                                      const int32_t* d_mrope_pos3d_all) {
+                                      const int32_t* d_mrope_pos3d_all,
+                                      bool defer_restore) {
     using S = Qwen4A3BShape;
     constexpr uint32_t kMaxMegaBatch = 4096u;
     constexpr uint32_t kDenseTile = 256u;
     constexpr uint32_t kStageHalf = 32u;
     constexpr uint32_t kMaxWavePairs = 16384u;
 
+    auto flush_ignore = [&]() {
+        std::string ferr;
+        (void) flush_deferred_borrowed_slots(ferr);
+    };
+
     if (out_cancelled) *out_cancelled = false;
     if (batch == 0) return true;
     if (cancel.is_cancelled()) {
         if (out_cancelled) *out_cancelled = true;
         err = "cancelled";
+        flush_ignore();
         return false;
     }
     if (batch > kMaxMegaBatch) {
         err = "forward_prefill_gpu batch exceeds kMaxMegaBatch";
+        flush_ignore();
         return false;
     }
     if (pos_ < 0 || static_cast<uint32_t>(pos_) + batch > max_ctx_) {
         err = "context length exceeded in forward_prefill_gpu";
+        flush_ignore();
         return false;
     }
 
     // Drain any in-flight overlapped state commit & LRFU promotions & ensure stream_ is done with tail expert slots before borrowing them!
-    if (!sync_commit_stream(err)) return false;
-    if (!drain_round_promotions(/*blocking=*/true, err)) return false;
-    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    if (!sync_commit_stream(err)) { flush_ignore(); return false; }
+    if (!drain_round_promotions(/*blocking=*/true, err)) { flush_ignore(); return false; }
+    if (!cuda_stream_sync(copy_stream_, err)) { flush_ignore(); return false; }
     for (auto& ps : promo_ring_) {
         if (ps.active) {
             if (ps.vram_slot < active_expert_slots_) {
@@ -4194,11 +4240,15 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         ? bump(static_cast<uint64_t>(T) * static_cast<uint32_t>(budget_cfg) * sizeof(int32_t))
         : 0u;
 
-    if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
+    if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) {
+        flush_ignore();
+        return false;
+    }
     const uint32_t n_slots = active_expert_slots_;
     const uint32_t n_borrow = static_cast<uint32_t>((b_off + S::kExpertSlotBytes - 1ull) / S::kExpertSlotBytes);
     if (n_borrow + 64u > n_slots) {
-        // Fallback to standard chunked prefill if VRAM expert pool is tiny
+        // Fallback to standard chunked prefill if VRAM expert pool is tiny (flush deferred tail first).
+        if (!flush_deferred_borrowed_slots(err)) return false;
         uint32_t off = 0;
         while (off < batch) {
             if (cancel.is_cancelled()) {
@@ -4216,7 +4266,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     }
 
     if (!h_mega_pinned_) {
-        if (!cuda_alloc_pinned_small(h_mega_pinned_, 2621440ull, err)) return false;  // 2.5 MiB
+        if (!cuda_alloc_pinned_small(h_mega_pinned_, 2621440ull, err)) {
+            flush_ignore();
+            return false;
+        }
     }
     auto* hp = static_cast<uint8_t*>(h_mega_pinned_);
     auto* h_emb = reinterpret_cast<uint16_t*>(hp);                      // 1 MiB (256 * 2048 * 2)
@@ -4230,10 +4283,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     auto* h_all_ptok = reinterpret_cast<uint32_t*>(h_meta + meta_ptok_off);
     auto* h_all_pw = reinterpret_cast<float*>(h_meta + meta_pw_off);
 
-    const uint32_t active_slots = n_slots - n_borrow;
+    // >4K deferred-restore low-water mark: a previous chunk may have left tail slots overwritten
+    // with scratch while slot_to_expert_ still maps them. Clamp residency to the low-water line
+    // until the final restore refills the whole range; place this chunk's scratch at its own borrow tail.
+    const uint32_t active_slots = std::min(n_slots - n_borrow, deferred_active_slots_);
+    const uint32_t eff_borrow = n_slots - active_slots;
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
-    uint8_t* borrow_base = cache_base + static_cast<uint64_t>(active_slots) * S::kExpertSlotBytes;
+    uint8_t* borrow_base = cache_base + static_cast<uint64_t>(n_slots - n_borrow) * S::kExpertSlotBytes;
     // --expert-store mmap maps experts with MADV_RANDOM; bulk H2D copies below queue readahead first.
     const bool file_backed_experts = w_->pinned_experts.is_file_backed();
 
@@ -4278,7 +4335,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     auto* d_t_idx_cells = need_sparse_qsa ? reinterpret_cast<int32_t*>(borrow_base + off_t_idx_cells) : nullptr;
 
     // Bind borrowed 32 MiB cuBLASLt workspace (detached unconditionally in restore_borrowed_slots!)
-    if (!blas_.set_workspace(borrow_base + off_blas_ws, 32ull << 20, err)) return false;
+    if (!blas_.set_workspace(borrow_base + off_blas_ws, 32ull << 20, err)) {
+        flush_ignore();
+        return false;
+    }
 
     // Stage 4 C2: Track per-expert prompt hits separately so long prefills never poison expert_lrfu_ scale,
     // and seed the n_borrow restored tail slots with the hottest prompt experts at 0 ms extra TTFT!
@@ -4297,6 +4357,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             return false;
         }
         if (!blas_.set_workspace(nullptr, 0, rerr)) return false;
+        deferred_active_slots_ = 0xFFFFFFFFu;
 
         if (!apply_prompt_seed) {
             if (file_backed_experts) {
@@ -4364,9 +4425,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             // Cold-start / partially-filled cache: NEVER jump free_slot_cursor_ over empty slots!
             // If free_slot_cursor_ overlapped borrowed tail [active_slots..n_slots-1], rewind to active_slots first.
             if (free_slot_cursor_ > active_slots) free_slot_cursor_ = active_slots;
-            // Fill up to min(n_borrow, remaining_free) contiguous slots starting at free_slot_cursor_
+            // Fill up to min(eff_borrow, remaining_free) contiguous slots starting at free_slot_cursor_
             // with the hottest prompt experts (~30 ms), keeping the rest genuinely free for decode!
-            const uint32_t fill_n = std::min<uint32_t>({n_slots - free_slot_cursor_, n_borrow,
+            const uint32_t fill_n = std::min<uint32_t>({n_slots - free_slot_cursor_, eff_borrow,
                                                         static_cast<uint32_t>(cand_nonres.size())});
             if (fill_n > 0u) {
                 std::partial_sort(cand_nonres.begin(), cand_nonres.begin() + fill_n, cand_nonres.end(),
@@ -4388,9 +4449,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 }
             }
         } else {
-            // Full warm cache: refill the n_borrow borrowed tail slots [active_slots .. n_slots-1]
+            // Full warm cache: refill the eff_borrow borrowed tail slots [active_slots .. n_slots-1]
             // with the top non-resident blended experts (0 ms extra TTFT vs naive restore!).
-            const uint32_t want_top = std::min<uint32_t>(static_cast<uint32_t>(cand_nonres.size()), n_borrow);
+            const uint32_t want_top = std::min<uint32_t>(static_cast<uint32_t>(cand_nonres.size()), eff_borrow);
             if (want_top > 0u) {
                 std::partial_sort(cand_nonres.begin(), cand_nonres.begin() + want_top, cand_nonres.end(),
                                   [&](uint32_t a, uint32_t b) { return expert_lrfu_[a] > expert_lrfu_[b]; });
@@ -5108,8 +5169,16 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     }
 
     // 5. Restore / prompt-seed borrowed tail expert slots (~16-30 ms over PCIe, 0 ms extra TTFT!)
+    //    Deferred between consecutive >4K GPU-prefill chunks so the PCIe restore only runs once.
     const auto tr0 = pf_t0();
-    if (!restore_borrowed_slots(err, /*apply_prompt_seed=*/true)) return false;
+    if (!defer_restore) {
+        if (!restore_borrowed_slots(err, /*apply_prompt_seed=*/true)) return false;
+    } else {
+        deferred_active_slots_ = active_slots;
+        if (!cuda_stream_sync(stream_, err)) { flush_ignore(); return false; }
+        if (!cuda_stream_sync(copy_stream_, err)) { flush_ignore(); return false; }
+        if (!blas_.set_workspace(nullptr, 0, err)) { flush_ignore(); return false; }
+    }
     pf_add(tr0, pf_rest_ms);
     if (profile_) {
         std::fprintf(stderr,
@@ -5169,13 +5238,19 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         constexpr uint32_t kMaxMega = 4096u;
         uint32_t off = 0;
         while (off < count) {
-            if (check_cancelled()) return false;
+            if (check_cancelled()) {
+                std::string ferr;
+                (void) flush_deferred_borrowed_slots(ferr);
+                return false;
+            }
             const uint32_t rem = count - off;
             const uint32_t chunk = std::min<uint32_t>(kMaxMega, rem);
             const bool is_last = (off + chunk == count);
+            const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
             if (chunk >= gpu_prefill_min) {
                 if (!forward_prefill_gpu(token_ids + off, chunk, is_last && compute_last_logits, err,
-                                         cancel, out_cancelled)) {
+                                         cancel, out_cancelled, nullptr, nullptr, 0u, nullptr,
+                                         /*defer_restore=*/next_uses_gpu_pf)) {
                     return false;
                 }
             } else {
@@ -5452,14 +5527,21 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
         constexpr uint32_t kMaxMega = 4096u;
         uint32_t off = 0;
         while (off < count) {
-            if (check_cancelled()) { ok = false; break; }
+            if (check_cancelled()) {
+                std::string ferr;
+                (void) flush_deferred_borrowed_slots(ferr);
+                ok = false;
+                break;
+            }
             const uint32_t rem = count - off;
             const uint32_t chunk = std::min<uint32_t>(kMaxMega, rem);
             const bool is_last = (off + chunk == count);
+            const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
             if (chunk >= gpu_prefill_min) {
                 if (!forward_prefill_gpu(token_ids + off, chunk, is_last && compute_last_logits, err,
                                          cancel, out_cancelled,
-                                         vision_embs_bf16, &vision_cursor, vision_emb_count, d_pos3d)) {
+                                         vision_embs_bf16, &vision_cursor, vision_emb_count, d_pos3d,
+                                         /*defer_restore=*/next_uses_gpu_pf)) {
                     ok = false;
                     break;
                 }

@@ -1724,8 +1724,9 @@ __device__ __forceinline__ void quantize_256_i8_group64(const float val,
     if (lane == 0) g_max[grp * 2u + subwarp] = amax;
     __syncthreads();
     const float grp_amax = fmaxf(g_max[grp * 2u], g_max[grp * 2u + 1u]);
-    const float sc = (grp_amax > 0.0f) ? (grp_amax / 127.0f) : 1.0f;
-    const float inv = (grp_amax > 0.0f) ? (127.0f / grp_amax) : 0.0f;
+    const bool grp_nz = (grp_amax > 1e-30f);
+    const float sc = grp_nz ? (grp_amax / 127.0f) : 1.0f;
+    const float inv = grp_nz ? (127.0f / grp_amax) : 0.0f;
     const int q = __float2int_rn(val * inv);
     dst_i8[tid] = static_cast<int8_t>(max(-127, min(127, q)));
     if ((tid & 63u) == 0) {
