@@ -3531,4 +3531,278 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
                 qsa_dense_tc_rel, qsa_dense_sc_rel, qsa_sparse_tc_rel, qsa_sparse_sc_rel);
 }
 
+void test_prefill_phase7a_fp8_dense_gemm() {
+    using namespace extensa;
+    std::string err;
+
+    void* stream = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());
+
+    ops::BlasContext blas;
+    EXTENSA_ASSERT_MSG(blas.init(stream, err), err.c_str());
+    void* d_ws = arena.alloc(16ull << 20, 256);
+    EXTENSA_ASSERT_MSG(blas.set_workspace(d_ws, 16ull << 20, err), err.c_str());
+
+    auto compute_rel_l2 = [](const std::vector<float>& ref, const std::vector<float>& got, float& max_abs) -> double {
+        double num = 0.0, den = 0.0;
+        max_abs = 0.0f;
+        EXTENSA_ASSERT(ref.size() == got.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            EXTENSA_ASSERT(std::isfinite(got[i]));
+            const float d = std::fabs(ref[i] - got[i]);
+            if (d > max_abs) max_abs = d;
+            num += static_cast<double>(d) * d;
+            den += static_cast<double>(ref[i]) * ref[i];
+        }
+        return (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+    };
+
+    auto bf16_to_f32_host = [](uint16_t b) -> float {
+        const uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+
+    std::mt19937 rng(70701u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    double q6_rel = 0.0, fp8_direct_rel = 0.0, mxfp8_rel = 0.0, odd_rel = 0.0;
+
+    // 1. Q6Matrix -> dequant_q6_to_fp8 + quantize_f32_to_fp8_rowwise + gemm_fp8_raw vs BF16 Q6 reference (M=512, N=256, K=2048)
+    {
+        constexpr uint32_t M = 512u, N = 256u, K = 2048u;
+        std::vector<uint16_t> h_w_bf16(static_cast<size_t>(M) * K);
+        std::vector<float> h_x(static_cast<size_t>(N) * K);
+        for (auto& v : h_w_bf16) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : h_x) v = nd(rng);
+        // Row 0 = all zeros, Row 1 = tiny subnormal (tests subnormal/zero guards!)
+        for (uint32_t k = 0; k < K; ++k) {
+            h_x[0u * K + k] = 0.0f;
+            h_x[1u * K + k] = 1e-36f;
+        }
+
+        auto* d_w_bf16_in = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(M) * K * 2ull, 256));
+        auto* d_x_f32 = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * K * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w_bf16_in, h_w_bf16.data(), h_w_bf16.size() * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x_f32, h_x.data(), h_x.size() * 4ull, err), err.c_str());
+
+        ops::Q6Matrix w_q6{};
+        w_q6.rows = M;
+        w_q6.cols = K;
+        w_q6.blocks = static_cast<uint8_t*>(arena.alloc(w_q6.data_bytes(), 256));
+        w_q6.row_scales = static_cast<float*>(arena.alloc(w_q6.row_scale_bytes(), 256));
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(d_w_bf16_in, w_q6.blocks, w_q6.row_scales, M, K, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        auto* d_w_bf16 = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(M) * K * 2ull, 256));
+        auto* d_x_bf16 = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(N) * K * 2ull, 256));
+        auto* d_y_ref = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * M * 4ull, 256));
+        EXTENSA_ASSERT_MSG(blas.dequant_q6_to_bf16(w_q6, d_w_bf16, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.convert_f32_to_bf16(d_x_f32, d_x_bf16, N * K, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_bf16_raw(d_w_bf16, d_x_bf16, d_y_ref, N, M, K, stream, err), err.c_str());
+
+        auto* d_w_fp8 = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(M) * K, 256));
+        auto* d_x_fp8 = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(N) * K, 256));
+        auto* d_x_sc = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * 4ull, 256));
+        auto* d_y_fp8 = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * M * 4ull, 256));
+        EXTENSA_ASSERT_MSG(blas.dequant_q6_to_fp8(w_q6, d_w_fp8, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_x_f32, d_x_fp8, d_x_sc, N, K, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw(d_w_fp8, w_q6.row_scales, d_x_fp8, d_x_sc, d_y_fp8,
+                                             N, M, K, ops::BlasContext::kQ6Fp8Alpha, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+        std::vector<float> h_ref(static_cast<size_t>(N) * M), h_got(static_cast<size_t>(N) * M);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_ref.data(), d_y_ref, h_ref.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_got.data(), d_y_fp8, h_got.size() * 4ull, err), err.c_str());
+
+        for (uint32_t m = 0; m < M; ++m) {
+            EXTENSA_ASSERT(h_got[0u * M + m] == 0.0f);
+            EXTENSA_ASSERT(std::isfinite(h_got[1u * M + m]) && std::fabs(h_got[1u * M + m]) < 1e-20f);
+        }
+        float mx = 0.0f;
+        q6_rel = compute_rel_l2(h_ref, h_got, mx);
+        EXTENSA_ASSERT_MSG(q6_rel < 0.04, "Phase 7A Q6->FP8 gemm_fp8_raw rel_l2 exceeded 0.04");
+    }
+
+    // 2. Direct Fp8Matrix reuse (zero dequant!) + silu_scale_quantize_f32_to_fp8 + gemm_fp8_raw_to_bf16 (HC up pattern)
+    {
+        constexpr uint32_t M = 1024u, N = 128u, K = 256u;
+        constexpr float kMul = 0.25f;
+        std::vector<uint16_t> h_w_bf16(static_cast<size_t>(M) * K);
+        std::vector<float> h_x(static_cast<size_t>(N) * K);
+        for (auto& v : h_w_bf16) v = f32_to_bf16(nd(rng) * 0.3f);
+        for (auto& v : h_x) v = nd(rng) * 2.0f;
+
+        auto* d_w_bf16_in = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(M) * K * 2ull, 256));
+        auto* d_x_f32 = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * K * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w_bf16_in, h_w_bf16.data(), h_w_bf16.size() * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x_f32, h_x.data(), h_x.size() * 4ull, err), err.c_str());
+
+        ops::Fp8Matrix w_fp8{};
+        w_fp8.rows = M;
+        w_fp8.cols = K;
+        w_fp8.data = static_cast<uint8_t*>(arena.alloc(w_fp8.data_bytes(), 256));
+        w_fp8.row_scales = static_cast<float*>(arena.alloc(w_fp8.scale_bytes(), 256));
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_w_bf16_in, w_fp8.data, w_fp8.row_scales, M, K, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        auto* d_x_fp8 = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(N) * K, 256));
+        auto* d_x_sc = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * 4ull, 256));
+        auto* d_y_bf16 = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(N) * M * 2ull, 256));
+        EXTENSA_ASSERT_MSG(blas.silu_scale_quantize_f32_to_fp8(d_x_f32, d_x_fp8, d_x_sc, N, K, kMul, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw_to_bf16(w_fp8.data, w_fp8.row_scales, d_x_fp8, d_x_sc, d_y_bf16,
+                                                     N, M, K, 1.0f, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+        std::vector<uint16_t> h_y_bf16(static_cast<size_t>(N) * M);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_y_bf16.data(), d_y_bf16, h_y_bf16.size() * 2ull, err), err.c_str());
+        std::vector<float> h_got(static_cast<size_t>(N) * M), h_ref(static_cast<size_t>(N) * M, 0.0f);
+        for (size_t i = 0; i < h_got.size(); ++i) h_got[i] = bf16_to_f32_host(h_y_bf16[i]);
+
+        std::vector<float> h_x_act(static_cast<size_t>(N) * K);
+        for (size_t i = 0; i < h_x_act.size(); ++i) {
+            const float v = h_x[i] * kMul;
+            h_x_act[i] = v / (1.0f + std::exp(-v));
+        }
+        for (uint32_t t = 0; t < N; ++t) {
+            for (uint32_t r = 0; r < M; ++r) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    acc += static_cast<double>(h_x_act[t * K + k]) * bf16_to_f32_host(h_w_bf16[r * K + k]);
+                }
+                h_ref[t * M + r] = static_cast<float>(acc);
+            }
+        }
+        float mx = 0.0f;
+        fp8_direct_rel = compute_rel_l2(h_ref, h_got, mx);
+        EXTENSA_ASSERT_MSG(fp8_direct_rel < 0.04, "Phase 7A direct Fp8Matrix + silu + gemm_fp8_raw_to_bf16 rel_l2 exceeded 0.04");
+    }
+
+    // 3. MxFp8Matrix -> dequant_mxfp8_to_fp8 + quantize_bf16_to_fp8_rowwise + gemm_fp8_raw (Shared Expert pattern)
+    {
+        constexpr uint32_t M = 512u, N = 256u, K = 2048u;
+        std::vector<uint16_t> h_w_bf16(static_cast<size_t>(M) * K);
+        std::vector<float> h_x(static_cast<size_t>(N) * K);
+        for (auto& v : h_w_bf16) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : h_x) v = nd(rng);
+
+        auto* d_w_bf16_in = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(M) * K * 2ull, 256));
+        auto* d_x_f32 = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * K * 4ull, 256));
+        auto* d_x_bf16 = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(N) * K * 2ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w_bf16_in, h_w_bf16.data(), h_w_bf16.size() * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x_f32, h_x.data(), h_x.size() * 4ull, err), err.c_str());
+
+        ops::MxFp8Matrix w_mx{};
+        w_mx.rows = M;
+        w_mx.cols = K;
+        w_mx.data = static_cast<uint8_t*>(arena.alloc(w_mx.data_bytes(), 256));
+        w_mx.scales = static_cast<uint8_t*>(arena.alloc(w_mx.scale_bytes(), 256));
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_mxfp8_block32(d_w_bf16_in, w_mx.data, w_mx.scales, M, K, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        auto* d_w_bf16 = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(M) * K * 2ull, 256));
+        auto* d_y_ref = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * M * 4ull, 256));
+        EXTENSA_ASSERT_MSG(blas.gemm_mxfp8_batch(w_mx, d_x_f32, d_y_ref, N, d_w_bf16, d_x_bf16, stream, err), err.c_str());
+
+        auto* d_w_fp8 = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(M) * K, 256));
+        auto* d_w_sc = static_cast<float*>(arena.alloc(static_cast<size_t>(M) * 4ull, 256));
+        auto* d_x_fp8 = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(N) * K, 256));
+        auto* d_x_sc = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * 4ull, 256));
+        auto* d_y_fp8 = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * M * 4ull, 256));
+        EXTENSA_ASSERT_MSG(blas.dequant_mxfp8_to_fp8(w_mx, d_w_fp8, d_w_sc, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.quantize_bf16_to_fp8_rowwise(d_x_bf16, d_x_fp8, d_x_sc, N, K, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw(d_w_fp8, d_w_sc, d_x_fp8, d_x_sc, d_y_fp8, N, M, K, 1.0f, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+        std::vector<float> h_ref(static_cast<size_t>(N) * M), h_got(static_cast<size_t>(N) * M);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_ref.data(), d_y_ref, h_ref.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_got.data(), d_y_fp8, h_got.size() * 4ull, err), err.c_str());
+        float mx = 0.0f;
+        mxfp8_rel = compute_rel_l2(h_ref, h_got, mx);
+        EXTENSA_ASSERT_MSG(mxfp8_rel < 0.04, "Phase 7A MXFP8->FP8 gemm_fp8_raw rel_l2 exceeded 0.04");
+    }
+
+    // 4. Odd tail batch N=17 (tests non-16-aligned batch + fallback/lt handling)
+    {
+        constexpr uint32_t M = 256u, N = 17u, K = 1024u;
+        std::vector<uint16_t> h_w_bf16(static_cast<size_t>(M) * K);
+        std::vector<float> h_x(static_cast<size_t>(N) * K);
+        for (auto& v : h_w_bf16) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : h_x) v = nd(rng);
+
+        auto* d_w_bf16_in = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(M) * K * 2ull, 256));
+        auto* d_x_f32 = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * K * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w_bf16_in, h_w_bf16.data(), h_w_bf16.size() * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x_f32, h_x.data(), h_x.size() * 4ull, err), err.c_str());
+
+        ops::Fp8Matrix w_fp8{};
+        w_fp8.rows = M;
+        w_fp8.cols = K;
+        w_fp8.data = static_cast<uint8_t*>(arena.alloc(w_fp8.data_bytes(), 256));
+        w_fp8.row_scales = static_cast<float*>(arena.alloc(w_fp8.scale_bytes(), 256));
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_w_bf16_in, w_fp8.data, w_fp8.row_scales, M, K, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        auto* d_x_fp8 = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(N) * K, 256));
+        auto* d_x_sc = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * 4ull, 256));
+        auto* d_y_fp8 = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * M * 4ull, 256));
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_x_f32, d_x_fp8, d_x_sc, N, K, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw(w_fp8.data, w_fp8.row_scales, d_x_fp8, d_x_sc, d_y_fp8,
+                                             N, M, K, 1.0f, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+        std::vector<float> h_got(static_cast<size_t>(N) * M), h_ref(static_cast<size_t>(N) * M, 0.0f);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_got.data(), d_y_fp8, h_got.size() * 4ull, err), err.c_str());
+        for (uint32_t t = 0; t < N; ++t) {
+            for (uint32_t r = 0; r < M; ++r) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    acc += static_cast<double>(h_x[t * K + k]) * bf16_to_f32_host(h_w_bf16[r * K + k]);
+                }
+                h_ref[t * M + r] = static_cast<float>(acc);
+            }
+        }
+        float mx = 0.0f;
+        odd_rel = compute_rel_l2(h_ref, h_got, mx);
+        EXTENSA_ASSERT_MSG(odd_rel < 0.04, "Phase 7A odd N=17 gemm_fp8_raw rel_l2 exceeded 0.04");
+    }
+
+    // 5. Verify EXTENSA_PREFILL_FP8_TC=0 runtime disable toggle
+    {
+        const char* prev = std::getenv("EXTENSA_PREFILL_FP8_TC");
+        std::string saved = prev ? std::string(prev) : std::string();
+        const bool had_prev = (prev != nullptr);
+#ifdef _WIN32
+        _putenv_s("EXTENSA_PREFILL_FP8_TC", "0");
+#else
+        setenv("EXTENSA_PREFILL_FP8_TC", "0", 1);
+#endif
+        EXTENSA_ASSERT_MSG(!ops::prefill_fp8_tc_enabled(), "EXTENSA_PREFILL_FP8_TC=0 must disable FP8 TC");
+#ifdef _WIN32
+        _putenv_s("EXTENSA_PREFILL_FP8_TC", had_prev ? saved.c_str() : "");
+#else
+        if (had_prev) setenv("EXTENSA_PREFILL_FP8_TC", saved.c_str(), 1);
+        else unsetenv("EXTENSA_PREFILL_FP8_TC");
+#endif
+    }
+
+    EXTENSA_ASSERT_MSG(blas.set_workspace(nullptr, 0, err), err.c_str());
+    blas.release();
+    cuda_stream_destroy(stream);
+
+    std::printf("[PASS] prefill_phase7a_fp8_dense_gemm (q6_fp8=%.4e fp8_direct_bf16out=%.4e mxfp8_fp8=%.4e odd17=%.4e)\n",
+                q6_rel, fp8_direct_rel, mxfp8_rel, odd_rel);
+}
+
 #endif  // EXTENSA_MODEL_QWEN4_MOE

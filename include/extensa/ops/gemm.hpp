@@ -7,7 +7,11 @@
 
 namespace extensa::ops {
 
-// Lightweight cuBLAS Tensor Core wrapper for batched prefill GEMMs (B >= 2).
+// Returns true when FP8-E4M3 Tensor Core dense prefill (cublasLt) is supported & enabled
+// (default ON on sm_89+ / Ada & Blackwell, toggleable via EXTENSA_PREFILL_FP8_TC=1/0).
+bool prefill_fp8_tc_enabled();
+
+// Lightweight cuBLAS/cuBLASLt Tensor Core wrapper for batched prefill GEMMs (B >= 2).
 class BlasContext {
 public:
     BlasContext() = default;
@@ -95,8 +99,90 @@ public:
                                void* stream,
                                std::string& err);
 
+    // Phase 7A: Blackwell / Ada FP8-E4M3 Tensor Core dense prefill via cublasLt.
+    // Q6_32 -> FP8-E4M3 scales (q * gs) from [-7936, +7936] into [-448, +448]; pass kQ6Fp8Alpha
+    // with w.row_scales as w_row_scales_dev to recover exact unscaled product.
+    static constexpr float kQ6Fp8Alpha = (31.0f * 256.0f) / 448.0f;
+
+    bool fp8_tc_supported() const { return cc_ >= 89 && lt_handle_ != nullptr; }
+
+    bool dequant_q6_to_fp8(const Q6Matrix& w, uint8_t* dst_fp8, void* stream, std::string& err);
+    bool dequant_mxfp8_to_fp8(const MxFp8Matrix& w,
+                              uint8_t* dst_fp8,
+                              float* dst_row_scales,
+                              void* stream,
+                              std::string& err);
+    bool quantize_f32_to_fp8_rowwise(const float* src_f32,
+                                     uint8_t* dst_fp8,
+                                     float* dst_row_scales,
+                                     uint32_t rows,
+                                     uint32_t cols,
+                                     void* stream,
+                                     std::string& err);
+    bool quantize_bf16_to_fp8_rowwise(const uint16_t* src_bf16,
+                                      uint8_t* dst_fp8,
+                                      float* dst_row_scales,
+                                      uint32_t rows,
+                                      uint32_t cols,
+                                      void* stream,
+                                      std::string& err);
+    bool silu_scale_quantize_f32_to_fp8(const float* src_f32,
+                                        uint8_t* dst_fp8,
+                                        float* dst_row_scales,
+                                        uint32_t rows,
+                                        uint32_t cols,
+                                        float mul,
+                                        void* stream,
+                                        std::string& err);
+    bool fill_f32(float* dst_f32, float value, uint32_t count, void* stream, std::string& err);
+
+    // Y_f32[batch, rows] = alpha * (X_fp8[batch, cols] @ W_fp8[rows, cols]^T) * w_row_scales[rows] * x_tok_scales[batch]
+    // Either scale pointer may be nullptr (treated as 1.0f).
+    bool gemm_fp8_raw(const uint8_t* w_fp8_dev,
+                      const float* w_row_scales_dev,
+                      const uint8_t* x_fp8_dev,
+                      const float* x_tok_scales_dev,
+                      float* y_f32_dev,
+                      uint32_t batch,
+                      uint32_t rows,
+                      uint32_t cols,
+                      float alpha,
+                      void* stream,
+                      std::string& err);
+
+    // Y_bf16[batch, rows] = bf16(alpha * (X_fp8[batch, cols] @ W_fp8[rows, cols]^T) * w_row_scales[rows] * x_tok_scales[batch])
+    bool gemm_fp8_raw_to_bf16(const uint8_t* w_fp8_dev,
+                              const float* w_row_scales_dev,
+                              const uint8_t* x_fp8_dev,
+                              const float* x_tok_scales_dev,
+                              uint16_t* y_bf16_dev,
+                              uint32_t batch,
+                              uint32_t rows,
+                              uint32_t cols,
+                              float alpha,
+                              void* stream,
+                              std::string& err);
+
 private:
+    bool gemm_fp8_impl(const uint8_t* w_fp8_dev,
+                       const float* w_row_scales_dev,
+                       const uint8_t* x_fp8_dev,
+                       const float* x_tok_scales_dev,
+                       void* y_dev,
+                       bool out_bf16,
+                       uint32_t batch,
+                       uint32_t rows,
+                       uint32_t cols,
+                       float alpha,
+                       void* stream,
+                       std::string& err);
+
     void* handle_{nullptr};
+    void* lt_handle_{nullptr};
+    void* lt_cache_{nullptr};
+    void* ws_dev_{nullptr};
+    uint64_t ws_bytes_{0};
+    int cc_{0};
 };
 
 }  // namespace extensa::ops
