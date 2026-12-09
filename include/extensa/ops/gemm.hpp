@@ -120,6 +120,15 @@ public:
                                      uint32_t cols,
                                      void* stream,
                                      std::string& err);
+    // Phase 7C: Single-pass F32 -> (FP8 + per-row scale) AND BF16 (keeps GDN 512-tok super-tile L2-hot!).
+    bool quantize_f32_to_fp8_and_bf16(const float* src_f32,
+                                      uint8_t* dst_fp8,
+                                      float* dst_row_scales,
+                                      uint16_t* dst_bf16,
+                                      uint32_t rows,
+                                      uint32_t cols,
+                                      void* stream,
+                                      std::string& err);
     bool quantize_bf16_to_fp8_rowwise(const uint16_t* src_bf16,
                                       uint8_t* dst_fp8,
                                       float* dst_row_scales,

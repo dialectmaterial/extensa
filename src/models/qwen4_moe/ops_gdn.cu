@@ -79,8 +79,18 @@ constexpr uint32_t kGdnConvParChunkT = 32u;
 // Grid: dim3((channels + 255) / 256, n_chunks), Block: 256.
 // Bit-exact with gdn_conv_silu_window_kernel! When n_chunks == 1 && update_hist_inline, updates hist inline;
 // otherwise gdn_conv_update_hist_tail_kernel commits the final 3 raw rows race-free in a tiny 2nd launch.
+template <bool kBf16In>
+__device__ __forceinline__ float gdn_load_qkv_elem(const void* qkv_in, size_t idx) {
+    if constexpr (kBf16In) {
+        return bf16_to_f32(static_cast<const uint16_t*>(qkv_in)[idx]);
+    } else {
+        return static_cast<const float*>(qkv_in)[idx];
+    }
+}
+
+template <bool kBf16In>
 __global__ void gdn_conv_silu_prefill_par_kernel(float* __restrict__ hist,
-                                                 const float* __restrict__ qkv_in,
+                                                 const void* __restrict__ qkv_in,
                                                  const float* __restrict__ conv_w,
                                                  float* __restrict__ qkv_out,
                                                  uint32_t batch,
@@ -104,14 +114,14 @@ __global__ void gdn_conv_silu_prefill_par_kernel(float* __restrict__ hist,
         h2 = h[2];
     } else {
         // ch >= 1 => b0 >= 32 >= 3, so reading the 3 preceding raw rows is always in bounds & coalesced!
-        h0 = qkv_in[static_cast<size_t>(b0 - 3u) * channels + c];
-        h1 = qkv_in[static_cast<size_t>(b0 - 2u) * channels + c];
-        h2 = qkv_in[static_cast<size_t>(b0 - 1u) * channels + c];
+        h0 = gdn_load_qkv_elem<kBf16In>(qkv_in, static_cast<size_t>(b0 - 3u) * channels + c);
+        h1 = gdn_load_qkv_elem<kBf16In>(qkv_in, static_cast<size_t>(b0 - 2u) * channels + c);
+        h2 = gdn_load_qkv_elem<kBf16In>(qkv_in, static_cast<size_t>(b0 - 1u) * channels + c);
     }
 
     for (uint32_t t = b0; t < b1; ++t) {
         const size_t idx = static_cast<size_t>(t) * channels + c;
-        const float v = qkv_in[idx];
+        const float v = gdn_load_qkv_elem<kBf16In>(qkv_in, idx);
         const float sum = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, v * w3)));
         qkv_out[idx] = sum * sigmoidf(sum);
         h0 = h1;
@@ -127,16 +137,17 @@ __global__ void gdn_conv_silu_prefill_par_kernel(float* __restrict__ hist,
     }
 }
 
+template <bool kBf16In>
 __global__ void gdn_conv_update_hist_tail_kernel(float* __restrict__ hist,
-                                                 const float* __restrict__ qkv_in,
+                                                 const void* __restrict__ qkv_in,
                                                  uint32_t batch,
                                                  uint32_t channels) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     float* h = hist + static_cast<size_t>(c) * 3u;
-    h[0] = qkv_in[static_cast<size_t>(batch - 3u) * channels + c];
-    h[1] = qkv_in[static_cast<size_t>(batch - 2u) * channels + c];
-    h[2] = qkv_in[static_cast<size_t>(batch - 1u) * channels + c];
+    h[0] = gdn_load_qkv_elem<kBf16In>(qkv_in, static_cast<size_t>(batch - 3u) * channels + c);
+    h[1] = gdn_load_qkv_elem<kBf16In>(qkv_in, static_cast<size_t>(batch - 2u) * channels + c);
+    h[2] = gdn_load_qkv_elem<kBf16In>(qkv_in, static_cast<size_t>(batch - 1u) * channels + c);
 }
 
 __global__ void gdn_commit_conv_hist_all_layers_kernel(float* __restrict__ hist_base,
@@ -626,6 +637,90 @@ __global__ void gdn_out_norm_gate_kernel(const float* __restrict__ attn,
     if (tid < head_dim) {
         const float norm_x = x * inv_rms * g_w;
         out[base + tid] = norm_x * sigmoidf(z[base + tid]);
+    }
+    pdl_trigger();
+}
+
+// Phase 7C: Fused GDN output RMSNorm * sigmoid(z) -> per-token FP8-E4M3 + scale.
+// 1 CTA of 256 threads (8 warps) per token b = blockIdx.x; handles head_dim == 128, h_v <= 32.
+// Keeps gamma[128] and all gated outputs in registers (0 SMEM spills, 100% coalesced loads + uint32 stores).
+template <bool kBf16Z>
+__global__ void __launch_bounds__(256, 4)
+gdn_out_norm_gate_to_fp8_kernel(const float* __restrict__ attn,
+                                const void* __restrict__ z,
+                                const float* __restrict__ gamma,
+                                uint8_t* __restrict__ dst_fp8,
+                                float* __restrict__ dst_scales,
+                                uint32_t h_v,
+                                float eps) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const float4 g = reinterpret_cast<const float4*>(gamma)[lane];
+    const size_t tok_base = static_cast<size_t>(b) * h_v * 128u;
+
+    pdl_wait();
+    float4 v_reg[4];
+    float tmax = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint32_t h = warp + k * 8u;
+        if (h < h_v) {
+            const size_t h_base = tok_base + static_cast<size_t>(h) * 128u;
+            const float4 a = reinterpret_cast<const float4*>(attn + h_base)[lane];
+            float4 zv;
+            if constexpr (kBf16Z) {
+                const uint2 zr = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(z) + h_base)[lane];
+                const float2 z01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zr.x));
+                const float2 z23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zr.y));
+                zv = make_float4(z01.x, z01.y, z23.x, z23.y);
+            } else {
+                zv = reinterpret_cast<const float4*>(static_cast<const float*>(z) + h_base)[lane];
+            }
+            float sum_sq = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+            sum_sq = warp_sum(sum_sq);
+            const float inv_rms = rsqrtf(sum_sq * (1.0f / 128.0f) + eps);
+            float4 outv;
+            outv.x = a.x * inv_rms * g.x * sigmoidf(zv.x);
+            outv.y = a.y * inv_rms * g.y * sigmoidf(zv.y);
+            outv.z = a.z * inv_rms * g.z * sigmoidf(zv.z);
+            outv.w = a.w * inv_rms * g.w * sigmoidf(zv.w);
+            v_reg[k] = outv;
+            tmax = fmaxf(tmax, fmaxf(fmaxf(fabsf(outv.x), fabsf(outv.y)),
+                                     fmaxf(fabsf(outv.z), fabsf(outv.w))));
+        }
+    }
+
+    tmax = warp_max(tmax);
+    __shared__ float s_wmax[8];
+    __shared__ float s_inv_scale;
+    if (lane == 0u) s_wmax[warp] = tmax;
+    __syncthreads();
+    if (warp == 0u) {
+        float bm = (lane < 8u) ? s_wmax[lane] : 0.0f;
+        bm = warp_max(bm);
+        if (lane == 0u) {
+            const float scale = fmaxf(bm * (1.0f / 448.0f), 1e-30f);
+            dst_scales[b] = scale;
+            s_inv_scale = 1.0f / scale;
+        }
+    }
+    __syncthreads();
+    const float inv_s = s_inv_scale;
+
+#pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint32_t h = warp + k * 8u;
+        if (h < h_v) {
+            const size_t h_base = tok_base + static_cast<size_t>(h) * 128u;
+            const float4 outv = v_reg[k];
+            const uint16_t lo = f32x2_to_fp8x2_u16(outv.x * inv_s, outv.y * inv_s);
+            const uint16_t hi = f32x2_to_fp8x2_u16(outv.z * inv_s, outv.w * inv_s);
+            reinterpret_cast<uint32_t*>(dst_fp8 + h_base)[lane] =
+                static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16u);
+        }
     }
     pdl_trigger();
 }
@@ -1350,12 +1445,37 @@ bool gdn_conv_silu_prefill_par(float* hist_dev,
     const uint32_t n_chunks = (batch + kGdnConvParChunkT - 1u) / kGdnConvParChunkT;
     const uint32_t grid_x = (channels + 255u) / 256u;
     const bool update_hist_inline = (n_chunks == 1u && write_hist);
-    gdn_conv_silu_prefill_par_kernel<<<dim3(grid_x, n_chunks), 256u, 0, cs>>>(
+    gdn_conv_silu_prefill_par_kernel<false><<<dim3(grid_x, n_chunks), 256u, 0, cs>>>(
         hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev, batch, channels, update_hist_inline);
     if (!check_launch("gdn_conv_silu_prefill_par", err)) return false;
     if (n_chunks > 1u && write_hist) {
-        gdn_conv_update_hist_tail_kernel<<<grid_x, 256u, 0, cs>>>(hist_dev, qkv_in_dev, batch, channels);
+        gdn_conv_update_hist_tail_kernel<false><<<grid_x, 256u, 0, cs>>>(hist_dev, qkv_in_dev, batch, channels);
         if (!check_launch("gdn_conv_update_hist_tail", err)) return false;
+    }
+    return true;
+}
+
+bool gdn_conv_silu_prefill_par_bf16in(float* hist_dev,
+                                      const uint16_t* qkv_in_bf16_dev,
+                                      const float* conv_w_dev,
+                                      float* qkv_out_dev,
+                                      uint32_t batch,
+                                      uint32_t channels,
+                                      void* stream,
+                                      std::string& err,
+                                      bool write_hist) {
+    if (batch == 0u || channels == 0u) return true;
+    EXTENSA_ASSERT(static_cast<const void*>(qkv_in_bf16_dev) != static_cast<const void*>(qkv_out_dev));
+    auto cs = static_cast<cudaStream_t>(stream);
+    const uint32_t n_chunks = (batch + kGdnConvParChunkT - 1u) / kGdnConvParChunkT;
+    const uint32_t grid_x = (channels + 255u) / 256u;
+    const bool update_hist_inline = (n_chunks == 1u && write_hist);
+    gdn_conv_silu_prefill_par_kernel<true><<<dim3(grid_x, n_chunks), 256u, 0, cs>>>(
+        hist_dev, qkv_in_bf16_dev, conv_w_dev, qkv_out_dev, batch, channels, update_hist_inline);
+    if (!check_launch("gdn_conv_silu_prefill_par_bf16in", err)) return false;
+    if (n_chunks > 1u && write_hist) {
+        gdn_conv_update_hist_tail_kernel<true><<<grid_x, 256u, 0, cs>>>(hist_dev, qkv_in_bf16_dev, batch, channels);
+        if (!check_launch("gdn_conv_update_hist_tail_bf16in", err)) return false;
     }
     return true;
 }
@@ -1503,6 +1623,48 @@ bool gdn_out_norm_gate(const float* attn_dev, const float* z_dev, const float* g
     return pdl_launch("gdn_out_norm_gate", err, gdn_out_norm_gate_kernel,
                       dim3(h_v, batch), dim3(128u), 0, static_cast<cudaStream_t>(stream),
                       attn_dev, z_dev, gamma_dev, out_dev, h_v, head_dim, eps);
+}
+
+bool gdn_out_norm_gate_to_fp8(const float* attn_dev,
+                              const float* z_dev,
+                              const float* gamma_dev,
+                              uint8_t* dst_fp8_dev,
+                              float* dst_scales_dev,
+                              uint32_t h_v,
+                              uint32_t head_dim,
+                              float eps,
+                              void* stream,
+                              std::string& err,
+                              uint32_t batch) {
+    if (batch == 0u || h_v == 0u) return true;
+    EXTENSA_ASSERT(head_dim == 128u);
+    EXTENSA_ASSERT(h_v <= 32u);
+    EXTENSA_ASSERT(attn_dev != nullptr && z_dev != nullptr && gamma_dev != nullptr);
+    EXTENSA_ASSERT(dst_fp8_dev != nullptr && dst_scales_dev != nullptr);
+    return pdl_launch("gdn_out_norm_gate_to_fp8", err, gdn_out_norm_gate_to_fp8_kernel<false>,
+                      dim3(batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      attn_dev, static_cast<const void*>(z_dev), gamma_dev, dst_fp8_dev, dst_scales_dev, h_v, eps);
+}
+
+bool gdn_out_norm_gate_bf16z_to_fp8(const float* attn_dev,
+                                    const uint16_t* z_bf16_dev,
+                                    const float* gamma_dev,
+                                    uint8_t* dst_fp8_dev,
+                                    float* dst_scales_dev,
+                                    uint32_t h_v,
+                                    uint32_t head_dim,
+                                    float eps,
+                                    void* stream,
+                                    std::string& err,
+                                    uint32_t batch) {
+    if (batch == 0u || h_v == 0u) return true;
+    EXTENSA_ASSERT(head_dim == 128u);
+    EXTENSA_ASSERT(h_v <= 32u);
+    EXTENSA_ASSERT(attn_dev != nullptr && z_bf16_dev != nullptr && gamma_dev != nullptr);
+    EXTENSA_ASSERT(dst_fp8_dev != nullptr && dst_scales_dev != nullptr);
+    return pdl_launch("gdn_out_norm_gate_bf16z_to_fp8", err, gdn_out_norm_gate_to_fp8_kernel<true>,
+                      dim3(batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      attn_dev, static_cast<const void*>(z_bf16_dev), gamma_dev, dst_fp8_dev, dst_scales_dev, h_v, eps);
 }
 
 uint64_t gdn_wy_prefill_scratch_bytes(uint32_t batch, uint32_t h_v) {

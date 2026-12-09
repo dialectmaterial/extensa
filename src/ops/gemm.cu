@@ -1864,6 +1864,108 @@ bool BlasContext::quantize_f32_to_fp8_rowwise(const float* src_f32,
     return true;
 }
 
+__global__ void quantize_f32_to_fp8_and_bf16_kernel(const float* __restrict__ src,
+                                                    uint8_t* __restrict__ dst_fp8,
+                                                    float* __restrict__ dst_scales,
+                                                    uint16_t* __restrict__ dst_bf16,
+                                                    uint32_t rows,
+                                                    uint32_t cols) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    const uint32_t tid = threadIdx.x;
+    const float* row_in = src + static_cast<size_t>(row) * cols;
+    uint8_t* row_fp8 = dst_fp8 + static_cast<size_t>(row) * cols;
+    uint16_t* row_bf16 = dst_bf16 + static_cast<size_t>(row) * cols;
+
+    if (cols == 2048u || cols == 4096u) {
+        const float4* in4 = reinterpret_cast<const float4*>(row_in);
+        uint32_t* out_fp8 = reinterpret_cast<uint32_t*>(row_fp8);
+        uint2* out_bf16 = reinterpret_cast<uint2*>(row_bf16);
+        float4 v[4];
+        const uint32_t iters = (cols == 2048u) ? 2u : 4u;
+        float amax = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (i < iters) {
+                const float4 f = in4[i * 256u + tid];
+                v[i] = f;
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
+                const __nv_bfloat162_raw r0 = __floats2bfloat162_rn(f.x, f.y);
+                const __nv_bfloat162_raw r1 = __floats2bfloat162_rn(f.z, f.w);
+                out_bf16[i * 256u + tid] = make_uint2(
+                    static_cast<uint32_t>(r0.x) | (static_cast<uint32_t>(r0.y) << 16u),
+                    static_cast<uint32_t>(r1.x) | (static_cast<uint32_t>(r1.y) << 16u));
+            }
+        }
+        amax = warp_max_f32(amax);
+        __shared__ float smem[8];
+        if ((tid & 31u) == 0u) smem[tid >> 5] = amax;
+        __syncthreads();
+        if (tid < 32u) {
+            float m = (tid < 8u) ? smem[tid] : 0.0f;
+            m = warp_max_f32(m);
+            if (tid == 0u) smem[0] = m;
+        }
+        __syncthreads();
+        const float rmax = smem[0];
+        const float scale = (rmax > 0.0f) ? fmaxf(rmax * (1.0f / kFp8E4M3Max), 1e-30f) : 1.0f;
+        const float inv = (rmax > 0.0f) ? (1.0f / scale) : 0.0f;
+        if (tid == 0u) dst_scales[row] = scale;
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (i < iters) {
+                const float4 f = v[i];
+                out_fp8[i * 256u + tid] = pack_f32x4_to_fp8x4(f.x * inv, f.y * inv, f.z * inv, f.w * inv);
+            }
+        }
+        return;
+    }
+
+    float amax = 0.0f;
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        const float f = row_in[c];
+        amax = fmaxf(amax, fabsf(f));
+        const __nv_bfloat16 bv = __float2bfloat16(f);
+        row_bf16[c] = *reinterpret_cast<const uint16_t*>(&bv);
+    }
+    amax = warp_max_f32(amax);
+    __shared__ float smem[8];
+    if ((tid & 31u) == 0u) smem[tid >> 5] = amax;
+    __syncthreads();
+    if (tid < 32u) {
+        float m = (tid < 8u) ? smem[tid] : 0.0f;
+        m = warp_max_f32(m);
+        if (tid == 0u) smem[0] = m;
+    }
+    __syncthreads();
+    const float rmax = smem[0];
+    const float scale = (rmax > 0.0f) ? fmaxf(rmax * (1.0f / kFp8E4M3Max), 1e-30f) : 1.0f;
+    const float inv = (rmax > 0.0f) ? (1.0f / scale) : 0.0f;
+    if (tid == 0u) dst_scales[row] = scale;
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        row_fp8[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(row_in[c] * inv, __NV_SATFINITE, __NV_E4M3));
+    }
+}
+
+bool BlasContext::quantize_f32_to_fp8_and_bf16(const float* src_f32,
+                                               uint8_t* dst_fp8,
+                                               float* dst_row_scales,
+                                               uint16_t* dst_bf16,
+                                               uint32_t rows,
+                                               uint32_t cols,
+                                               void* stream,
+                                               std::string& err) {
+    if (rows == 0u || cols == 0u) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    quantize_f32_to_fp8_and_bf16_kernel<<<rows, 256u, 0, cs>>>(src_f32, dst_fp8, dst_row_scales, dst_bf16, rows, cols);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("quantize_f32_to_fp8_and_bf16: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
 bool BlasContext::quantize_bf16_to_fp8_rowwise(const uint16_t* src_bf16,
                                                uint8_t* dst_fp8,
                                                float* dst_row_scales,

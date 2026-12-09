@@ -3603,6 +3603,7 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ki, h_ki.data(), h_ki.size() * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_vi, h_vi.data(), h_vi.size() * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_iqk, h_iqk.data(), h_iqk.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qn, h_qn.data(), hd * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_kn, h_kn.data(), hd * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_iqn, h_iqn.data(), idx_d * 4ull, err), err.c_str());
@@ -3747,13 +3748,19 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(os_tc.data(), d_out_tc, os_tc.size() * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(os_ref.data(), d_out_ref, os_ref.size() * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(os_new.data(), d_out_new, os_new.size() * 4ull, err), err.c_str());
-        float mx_st = 0.0f, mx_ss = 0.0f;
+        float mx_st = 0.0f, mx_ss = 0.0f, mx_1sp = 0.0f;
         qsa_sparse_tc_rel = compute_rel_l2(os_tc, os_new, mx_st);
         qsa_sparse_sc_rel = compute_rel_l2(os_ref, os_new, mx_ss);
-        std::printf("  [diag] qsa_sparse_fused rel_l2: vs_fp8_tc_1sp=%.4e (max=%.2e), vs_scalar=%.4e (max=%.2e)\n",
-                    qsa_sparse_tc_rel, mx_st, qsa_sparse_sc_rel, mx_ss);
-        EXTENSA_ASSERT_MSG(qsa_sparse_tc_rel < 5e-3, "qsa_prefill_sparse_i4_tc_fused diverged from 1-split FP8-TC reference");
-        EXTENSA_ASSERT_MSG(qsa_sparse_sc_rel < 5e-2, "qsa_prefill_sparse_i4_tc_fused diverged from scalar INT4 reference");
+        const double qsa_1sp_sc_rel = compute_rel_l2(os_ref, os_tc, mx_1sp);
+        std::printf("  [diag] qsa_sparse_2q rel_l2: vs_fp8_tc_1sp=%.4e (max=%.2e), vs_scalar=%.4e (1sp_vs_sc=%.4e, max=%.2e)\n",
+                    qsa_sparse_tc_rel, mx_st, qsa_sparse_sc_rel, qsa_1sp_sc_rel, mx_ss);
+        // 2Q union-tile sparse merges 2 queries' selected blocks into shared 32-token tiles, shifting FP8-E4M3 P-quant
+        // tile boundaries vs 1-split (~1.7e-2 diff between two independent FP8 P-roundings) while matching scalar INT4
+        // accuracy identically (|2q_vs_sc - 1sp_vs_sc| < 5e-3)!
+        EXTENSA_ASSERT_MSG(qsa_sparse_tc_rel < 3.5e-2, "qsa_prefill_sparse_i4_tc_2q diverged from 1-split FP8-TC reference");
+        EXTENSA_ASSERT_MSG(qsa_sparse_sc_rel < 5e-2, "qsa_prefill_sparse_i4_tc_2q diverged from scalar INT4 reference");
+        EXTENSA_ASSERT_MSG(std::fabs(qsa_sparse_sc_rel - qsa_1sp_sc_rel) < 5e-3,
+                           "qsa_prefill_sparse_i4_tc_2q accuracy vs scalar degraded relative to 1-split FP8-TC");
     }
 
     std::printf("[PASS] prefill_phase2_fp4_tc_hc_and_qsa (fp4_tc mixed=%.4f pure=%.4f exact_x=%.4f, hc_bf16=%.4e res_max=%.2e, "
@@ -4034,6 +4041,521 @@ void test_prefill_phase7a_fp8_dense_gemm() {
 
     std::printf("[PASS] prefill_phase7a_fp8_dense_gemm (q6_fp8=%.4e fp8_direct_bf16out=%.4e mxfp8_fp8=%.4e odd17=%.4e)\n",
                 q6_rel, fp8_direct_rel, mxfp8_rel, odd_rel);
+}
+
+void test_prefill_phase7c_dense_floor_kernels() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+
+    std::string err;
+    void* stream = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
+
+    ops::BlasContext blas;
+    EXTENSA_ASSERT_MSG(blas.init(stream, err), err.c_str());
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(128ull << 20, err), err.c_str());
+    void* d_blas_ws = arena.alloc(32ull << 20, 256);
+    if (!blas.is_sm61()) {
+        EXTENSA_ASSERT_MSG(blas.set_workspace(d_blas_ws, 32ull << 20, err), err.c_str());
+    }
+
+    auto bf16_to_f32_host = [](uint16_t bits) -> float {
+        uint32_t u = static_cast<uint32_t>(bits) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    auto fp8_e4m3_to_f32_host = [](uint8_t b) -> float {
+        const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+        const int exp = (b >> 3) & 0xFu;
+        const int man = b & 0x7u;
+        if (exp == 0) return sign * std::ldexp(static_cast<float>(man), -9);
+        if (exp == 15 && man == 7) return 0.0f;
+        return sign * std::ldexp(static_cast<float>(8 + man), exp - 10);
+    };
+    auto rel_l2 = [](const std::vector<float>& ref, const std::vector<float>& got) -> double {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            EXTENSA_ASSERT(std::isfinite(ref[i]) && std::isfinite(got[i]));
+            const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+            num += d * d;
+            den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        }
+        return std::sqrt(num / (den + 1e-30));
+    };
+
+    std::mt19937 rng(70703);
+    std::normal_distribution<float> nd(0.0f, 0.8f);
+
+    double hc_inj_rel = 0.0, hc_fp8_rel = 0.0, hc_mix_rel = 0.0;
+    // 1. Fused HC gr_rmsnorm_fp8_inject (all 4 modes + in-place prev_inject==next_inject) & gr_pre_gated_mix_bf16_xn_gate
+    {
+        constexpr uint32_t B = 33u;
+        constexpr uint32_t H = 2048u;
+        constexpr uint32_t HC = 4u;
+        constexpr uint32_t HD = H * HC;
+        constexpr float eps = 1e-6f;
+
+        std::vector<float> h_R_init(static_cast<size_t>(B) * HD);
+        std::vector<float> h_bo(static_cast<size_t>(B) * H);
+        std::vector<float> h_prev_inj(static_cast<size_t>(B) * HC);
+        std::vector<float> h_gamma(HD);
+        std::vector<uint16_t> h_inj_w(static_cast<size_t>(HC) * HD);
+        std::vector<uint16_t> h_gate(static_cast<size_t>(B) * HD);
+        for (auto& v : h_R_init) v = nd(rng);
+        for (auto& v : h_bo) v = nd(rng) * 0.5f;
+        for (auto& v : h_prev_inj) v = nd(rng);
+        for (auto& v : h_gamma) v = 1.0f + 0.1f * nd(rng);
+        for (auto& v : h_inj_w) v = f32_to_bf16(nd(rng) * 0.05f);
+        for (auto& v : h_gate) v = f32_to_bf16(nd(rng));
+        // Token 0 all-zero R & block_out to test zero-row FP8 guard!
+        std::fill(h_R_init.begin(), h_R_init.begin() + HD, 0.0f);
+        std::fill(h_bo.begin(), h_bo.begin() + H, 0.0f);
+
+        auto* d_R_ref = static_cast<float*>(arena.alloc(h_R_init.size() * 4ull, 256));
+        auto* d_R_got = static_cast<float*>(arena.alloc(h_R_init.size() * 4ull, 256));
+        auto* d_bo = static_cast<float*>(arena.alloc(h_bo.size() * 4ull, 256));
+        auto* d_inj_ref = static_cast<float*>(arena.alloc(h_prev_inj.size() * 4ull, 256));
+        auto* d_inj_got = static_cast<float*>(arena.alloc(h_prev_inj.size() * 4ull, 256));
+        auto* d_gamma = static_cast<float*>(arena.alloc(h_gamma.size() * 4ull, 256));
+        auto* d_inj_w = static_cast<uint16_t*>(arena.alloc(h_inj_w.size() * 2ull, 256));
+        auto* d_gate = static_cast<uint16_t*>(arena.alloc(h_gate.size() * 2ull, 256));
+        auto* d_xn_ref = static_cast<float*>(arena.alloc(static_cast<size_t>(B) * HD * 4ull, 256));
+        auto* d_xn_bf16_ref = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(B) * HD * 2ull, 256));
+        auto* d_xn_bf16_got = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(B) * HD * 2ull, 256));
+        auto* d_fp8_ref = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(B) * HD, 256));
+        auto* d_sc_ref = static_cast<float*>(arena.alloc(static_cast<size_t>(B) * 4ull, 256));
+        auto* d_fp8_got = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(B) * HD, 256));
+        auto* d_sc_got = static_cast<float*>(arena.alloc(static_cast<size_t>(B) * 4ull, 256));
+        auto* d_mix_ref = static_cast<float*>(arena.alloc(static_cast<size_t>(B) * H * 4ull, 256));
+        auto* d_mix_got = static_cast<float*>(arena.alloc(static_cast<size_t>(B) * H * 4ull, 256));
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_bo, h_bo.data(), h_bo.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gamma, h_gamma.data(), h_gamma.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_inj_w, h_inj_w.data(), h_inj_w.size() * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gate, h_gate.data(), h_gate.size() * 2ull, err), err.c_str());
+
+        for (bool post_res : {false, true}) {
+            for (bool has_inj : {false, true}) {
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R_ref, h_R_init.data(), h_R_init.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R_got, h_R_init.data(), h_R_init.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_inj_ref, h_prev_inj.data(), h_prev_inj.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_inj_got, h_prev_inj.data(), h_prev_inj.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+                if (post_res) {
+                    EXTENSA_ASSERT_MSG(kernels::gr_post_residual_rmsnorm(d_R_ref, d_bo, d_inj_ref, d_gamma, d_xn_ref,
+                                                                         H, HC, eps, stream, err, B, d_xn_bf16_ref),
+                                       err.c_str());
+                } else {
+                    EXTENSA_ASSERT_MSG(kernels::rmsnorm_per_stream(d_R_ref, d_gamma, d_xn_ref,
+                                                                   H, HC, eps, stream, err, B, d_xn_bf16_ref),
+                                       err.c_str());
+                }
+                EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_xn_ref, d_fp8_ref, d_sc_ref, B, HD, stream, err),
+                                   err.c_str());
+                // Pass d_inj_got as BOTH prev_inject & next_inject_out to verify in-place aliasing safety!
+                EXTENSA_ASSERT_MSG(kernels::gr_rmsnorm_fp8_inject(
+                                       d_R_got, post_res ? d_bo : nullptr, post_res ? d_inj_got : nullptr, d_gamma,
+                                       d_xn_bf16_got, d_fp8_got, d_sc_got, has_inj ? d_inj_w : nullptr,
+                                       has_inj ? d_inj_got : nullptr, H, HC, eps, stream, err, B),
+                                   err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+                std::vector<float> hRr(h_R_init.size()), hRg(h_R_init.size()), hXnRef(B * HD);
+                std::vector<uint16_t> hXbRef(B * HD), hXbGot(B * HD);
+                std::vector<uint8_t> hFr(B * HD), hFg(B * HD);
+                std::vector<float> hSr(B), hSg(B);
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(hRr.data(), d_R_ref, hRr.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(hRg.data(), d_R_got, hRg.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(hXnRef.data(), d_xn_ref, hXnRef.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(hXbRef.data(), d_xn_bf16_ref, hXbRef.size() * 2ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(hXbGot.data(), d_xn_bf16_got, hXbGot.size() * 2ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(hFr.data(), d_fp8_ref, hFr.size(), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(hFg.data(), d_fp8_got, hFg.size(), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(hSr.data(), d_sc_ref, hSr.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(hSg.data(), d_sc_got, hSg.size() * 4ull, err), err.c_str());
+
+                EXTENSA_ASSERT(rel_l2(hRr, hRg) < 1e-6);
+                std::vector<float> fXbRef(B * HD), fXbGot(B * HD), fFp8Ref(B * HD), fFp8Got(B * HD);
+                for (size_t i = 0; i < B * HD; ++i) {
+                    fXbRef[i] = bf16_to_f32_host(hXbRef[i]);
+                    fXbGot[i] = bf16_to_f32_host(hXbGot[i]);
+                    const uint32_t row = static_cast<uint32_t>(i / HD);
+                    fFp8Ref[i] = fp8_e4m3_to_f32_host(hFr[i]) * hSr[row];
+                    fFp8Got[i] = fp8_e4m3_to_f32_host(hFg[i]) * hSg[row];
+                }
+                EXTENSA_ASSERT(std::isfinite(hSg[0]));
+                for (uint32_t d = 0; d < HD; ++d) EXTENSA_ASSERT(hFg[d] == 0u);
+                EXTENSA_ASSERT(rel_l2(fXbRef, fXbGot) < 1e-4);
+                hc_fp8_rel = std::max(hc_fp8_rel, rel_l2(fFp8Ref, fFp8Got));
+                EXTENSA_ASSERT(hc_fp8_rel < 1e-3);
+
+                if (has_inj) {
+                    std::vector<float> hInjGot(B * HC), hInjRef(B * HC, 0.0f);
+                    EXTENSA_ASSERT_MSG(cuda_copy_d2h(hInjGot.data(), d_inj_got, hInjGot.size() * 4ull, err), err.c_str());
+                    for (uint32_t b = 0; b < B; ++b) {
+                        for (uint32_t j = 0; j < HC; ++j) {
+                            double acc = 0.0;
+                            for (uint32_t d = 0; d < HD; ++d) {
+                                acc += static_cast<double>(hXnRef[static_cast<size_t>(b) * HD + d]) *
+                                       static_cast<double>(bf16_to_f32_host(h_inj_w[static_cast<size_t>(j) * HD + d]));
+                            }
+                            hInjRef[static_cast<size_t>(b) * HC + j] = static_cast<float>(acc);
+                        }
+                    }
+                    hc_inj_rel = std::max(hc_inj_rel, rel_l2(hInjRef, hInjGot));
+                    EXTENSA_ASSERT(hc_inj_rel < 1e-4);
+                }
+            }
+        }
+
+        // Check gr_pre_gated_mix_bf16_xn_gate vs gr_pre_gated_mix_bf16_gate
+        EXTENSA_ASSERT_MSG(kernels::gr_pre_gated_mix_bf16_gate(d_xn_ref, d_gate, d_mix_ref, H, HC, stream, err, B),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gr_pre_gated_mix_bf16_xn_gate(d_xn_bf16_got, d_gate, d_mix_got, H, HC, stream, err, B),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        std::vector<float> hMr(B * H), hMg(B * H);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hMr.data(), d_mix_ref, hMr.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hMg.data(), d_mix_got, hMg.size() * 4ull, err), err.c_str());
+        hc_mix_rel = rel_l2(hMr, hMg);
+        EXTENSA_ASSERT(hc_mix_rel < 5e-3);
+    }
+
+    double gdn_fp8_rel = 0.0;
+    // 2. Fused GDN gdn_out_norm_gate_to_fp8 vs gdn_out_norm_gate + quantize_f32_to_fp8_rowwise
+    {
+        constexpr uint32_t B = 35u;
+        constexpr uint32_t HV = 32u;
+        constexpr uint32_t HD = 128u;
+        constexpr uint32_t D = HV * HD;
+        constexpr float eps = 1e-6f;
+
+        std::vector<float> h_attn(static_cast<size_t>(B) * D);
+        std::vector<float> h_z(static_cast<size_t>(B) * D);
+        std::vector<float> h_g(HD);
+        for (auto& v : h_attn) v = nd(rng);
+        for (auto& v : h_z) v = nd(rng) * 1.5f;
+        for (auto& v : h_g) v = 0.8f + 0.2f * nd(rng);
+        std::fill(h_attn.begin(), h_attn.begin() + D, 0.0f);           // token 0: exact zero
+        std::fill(h_attn.begin() + D, h_attn.begin() + 2 * D, 1e-25f); // token 1: tiny subnormal
+
+        auto* d_attn = static_cast<float*>(arena.alloc(h_attn.size() * 4ull, 256));
+        auto* d_z = static_cast<float*>(arena.alloc(h_z.size() * 4ull, 256));
+        auto* d_g = static_cast<float*>(arena.alloc(h_g.size() * 4ull, 256));
+        auto* d_out_ref = static_cast<float*>(arena.alloc(h_attn.size() * 4ull, 256));
+        auto* d_fp8_ref = static_cast<uint8_t*>(arena.alloc(h_attn.size(), 256));
+        auto* d_sc_ref = static_cast<float*>(arena.alloc(static_cast<size_t>(B) * 4ull, 256));
+        auto* d_fp8_got = static_cast<uint8_t*>(arena.alloc(h_attn.size(), 256));
+        auto* d_sc_got = static_cast<float*>(arena.alloc(static_cast<size_t>(B) * 4ull, 256));
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_attn, h_attn.data(), h_attn.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_z, h_z.data(), h_z.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_g, h_g.data(), h_g.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        auto* d_z_bf16 = static_cast<uint16_t*>(arena.alloc(h_z.size() * 2ull, 256));
+        auto* d_z_round = static_cast<float*>(arena.alloc(h_z.size() * 4ull, 256));
+        auto* d_out_bfref = static_cast<float*>(arena.alloc(h_attn.size() * 4ull, 256));
+        auto* d_fp8_bfref = static_cast<uint8_t*>(arena.alloc(h_attn.size(), 256));
+        auto* d_sc_bfref = static_cast<float*>(arena.alloc(static_cast<size_t>(B) * 4ull, 256));
+        auto* d_fp8_got_bf16z = static_cast<uint8_t*>(arena.alloc(h_attn.size(), 256));
+        auto* d_sc_got_bf16z = static_cast<float*>(arena.alloc(static_cast<size_t>(B) * 4ull, 256));
+        EXTENSA_ASSERT_MSG(blas.convert_f32_to_bf16(d_z, d_z_bf16, B * D, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.convert_bf16_to_f32(d_z_bf16, d_z_round, B * D, stream, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(kernels::gdn_out_norm_gate(d_attn, d_z, d_g, d_out_ref, HV, HD, eps, stream, err, B), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_out_ref, d_fp8_ref, d_sc_ref, B, D, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_out_norm_gate(d_attn, d_z_round, d_g, d_out_bfref, HV, HD, eps, stream, err, B), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_out_bfref, d_fp8_bfref, d_sc_bfref, B, D, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_out_norm_gate_to_fp8(d_attn, d_z, d_g, d_fp8_got, d_sc_got, HV, HD, eps, stream, err, B),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_out_norm_gate_bf16z_to_fp8(d_attn, d_z_bf16, d_g, d_fp8_got_bf16z, d_sc_got_bf16z,
+                                                                   HV, HD, eps, stream, err, B),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+        std::vector<uint8_t> hFr(B * D), hFg(B * D), hFbr(B * D), hFb(B * D);
+        std::vector<float> hSr(B), hSg(B), hSbr(B), hSb(B);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hFr.data(), d_fp8_ref, hFr.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hFg.data(), d_fp8_got, hFg.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hFbr.data(), d_fp8_bfref, hFbr.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hFb.data(), d_fp8_got_bf16z, hFb.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hSr.data(), d_sc_ref, hSr.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hSg.data(), d_sc_got, hSg.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hSbr.data(), d_sc_bfref, hSbr.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hSb.data(), d_sc_got_bf16z, hSb.size() * 4ull, err), err.c_str());
+
+        EXTENSA_ASSERT(std::isfinite(hSg[0]) && hSg[0] > 0.0f && std::isfinite(hSg[1]));
+        EXTENSA_ASSERT(std::isfinite(hSb[0]) && hSb[0] > 0.0f && std::isfinite(hSb[1]));
+        for (uint32_t d = 0; d < D; ++d) EXTENSA_ASSERT(hFg[d] == 0u && hFb[d] == 0u);
+        std::vector<float> fRef(B * D), fGot(B * D), fBfRef(B * D), fBf(B * D);
+        for (size_t i = 0; i < B * D; ++i) {
+            const uint32_t r = static_cast<uint32_t>(i / D);
+            fRef[i] = fp8_e4m3_to_f32_host(hFr[i]) * hSr[r];
+            fGot[i] = fp8_e4m3_to_f32_host(hFg[i]) * hSg[r];
+            fBfRef[i] = fp8_e4m3_to_f32_host(hFbr[i]) * hSbr[r];
+            fBf[i] = fp8_e4m3_to_f32_host(hFb[i]) * hSb[r];
+        }
+        gdn_fp8_rel = rel_l2(fRef, fGot);
+        EXTENSA_ASSERT(gdn_fp8_rel < 1e-3);
+        EXTENSA_ASSERT(rel_l2(fBfRef, fBf) < 1e-3);  // exact BF16-z kernel parity!
+        EXTENSA_ASSERT(rel_l2(fRef, fBf) < 2e-2);    // cross-precision FP8 rounding flip bound
+
+        // Also test gdn_conv_silu_prefill_par_bf16in vs gdn_conv_silu_prefill_par
+        constexpr uint32_t C = 8192u;
+        constexpr uint32_t CB = 67u;
+        std::vector<float> h_qkv(static_cast<size_t>(CB) * C), h_cw(static_cast<size_t>(C) * 4u), h_hist(static_cast<size_t>(C) * 3u);
+        for (auto& v : h_qkv) v = nd(rng) * 0.5f;
+        for (auto& v : h_cw) v = nd(rng) * 0.5f;
+        for (auto& v : h_hist) v = nd(rng) * 0.5f;
+        auto* d_qkv_f = static_cast<float*>(arena.alloc(h_qkv.size() * 4ull, 256));
+        auto* d_qkv_b = static_cast<uint16_t*>(arena.alloc(h_qkv.size() * 2ull, 256));
+        auto* d_cw = static_cast<float*>(arena.alloc(h_cw.size() * 4ull, 256));
+        auto* d_hr = static_cast<float*>(arena.alloc(h_hist.size() * 4ull, 256));
+        auto* d_hb = static_cast<float*>(arena.alloc(h_hist.size() * 4ull, 256));
+        auto* d_or = static_cast<float*>(arena.alloc(h_qkv.size() * 4ull, 256));
+        auto* d_ob = static_cast<float*>(arena.alloc(h_qkv.size() * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qkv_f, h_qkv.data(), h_qkv.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_cw, h_cw.data(), h_cw.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hr, h_hist.data(), h_hist.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hb, h_hist.data(), h_hist.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.convert_f32_to_bf16(d_qkv_f, d_qkv_b, CB * C, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_prefill_par(d_hr, d_qkv_f, d_cw, d_or, CB, C, stream, err, true), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_prefill_par_bf16in(d_hb, d_qkv_b, d_cw, d_ob, CB, C, stream, err, true), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        std::vector<float> hOr(CB * C), hOb(CB * C), hHr(C * 3u), hHb(C * 3u);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hOr.data(), d_or, hOr.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hOb.data(), d_ob, hOb.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hHr.data(), d_hr, hHr.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hHb.data(), d_hb, hHb.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT(rel_l2(hOr, hOb) < 5e-3);
+        EXTENSA_ASSERT(rel_l2(hHr, hHb) < 5e-3);
+    }
+
+    // 3. Fused quantize_f32_to_fp8_and_bf16 across cols={2048, 4096, 512}
+    for (uint32_t cols : {2048u, 4096u, 512u}) {
+        const uint32_t rows = (cols == 2048u) ? 33u : ((cols == 4096u) ? 19u : 7u);
+        std::vector<float> h_in(static_cast<size_t>(rows) * cols);
+        for (auto& v : h_in) v = nd(rng) * 3.0f;
+        std::fill(h_in.begin(), h_in.begin() + cols, 0.0f);
+
+        auto* d_in = static_cast<float*>(arena.alloc(h_in.size() * 4ull, 256));
+        auto* d_fp8_r = static_cast<uint8_t*>(arena.alloc(h_in.size(), 256));
+        auto* d_sc_r = static_cast<float*>(arena.alloc(static_cast<size_t>(rows) * 4ull, 256));
+        auto* d_bf_r = static_cast<uint16_t*>(arena.alloc(h_in.size() * 2ull, 256));
+        auto* d_fp8_g = static_cast<uint8_t*>(arena.alloc(h_in.size(), 256));
+        auto* d_sc_g = static_cast<float*>(arena.alloc(static_cast<size_t>(rows) * 4ull, 256));
+        auto* d_bf_g = static_cast<uint16_t*>(arena.alloc(h_in.size() * 2ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_in, h_in.data(), h_in.size() * 4ull, err), err.c_str());
+        // cudaMemcpy(H2D) from pageable host memory may return once staged on stream 0 before DMA finishes;
+        // sync device before launching on non-blocking `stream`!
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_in, d_fp8_r, d_sc_r, rows, cols, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.convert_f32_to_bf16(d_in, d_bf_r, rows * cols, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_and_bf16(d_in, d_fp8_g, d_sc_g, d_bf_g, rows, cols, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+        std::vector<uint8_t> hFr(h_in.size()), hFg(h_in.size());
+        std::vector<float> hSr(rows), hSg(rows);
+        std::vector<uint16_t> hBr(h_in.size()), hBg(h_in.size());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hFr.data(), d_fp8_r, hFr.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hFg.data(), d_fp8_g, hFg.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hSr.data(), d_sc_r, hSr.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hSg.data(), d_sc_g, hSg.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hBr.data(), d_bf_r, hBr.size() * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hBg.data(), d_bf_g, hBg.size() * 2ull, err), err.c_str());
+
+        if (std::memcmp(hBr.data(), hBg.data(), hBr.size() * 2ull) != 0) {
+            for (size_t i = 0; i < hBr.size(); ++i) {
+                if (hBr[i] != hBg[i]) {
+                    std::printf("  [diag] quantize_f32_to_fp8_and_bf16 mismatch cols=%u idx=%zu ref=0x%04x got=0x%04x in=%g\n",
+                                cols, i, hBr[i], hBg[i], h_in[i]);
+                    break;
+                }
+            }
+        }
+        EXTENSA_ASSERT(std::memcmp(hBr.data(), hBg.data(), hBr.size() * 2ull) == 0);
+        EXTENSA_ASSERT(std::memcmp(hFr.data(), hFg.data(), hFr.size()) == 0);
+        EXTENSA_ASSERT(rel_l2(hSr, hSg) < 1e-6);
+    }
+
+    double qsa_dense_tc = 0.0, qsa_same_sel_tc = 0.0, qsa_cross_tc = 0.0, qsa_sparse_tc = 0.0;
+    // 4. QSA 2Q Dense & Sparse INT4-TC + Register-Cached Radix Select (odd batches, boundary crossing, all mod-4 alignments)
+    {
+        using KV = kernels::QsaKvView;
+        constexpr uint32_t kTotalToks = 160u;
+        constexpr int32_t kBudget = 64;
+        constexpr uint32_t h_q = 16u, h_kv = 2u, head_dim = 256u, n_rot = 64u;
+        constexpr uint32_t idx_h = 4u, idx_d = 128u, idx_proj = (idx_h + 1u) * idx_d;
+        constexpr uint32_t kPages = 2u;
+
+        uint8_t* h_i4_ptrs[kPages]{};
+        uint8_t* h_idx_ptrs[kPages]{};
+        for (uint32_t p = 0; p < kPages; ++p) {
+            h_i4_ptrs[p] = static_cast<uint8_t*>(arena.alloc(KV::kQ4PageBytes, 256));
+            h_idx_ptrs[p] = static_cast<uint8_t*>(arena.alloc(KV::kIdxFp8PageBytes, 256));
+        }
+        auto** d_i4_ptrs = static_cast<uint8_t**>(arena.alloc(kPages * sizeof(uint8_t*), 256));
+        auto** d_idx_ptrs = static_cast<uint8_t**>(arena.alloc(kPages * sizeof(uint8_t*), 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_i4_ptrs, h_i4_ptrs, sizeof(h_i4_ptrs), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_idx_ptrs, h_idx_ptrs, sizeof(h_idx_ptrs), err), err.c_str());
+        KV kv_i4{d_i4_ptrs, 0u, d_idx_ptrs, /*q4_kv=*/true, /*idx_fp8=*/true};
+
+        auto* d_qn = static_cast<float*>(arena.alloc(head_dim * 4ull, 256));
+        auto* d_kn = static_cast<float*>(arena.alloc(head_dim * 4ull, 256));
+        auto* d_iqn = static_cast<float*>(arena.alloc(idx_d * 4ull, 256));
+        auto* d_ikn = static_cast<float*>(arena.alloc(idx_d * 4ull, 256));
+        auto* d_tail = static_cast<float*>(arena.alloc(3u * idx_d * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_memset_zero(d_tail, 3u * idx_d * 4ull, err), err.c_str());
+
+        std::vector<float> h_qn(head_dim), h_kn(head_dim), h_iqn(idx_d), h_ikn(idx_d);
+        for (auto& v : h_qn) v = 1.0f + 0.1f * nd(rng);
+        for (auto& v : h_kn) v = 1.0f + 0.1f * nd(rng);
+        for (auto& v : h_iqn) v = 1.0f + 0.1f * nd(rng);
+        for (auto& v : h_ikn) v = 1.0f + 0.1f * nd(rng);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qn, h_qn.data(), h_qn.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_kn, h_kn.data(), h_kn.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_iqn, h_iqn.data(), h_iqn.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ikn, h_ikn.data(), h_ikn.size() * 4ull, err), err.c_str());
+
+        std::vector<float> h_qf(kTotalToks * h_q * 2u * head_dim);
+        std::vector<float> h_ki(kTotalToks * h_kv * head_dim);
+        std::vector<float> h_vi(kTotalToks * h_kv * head_dim);
+        std::vector<float> h_iqk(kTotalToks * idx_proj);
+        for (auto& v : h_qf) v = nd(rng) * 0.6f;
+        for (auto& v : h_ki) v = nd(rng) * 0.6f;
+        for (auto& v : h_vi) v = nd(rng) * 0.6f;
+        for (auto& v : h_iqk) v = nd(rng) * 0.6f;
+        for (uint32_t t = 0; t < kTotalToks; ++t) {
+            const float boost = ((t >> 2) % 3u == 0u) ? 2.0f : 0.5f;
+            for (uint32_t d = 0; d < idx_d; ++d) h_iqk[static_cast<size_t>(t) * idx_proj + idx_h * idx_d + d] *= boost;
+        }
+
+        auto* d_qf = static_cast<float*>(arena.alloc(h_qf.size() * 4ull, 256));
+        auto* d_ki = static_cast<float*>(arena.alloc(h_ki.size() * 4ull, 256));
+        auto* d_vi = static_cast<float*>(arena.alloc(h_vi.size() * 4ull, 256));
+        auto* d_iqk = static_cast<float*>(arena.alloc(h_iqk.size() * 4ull, 256));
+        auto* d_qo = static_cast<float*>(arena.alloc(static_cast<size_t>(kTotalToks) * h_q * head_dim * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qf, h_qf.data(), h_qf.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ki, h_ki.data(), h_ki.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_vi, h_vi.data(), h_vi.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_iqk, h_iqk.data(), h_iqk.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_i8_window(
+                               d_qf, d_ki, d_vi, d_qn, d_kn, d_qo, nullptr, nullptr, nullptr, nullptr,
+                               0, kTotalToks, h_q, h_kv, head_dim, n_rot, 1e-6f, 1e7, stream, err, kv_i4),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::qsa_indexer_append_k_window(
+                               d_iqk, idx_proj, idx_h * idx_d, d_ikn, d_tail, nullptr,
+                               0, kTotalToks, idx_d, n_rot, 1e-6f, 1e7, nullptr, 0, 0, stream, err, kv_i4),
+                           err.c_str());
+
+        constexpr uint32_t kSplitFloats = h_q * KV::kSplitStrideFloats;  // 1-split aligns 32-token FP8 P-quant boundaries!
+        auto* d_split = static_cast<float*>(arena.alloc(static_cast<size_t>(kSplitFloats) * 4ull, 256));
+        const uint32_t s_stride = 64u;
+        auto* d_scores = static_cast<float*>(arena.alloc(static_cast<size_t>(kTotalToks) * s_stride * 4ull, 256));
+        auto* d_cells = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(kTotalToks) * kBudget * 4ull, 256));
+        auto* d_out_2q = static_cast<float*>(arena.alloc(static_cast<size_t>(kTotalToks) * h_q * head_dim * 4ull, 256));
+        auto* d_out_1q = static_cast<float*>(arena.alloc(static_cast<size_t>(kTotalToks) * h_q * head_dim * 4ull, 256));
+        auto* d_out_sc = static_cast<float*>(arena.alloc(static_cast<size_t>(kTotalToks) * h_q * head_dim * 4ull, 256));
+
+        auto verify_window = [&](int32_t base_p, uint32_t W, bool use_sparse, bool dup_pairs, double& out_tc_rel) {
+            const float* q_win = d_qo + static_cast<size_t>(base_p) * h_q * head_dim;
+            const float* qf_win = d_qf + static_cast<size_t>(base_p) * h_q * 2u * head_dim;
+            const int32_t* cells_ptr = nullptr;
+            if (use_sparse) {
+                EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(
+                                       d_iqk + static_cast<size_t>(base_p) * idx_proj, idx_proj, d_iqn, nullptr,
+                                       d_scores, s_stride, d_cells, base_p, W, kBudget,
+                                       idx_h, idx_d, n_rot, 1e-6f, 1e7, stream, err, kv_i4, 0u, 0, nullptr, true),
+                                   err.c_str());
+                if (dup_pairs) {
+                    // Copy sel[2k] -> sel[2k+1] (same 15 selected blocks) so union tile boundaries align 100% with 1-split!
+                    EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+                    std::vector<int32_t> hc(W * kBudget);
+                    EXTENSA_ASSERT_MSG(cuda_copy_d2h(hc.data(), d_cells, hc.size() * 4ull, err), err.c_str());
+                    for (uint32_t s = 0; s + 1u < W; s += 2u) {
+                        const uint32_t seq0 = static_cast<uint32_t>(base_p + static_cast<int32_t>(s) + 1);
+                        const uint32_t seq1 = seq0 + 1u;
+                        const uint32_t nblk0 = (static_cast<uint32_t>(kBudget) - (seq0 & 3u)) >> 2;
+                        std::memcpy(hc.data() + static_cast<size_t>(s + 1u) * kBudget,
+                                    hc.data() + static_cast<size_t>(s) * kBudget,
+                                    static_cast<size_t>(nblk0) * 4u * sizeof(int32_t));
+                        if ((seq1 & 3u) == 0u) {
+                            const int32_t tblk = static_cast<int32_t>(seq0 & ~3u);
+                            for (int32_t j = 0; j < 4; ++j) {
+                                hc[static_cast<size_t>(s + 1u) * kBudget + nblk0 * 4u + static_cast<uint32_t>(j)] = tblk + j;
+                            }
+                        }
+                    }
+                    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_cells, hc.data(), hc.size() * 4ull, err), err.c_str());
+                    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+                }
+                cells_ptr = d_cells;
+            }
+            EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                                   q_win, nullptr, nullptr, nullptr, nullptr, qf_win, d_out_2q,
+                                   base_p, W, h_q, h_kv, head_dim, stream, err, cells_ptr, use_sparse ? kBudget : 0,
+                                   kv_i4, d_split, 0u, kSplitFloats),
+                               err.c_str());
+            for (uint32_t t = 0; t < W; ++t) {
+                const int32_t* c1 = use_sparse ? (d_cells + static_cast<size_t>(t) * kBudget) : nullptr;
+                EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                                       q_win + static_cast<size_t>(t) * h_q * head_dim, nullptr, nullptr, nullptr, nullptr,
+                                       qf_win + static_cast<size_t>(t) * h_q * 2u * head_dim,
+                                       d_out_1q + static_cast<size_t>(t) * h_q * head_dim,
+                                       base_p + static_cast<int32_t>(t), 1u, h_q, h_kv, head_dim, stream, err,
+                                       c1, use_sparse ? kBudget : 0, kv_i4, d_split, 0u, kSplitFloats),
+                                   err.c_str());
+                EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                                       q_win + static_cast<size_t>(t) * h_q * head_dim, nullptr, nullptr, nullptr, nullptr,
+                                       qf_win + static_cast<size_t>(t) * h_q * 2u * head_dim,
+                                       d_out_sc + static_cast<size_t>(t) * h_q * head_dim,
+                                       base_p + static_cast<int32_t>(t), 1u, h_q, h_kv, head_dim, stream, err,
+                                       c1, use_sparse ? kBudget : 0, kv_i4, nullptr, 0u, 0u),
+                                   err.c_str());
+            }
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+            std::vector<float> h2q(W * h_q * head_dim), h1q(W * h_q * head_dim), hsc(W * h_q * head_dim);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(h2q.data(), d_out_2q, h2q.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(h1q.data(), d_out_1q, h1q.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(hsc.data(), d_out_sc, hsc.size() * 4ull, err), err.c_str());
+            out_tc_rel = rel_l2(h1q, h2q);
+            const double sc_rel = rel_l2(hsc, h2q);
+            const double sc_1q_rel = rel_l2(hsc, h1q);
+            if (!use_sparse || dup_pairs) {
+                EXTENSA_ASSERT(out_tc_rel < 1e-4);  // exact tile-boundary match => bit-exact vs 1-split!
+            } else {
+                EXTENSA_ASSERT(out_tc_rel < 3.5e-2);
+                EXTENSA_ASSERT(std::fabs(sc_rel - sc_1q_rel) < 5e-3);
+            }
+            EXTENSA_ASSERT(sc_rel < 5e-2);
+        };
+
+        verify_window(0, 33u, false, false, qsa_dense_tc);       // pure dense, odd batch (bit-exact vs 1-split!)
+        verify_window(128, 32u, true, true, qsa_same_sel_tc);    // identical-block sparse (proves 0 union/mask/swizzle bugs!)
+        verify_window(48, 33u, true, false, qsa_cross_tc);       // crosses dense->sparse budget=64, odd batch
+        verify_window(125, 35u, true, false, qsa_sparse_tc);     // pure sparse, all 4 mod-4 alignments + odd tail
+    }
+
+    if (!blas.is_sm61()) {
+        EXTENSA_ASSERT_MSG(blas.set_workspace(nullptr, 0, err), err.c_str());
+    }
+    blas.release();
+    cuda_stream_destroy(stream);
+
+    std::printf("[PASS] prefill_phase7c_dense_floor_kernels (hc_fp8=%.3e hc_inj=%.3e hc_mix=%.3e gdn_fp8=%.3e "
+                "qsa_2q=dense:%.2e/same:%.2e/cross:%.2e/sparse:%.2e)\n",
+                hc_fp8_rel, hc_inj_rel, hc_mix_rel, gdn_fp8_rel,
+                qsa_dense_tc, qsa_same_sel_tc, qsa_cross_tc, qsa_sparse_tc);
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE

@@ -62,6 +62,37 @@ bool gr_pre_gated_mix_bf16_gate(const float* xn_dev,
                                 std::string& err,
                                 uint32_t batch = 1);
 
+// Phase 7C: Vectorized HC gated mix reading BOTH BF16 xn & BF16 gate (halves xn bandwidth & keeps tile L2-resident!).
+bool gr_pre_gated_mix_bf16_xn_gate(const uint16_t* xn_bf16_dev,
+                                   const uint16_t* gate_bf16_dev,
+                                   float* mixed_dev,
+                                   uint32_t hidden,
+                                   uint32_t hc,
+                                   void* stream,
+                                   std::string& err,
+                                   uint32_t batch = 1);
+
+// Phase 7C: Single-CTA-per-token fused HC prefill kernel (hidden==2048, hc==4):
+//   - Optional post-residual update: R[b,c,d] += block_out[b,d] * (2 * sigmoid(prev_inject[b,c] / 4))
+//   - Per-stream RMSNorm -> compact BF16 xn_bf16_out (4 MiB/256 tok, L2-resident!)
+//   - Token-wide dynamic FP8-E4M3 quantization -> x_fp8_out + x_scales_out (for hc.down FP8 TC!)
+//   - Optional fused block_inject[4, 8192] BF16 dot product -> next_inject_out (eliminates BF16 scratch + GEMM launch!)
+bool gr_rmsnorm_fp8_inject(float* R_dev,
+                           const float* block_out_dev,
+                           const float* prev_inject_dev,
+                           const float* gamma_dev,
+                           uint16_t* xn_bf16_out_dev,
+                           uint8_t* x_fp8_out_dev,
+                           float* x_scales_out_dev,
+                           const uint16_t* block_inject_bf16_dev,
+                           float* next_inject_out_dev,
+                           uint32_t hidden,
+                           uint32_t hc,
+                           float eps,
+                           void* stream,
+                           std::string& err,
+                           uint32_t batch);
+
 // Hyper-connection residual write (batched): R[b, c, d] += block_out[b, d] * (2 * sigmoid(inject[b, c] / hc)).
 bool gr_post_residual(float* R_dev,
                       const float* block_out_dev,
@@ -189,6 +220,17 @@ bool gdn_conv_silu_prefill_par(float* hist_dev,
                                std::string& err,
                                bool write_hist = true);
 
+// Phase 7C: 2D-parallel 4-tap causal conv1d + SiLU reading compact BF16 QKV super-tile (halves QKV DRAM traffic!).
+bool gdn_conv_silu_prefill_par_bf16in(float* hist_dev,
+                                      const uint16_t* qkv_in_bf16_dev,
+                                      const float* conv_w_dev,
+                                      float* qkv_out_dev,
+                                      uint32_t batch,
+                                      uint32_t channels,
+                                      void* stream,
+                                      std::string& err,
+                                      bool write_hist = true);
+
 // Stage 4 R4: Commit `accepted` pre-conv QKV rows into ALL 30 immutable GDN 3-slot conv histories in 1 launch (~3 us).
 // When branch_b_start > 0, commits rows [0, branch_b_start .. branch_b_start + accepted - 2].
 bool gdn_commit_conv_hist_all_layers(float* hist_base_dev,
@@ -306,6 +348,33 @@ bool gdn_out_norm_gate(const float* attn_dev,
                        void* stream,
                        std::string& err,
                        uint32_t batch = 1);
+
+// Phase 7C: Fused GDN output RMSNorm * sigmoid(z) -> per-token FP8-E4M3 + scale (for gdn_out FP8 TC!).
+// Eliminates writing + re-reading FP32 gated outputs (~8 GB DRAM traffic & 990 launches/8K prefill!).
+bool gdn_out_norm_gate_to_fp8(const float* attn_dev,
+                              const float* z_dev,
+                              const float* gamma_dev,
+                              uint8_t* dst_fp8_dev,
+                              float* dst_scales_dev,
+                              uint32_t h_v,
+                              uint32_t head_dim,
+                              float eps,
+                              void* stream,
+                              std::string& err,
+                              uint32_t batch);
+
+// Phase 7C: Same fused GDN output RMSNorm * sigmoid(z) -> FP8-E4M3 reading compact BF16 z (halves z DRAM traffic!).
+bool gdn_out_norm_gate_bf16z_to_fp8(const float* attn_dev,
+                                    const uint16_t* z_bf16_dev,
+                                    const float* gamma_dev,
+                                    uint8_t* dst_fp8_dev,
+                                    float* dst_scales_dev,
+                                    uint32_t h_v,
+                                    uint32_t head_dim,
+                                    float eps,
+                                    void* stream,
+                                    std::string& err,
+                                    uint32_t batch);
 
 // Required scratch buffer size (bytes, 256-byte aligned sub-buffers) for Chunk-64 WY GDN prefill.
 // At batch=256, h_v=32: 9,437,696 bytes (~9.00 MiB), fitting inside forward_prefill_gpu's idle 16 MiB d_m_moe_inter.

@@ -182,6 +182,172 @@ __global__ void gr_pre_gated_mix_bf16_gate_kernel(const float* __restrict__ xn,
     }
 }
 
+__global__ void gr_pre_gated_mix_bf16_xn_gate_kernel(const uint16_t* __restrict__ xn_bf16,
+                                                     const uint16_t* __restrict__ gate_bf16,
+                                                     float* __restrict__ mixed,
+                                                     uint32_t hidden,
+                                                     uint32_t hc) {
+    const uint32_t d4 = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    const uint32_t b = blockIdx.y;
+    if (d4 >= hidden) return;
+    const size_t b_hc = static_cast<size_t>(b) * hc * hidden;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    if (d4 + 3u < hidden) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint32_t c = 0; c < hc; ++c) {
+            const size_t idx = b_hc + static_cast<size_t>(c) * hidden + d4;
+            const uint2 xv = *reinterpret_cast<const uint2*>(xn_bf16 + idx);
+            const uint2 gv = *reinterpret_cast<const uint2*>(gate_bf16 + idx);
+            const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+            const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+            const float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.x));
+            const float2 g23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.y));
+            a0 = fmaf(x01.x, sigmoidf(g01.x), a0);
+            a1 = fmaf(x01.y, sigmoidf(g01.y), a1);
+            a2 = fmaf(x23.x, sigmoidf(g23.x), a2);
+            a3 = fmaf(x23.y, sigmoidf(g23.y), a3);
+        }
+        *reinterpret_cast<float4*>(mixed + static_cast<size_t>(b) * hidden + d4) =
+            make_float4(a0 * inv_hc, a1 * inv_hc, a2 * inv_hc, a3 * inv_hc);
+    } else {
+        for (uint32_t d = d4; d < hidden; ++d) {
+            float acc = 0.0f;
+            for (uint32_t c = 0; c < hc; ++c) {
+                const size_t idx = b_hc + static_cast<size_t>(c) * hidden + d;
+                acc += bf16_to_f32(xn_bf16[idx]) * sigmoidf(bf16_to_f32(gate_bf16[idx]));
+            }
+            mixed[static_cast<size_t>(b) * hidden + d] = acc * inv_hc;
+        }
+    }
+}
+
+// Phase 7C: 1 CTA of 512 threads (4 streams x 128 threads) per token (hidden==2048, hc==4).
+// Fuses optional post-residual R update + per-stream RMSNorm + L2-compact xn_bf16 + token-wide FP8-E4M3 quant
+// + L2-resident block_inject[4, 8192] dot product in ONE single read of R (eliminates ~100 GB/8K prefill!).
+template <bool kPostRes, bool kHasInject>
+__global__ void __launch_bounds__(512, 2)
+gr_rmsnorm_fp8_inject_kernel(float* __restrict__ R,
+                             const float* __restrict__ block_out,
+                             const float* prev_inject,
+                             const float* __restrict__ gamma,
+                             uint16_t* __restrict__ xn_bf16_out,
+                             uint8_t* __restrict__ x_fp8_out,
+                             float* __restrict__ x_scales_out,
+                             const uint16_t* __restrict__ block_inject_bf16,
+                             float* next_inject_out,
+                             float eps) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t c = tid >> 7;         // stream 0..3
+    const uint32_t ltid = tid & 127u;    // 0..127 within stream
+    const uint32_t wid = tid >> 5;       // 0..15
+    const uint32_t sw = (tid >> 5) & 3u; // 0..3 warp within stream
+    const uint32_t lane = tid & 31u;
+
+    const size_t gamma_base = static_cast<size_t>(c) * 2048u;
+    const size_t io_base = (static_cast<size_t>(b) * 4u + c) * 2048u;
+    const size_t bo_base = static_cast<size_t>(b) * 2048u;
+
+    const uint32_t d_off[4] = {ltid * 4u, ltid * 4u + 512u, ltid * 4u + 1024u, ltid * 4u + 1536u};
+    float4 y[4];
+    float sum_sq = 0.0f;
+
+    if constexpr (kPostRes) {
+        const float w = 2.0f * sigmoidf(prev_inject[static_cast<size_t>(b) * 4u + c] * 0.25f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 rv = *reinterpret_cast<const float4*>(R + io_base + d_off[i]);
+            const float4 bv = *reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]);
+            const float4 nv = make_float4(fmaf(bv.x, w, rv.x), fmaf(bv.y, w, rv.y),
+                                          fmaf(bv.z, w, rv.z), fmaf(bv.w, w, rv.w));
+            *reinterpret_cast<float4*>(R + io_base + d_off[i]) = nv;
+            y[i] = nv;
+            sum_sq = fmaf(nv.x, nv.x, fmaf(nv.y, nv.y, fmaf(nv.z, nv.z, fmaf(nv.w, nv.w, sum_sq))));
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 rv = *reinterpret_cast<const float4*>(R + io_base + d_off[i]);
+            y[i] = rv;
+            sum_sq = fmaf(rv.x, rv.x, fmaf(rv.y, rv.y, fmaf(rv.z, rv.z, fmaf(rv.w, rv.w, sum_sq))));
+        }
+    }
+
+    __shared__ float sm_ss[4][4];
+    __shared__ float sm_amax[16];
+    __shared__ float sm_inj[4][16];
+
+    sum_sq = warp_sum(sum_sq);
+    if (lane == 0u) sm_ss[c][sw] = sum_sq;
+    __syncthreads();
+
+    const float total_c = sm_ss[c][0] + sm_ss[c][1] + sm_ss[c][2] + sm_ss[c][3];
+    const float inv_rms = rsqrtf(total_c * (1.0f / 2048.0f) + eps);
+
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 g = *reinterpret_cast<const float4*>(gamma + gamma_base + d_off[i]);
+        const float4 nv = make_float4(y[i].x * inv_rms * g.x, y[i].y * inv_rms * g.y,
+                                      y[i].z * inv_rms * g.z, y[i].w * inv_rms * g.w);
+        y[i] = nv;
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(nv.x), fabsf(nv.y)), fmaxf(fabsf(nv.z), fabsf(nv.w))));
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(nv.x, nv.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(nv.z, nv.w);
+        *reinterpret_cast<uint2*>(xn_bf16_out + io_base + d_off[i]) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+    }
+
+    amax = warp_max(amax);
+    if (lane == 0u) sm_amax[wid] = amax;
+
+    if constexpr (kHasInject) {
+        const size_t inj_col_base = static_cast<size_t>(c) * 2048u;
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint16_t* wj = block_inject_bf16 + static_cast<size_t>(j) * 8192u + inj_col_base;
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint2 raw = *reinterpret_cast<const uint2*>(wj + d_off[i]);
+                const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+                const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+                dot = fmaf(y[i].x, f01.x, fmaf(y[i].y, f01.y, fmaf(y[i].z, f23.x, fmaf(y[i].w, f23.y, dot))));
+            }
+            dot = warp_sum(dot);
+            if (lane == 0u) sm_inj[j][wid] = dot;
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0u) {
+        float m = (lane < 16u) ? sm_amax[lane] : 0.0f;
+        m = warp_max(m);
+        if (lane == 0u) sm_amax[0] = m;
+    }
+    if constexpr (kHasInject) {
+        if (wid < 4u) {
+            float v = (lane < 16u) ? sm_inj[wid][lane] : 0.0f;
+            v = warp_sum(v);
+            if (lane == 0u) next_inject_out[static_cast<size_t>(b) * 4u + wid] = v;
+        }
+    }
+    __syncthreads();
+
+    const float rmax = sm_amax[0];
+    const float sc = (rmax > 0.0f) ? fmaxf(rmax * (1.0f / 448.0f), 1e-30f) : 1.0f;
+    const float inv_sc = (rmax > 0.0f) ? (1.0f / sc) : 0.0f;
+    if (tid == 0u) x_scales_out[b] = sc;
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint16_t p0 = f32x2_to_fp8x2_u16(y[i].x * inv_sc, y[i].y * inv_sc);
+        const uint16_t p1 = f32x2_to_fp8x2_u16(y[i].z * inv_sc, y[i].w * inv_sc);
+        *reinterpret_cast<uint32_t*>(x_fp8_out + io_base + d_off[i]) =
+            static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+    }
+}
+
 __global__ void gr_post_residual_kernel(float* __restrict__ R,
                                         const float* __restrict__ block_out,
                                         const float* __restrict__ inject,
@@ -1248,6 +1414,58 @@ bool gr_pre_gated_mix_bf16_gate(const float* xn_dev, const uint16_t* gate_bf16_d
     gr_pre_gated_mix_bf16_gate_kernel<<<dim3((h4 + 255u) / 256u, batch), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         xn_dev, gate_bf16_dev, mixed_dev, hidden, hc);
     return check_launch("gr_pre_gated_mix_bf16_gate", err);
+}
+
+bool gr_pre_gated_mix_bf16_xn_gate(const uint16_t* xn_bf16_dev, const uint16_t* gate_bf16_dev, float* mixed_dev,
+                                   uint32_t hidden, uint32_t hc, void* stream, std::string& err, uint32_t batch) {
+    if (batch == 0u) return true;
+    const uint32_t h4 = (hidden + 3u) >> 2;
+    gr_pre_gated_mix_bf16_xn_gate_kernel<<<dim3((h4 + 255u) / 256u, batch), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        xn_bf16_dev, gate_bf16_dev, mixed_dev, hidden, hc);
+    return check_launch("gr_pre_gated_mix_bf16_xn_gate", err);
+}
+
+bool gr_rmsnorm_fp8_inject(float* R_dev,
+                           const float* block_out_dev,
+                           const float* prev_inject_dev,
+                           const float* gamma_dev,
+                           uint16_t* xn_bf16_out_dev,
+                           uint8_t* x_fp8_out_dev,
+                           float* x_scales_out_dev,
+                           const uint16_t* block_inject_bf16_dev,
+                           float* next_inject_out_dev,
+                           uint32_t hidden,
+                           uint32_t hc,
+                           float eps,
+                           void* stream,
+                           std::string& err,
+                           uint32_t batch) {
+    if (batch == 0u) return true;
+    if (hidden != 2048u || hc != 4u) {
+        err = "gr_rmsnorm_fp8_inject requires hidden==2048 and hc==4";
+        return false;
+    }
+    const bool post_res = (block_out_dev != nullptr && prev_inject_dev != nullptr);
+    const bool has_inj = (block_inject_bf16_dev != nullptr && next_inject_out_dev != nullptr);
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (post_res && has_inj) {
+        gr_rmsnorm_fp8_inject_kernel<true, true><<<batch, 512u, 0, cs>>>(
+            R_dev, block_out_dev, prev_inject_dev, gamma_dev, xn_bf16_out_dev, x_fp8_out_dev, x_scales_out_dev,
+            block_inject_bf16_dev, next_inject_out_dev, eps);
+    } else if (post_res && !has_inj) {
+        gr_rmsnorm_fp8_inject_kernel<true, false><<<batch, 512u, 0, cs>>>(
+            R_dev, block_out_dev, prev_inject_dev, gamma_dev, xn_bf16_out_dev, x_fp8_out_dev, x_scales_out_dev,
+            nullptr, nullptr, eps);
+    } else if (!post_res && has_inj) {
+        gr_rmsnorm_fp8_inject_kernel<false, true><<<batch, 512u, 0, cs>>>(
+            R_dev, nullptr, nullptr, gamma_dev, xn_bf16_out_dev, x_fp8_out_dev, x_scales_out_dev,
+            block_inject_bf16_dev, next_inject_out_dev, eps);
+    } else {
+        gr_rmsnorm_fp8_inject_kernel<false, false><<<batch, 512u, 0, cs>>>(
+            R_dev, nullptr, nullptr, gamma_dev, xn_bf16_out_dev, x_fp8_out_dev, x_scales_out_dev,
+            nullptr, nullptr, eps);
+    }
+    return check_launch("gr_rmsnorm_fp8_inject", err);
 }
 
 bool gr_post_residual(float* R_dev, const float* block_out_dev, const float* inject_dev,

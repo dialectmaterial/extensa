@@ -46,6 +46,7 @@ int main() {
     test_prefill_phase1_megabatch_hybrid_and_ple();
     test_prefill_phase2_fp4_tc_hc_and_qsa();
     test_prefill_phase7a_fp8_dense_gemm();
+    test_prefill_phase7c_dense_floor_kernels();
     test_qwen4_vision_and_multimodal();
     test_qwen4_lora_config_and_synthetic_merge();
     test_real_qwen4_lora_adapter();
