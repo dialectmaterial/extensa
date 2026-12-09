@@ -26,8 +26,18 @@ CORE_CXX = [
 CORE_CU = [
     "src/core/memory.cu",
     "src/ops/fp8_pack.cu",
-    "src/ops/gemv.cu",
+    "src/ops/gemv_fp8_bf16.cu",
+    "src/ops/gemv_moe_nvfp4.cu",
+    "src/ops/gemv_q6.cu",
     "src/ops/gemm.cu",
+]
+
+TEST_CXX = [
+    "tests/test_main.cpp",
+    "tests/test_core_server.cpp",
+    "tests/test_qwen4_kernels.cpp",
+    "tests/test_qwen4_phases.cpp",
+    "tests/test_inkling2.cpp",
 ]
 
 MODEL_SOURCES = {
@@ -38,10 +48,15 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/weights.cpp",
             "src/models/qwen4_moe/vision.cpp",
             "src/models/qwen4_moe/dflash2.cpp",
-            "src/models/qwen4_moe/engine.cpp",
+            "src/models/qwen4_moe/engine_init.cpp",
+            "src/models/qwen4_moe/engine_cache.cpp",
+            "src/models/qwen4_moe/engine_decode.cpp",
+            "src/models/qwen4_moe/engine_prefill.cpp",
         ],
         "cu": [
-            "src/models/qwen4_moe/ops.cu",
+            "src/models/qwen4_moe/ops_hc_ple.cu",
+            "src/models/qwen4_moe/ops_gdn.cu",
+            "src/models/qwen4_moe/ops_qsa.cu",
             "src/models/qwen4_moe/lora_ops.cu",
             "src/models/qwen4_moe/vision_ops.cu",
             "src/models/qwen4_moe/dflash2_ops.cu",
@@ -354,12 +369,15 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines):
         lines.append(f"build {obj}: cu {src}")
 
     main_obj = "build/obj/src/main.cpp.obj"
-    test_obj = "build/obj/tests/test_phase1.cpp.obj"
     lines.append(f"build {main_obj}: cxx src/main.cpp")
-    lines.append(f"build {test_obj}: cxx tests/test_phase1.cpp")
+    test_objs = []
+    for src in TEST_CXX:
+        obj = f"build/obj/{src}.obj"
+        test_objs.append(obj)
+        lines.append(f"build {obj}: cxx {src}")
     lines.append("")
     lines.append(f"build build/extensa.exe: link {main_obj} {' '.join(lib_objs)}")
-    lines.append(f"build build/extensa-test.exe: link {test_obj} {' '.join(lib_objs)}")
+    lines.append(f"build build/extensa-test.exe: link {' '.join(test_objs)} {' '.join(lib_objs)}")
     lines.append("")
     lines.append("default build/extensa.exe build/extensa-test.exe")
     lines.append("")
@@ -423,12 +441,15 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines):
         lines.append(f"build {obj}: cu {src}")
 
     main_obj = "build/obj/src/main.cpp.o"
-    test_obj = "build/obj/tests/test_phase1.cpp.o"
     lines.append(f"build {main_obj}: cxx src/main.cpp")
-    lines.append(f"build {test_obj}: cxx tests/test_phase1.cpp")
+    test_objs = []
+    for src in TEST_CXX:
+        obj = f"build/obj/{src}.o"
+        test_objs.append(obj)
+        lines.append(f"build {obj}: cxx {src}")
     lines.append("")
     lines.append(f"build build/extensa: link {main_obj} {' '.join(lib_objs)}")
-    lines.append(f"build build/extensa-test: link {test_obj} {' '.join(lib_objs)}")
+    lines.append(f"build build/extensa-test: link {' '.join(test_objs)} {' '.join(lib_objs)}")
     lines.append("")
     lines.append("default build/extensa build/extensa-test")
     lines.append("")
