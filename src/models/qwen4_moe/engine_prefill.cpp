@@ -322,16 +322,22 @@ PrefillMoeSplit plan_prefill_moe_split(const uint32_t* sorted_miss_cnts,
     }
 
     // Calibrated auto-tuned split:
+    // - On pinned RAM + Blackwell FP4 TC at batch >= 1024, GPU MoE runs at ~70-100+ TFLOPS and 4x32=128 missed experts
+    //   prefetch asynchronously during dense compute at ~24 GB/s; offloading low-multiplicity misses to CPU adds a
+    //   2-way activation PCIe round-trip (BF16 D2H + FP16 H2D), steals 1 prefetch stage buffer (-32 free prefetched
+    //   experts), and contends on host DDR5 with PCIe DMA. Keep 100% of misses on GPU in auto mode!
     // - On pageable/mmap host RAM (no async top-of-layer prefetch overlap, slower ~11 GB/s PCIe), offload up to 50%
     //   of low-multiplicity misses to CPU (budget_frac = 0.85).
-    // - On pinned RAM at large batches (>2048), PCIe DMA overlaps dense compute at ~22 GB/s, so cap CPU at <=25%
-    //   of misses (<=48 experts) with strict 0.55x wall-time headroom AND skip CPU if saved weight bytes don't exceed
-    //   1.5x the FP16 output H2D bytes!
+    // - On pinned RAM without FP4 TC at large batches (>2048), cap CPU at <=25% of misses (<=48 experts) with strict
+    //   0.55x wall-time headroom AND require saved weight bytes >= 1.5x the FP16 output H2D bytes.
+    if (experts_pinned && fp4_tc_active && batch >= 1024u) {
+        return out;
+    }
     const bool pinned_large = experts_pinned && (batch > 2048u);
     const uint32_t max_cpu_exps = pinned_large
                                       ? std::min<uint32_t>(n_miss / 4u, 48u)
                                       : std::max<uint32_t>(1u, (n_miss + 1u) / 2u);
-    const double gpu_ms_per_pair = fp4_tc_active ? 0.00024 : 0.00048;
+    const double gpu_ms_per_pair = fp4_tc_active ? 0.00010 : 0.00048;
     const double pcie_ms_per_exp = experts_pinned ? 0.068 : 0.145;
     const double budget_frac = pinned_large ? 0.55 : (experts_pinned ? 0.70 : 0.85);
     const double cpu_base_ms = 0.0004 * static_cast<double>(batch);
@@ -476,10 +482,15 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         return false;
     }
 
+    const bool pf_f32 = blas_.is_sm61();
     const float env_cpu_share = read_prefill_cpu_share_env();
     const bool experts_pinned = w_->pinned_experts.is_pinned() || w_->pinned_experts.is_partially_pinned();
+    const bool auto_disable_hybrid_pinned_fp4 =
+        (env_cpu_share < 0.0f) && !pf_f32 && (batch >= 1024u) &&
+        w_->pinned_experts.is_pinned() && ops::prefill_fp4_tc_enabled();
     const uint32_t hybrid_min_batch = (env_cpu_share > 0.0f) ? 96u : 256u;
-    bool hybrid_cpu_enabled = (env_cpu_share != 0.0f) && (cpu_pool_.num_threads() > 0u) &&
+    bool hybrid_cpu_enabled = (env_cpu_share != 0.0f) && !auto_disable_hybrid_pinned_fp4 &&
+                              (cpu_pool_.num_threads() > 0u) &&
                               (w_->pinned_experts.host_base() != nullptr) && (batch >= hybrid_min_batch);
     if (hybrid_cpu_enabled && h_prefill_cpu_cap_toks_ < batch) {
         const uint64_t each_bytes = static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(uint16_t);
@@ -512,7 +523,6 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
     }
 
-    const bool pf_f32 = blas_.is_sm61();
     const uint32_t NT = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
     const uint32_t drafter_win = drafter_ ? drafter_->config().sliding_window : 0u;
     const uint32_t n_slots = active_expert_slots_;
@@ -1118,13 +1128,6 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     // Only run speculative top-of-layer prefetch when host experts are truly pinned (true async DMA)!
     // On pageable/mmap RAM, cudaMemcpyAsync synchronously blocks the host thread and stalls dense GPU compute.
     const bool enable_expert_prefetch = (batch >= 512u) && experts_pinned;
-    const uint32_t n_pref_bufs = !enable_expert_prefetch
-                                     ? 0u
-                                     : ((hybrid_cpu_enabled && env_cpu_share >= 0.999f)
-                                            ? 0u
-                                            : (hybrid_cpu_enabled
-                                                   ? ((n_stage_bufs >= 4u) ? (n_stage_bufs - 1u) : 1u)
-                                                   : n_stage_bufs));
 
     // 2. Layer-major pass across all 40 layers (stream each missed expert ONCE per layer over PCIe!)
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
@@ -1134,7 +1137,15 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         const bool layer_pinned = w_->pinned_experts.is_range_fully_pinned(
             static_cast<uint64_t>(l) * S::kNumExperts * S::kExpertSlotBytes,
             static_cast<uint64_t>(S::kNumExperts) * S::kExpertSlotBytes);
-        const uint32_t layer_pref_bufs = layer_pinned ? n_pref_bufs : 0u;
+        const bool layer_hybrid_cpu = hybrid_cpu_enabled &&
+                                      !(env_cpu_share < 0.0f && layer_pinned && use_fp4_tc && batch >= 1024u);
+        const uint32_t layer_pref_bufs = (!enable_expert_prefetch || !layer_pinned)
+                                             ? 0u
+                                             : ((layer_hybrid_cpu && env_cpu_share >= 0.999f)
+                                                    ? 0u
+                                                    : (layer_hybrid_cpu
+                                                           ? ((n_stage_bufs >= 4u) ? (n_stage_bufs - 1u) : 1u)
+                                                           : n_stage_bufs));
 
         // Phase 10 P6 + Hybrid CPU/GPU Prefetch: Start streaming up to layer_pref_bufs*32 non-resident experts of layer `l`
         // into d_stage[0..layer_pref_bufs-1] on copy_stream_ RIGHT NOW to overlap PCIe DMA with dense compute!
@@ -1698,13 +1709,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         // Mega-Batch Layerwise Hybrid CPU + GPU Streaming MoE!
         const auto tm0 = pf_t0();
         // Convert MLP d_m_mixed to BF16 ONCE for Router + Shared Expert (AND compact BF16 D2H for hybrid CPU!)
-        if (!pf_f32 || hybrid_cpu_enabled) {
+        if (!pf_f32 || layer_hybrid_cpu) {
             if (!blas_.convert_f32_to_bf16(d_m_mixed, d_m_mixed_bf16, batch * S::kHiddenSize, stream_, err)) return fail();
         }
 
         // Start async BF16 D2H of d_m_mixed_bf16 on idle commit_stream_ (2x smaller PCIe transfer, overlaps Router + Shared!)
         bool d2h_mixed_in_flight = false;
-        if (hybrid_cpu_enabled) {
+        if (layer_hybrid_cpu) {
             if (!cuda_event_record(ev_commit_fork_, stream_, err)) return fail();
             if (!cuda_stream_wait_event(commit_stream_, ev_commit_fork_, err)) return fail();
             if (!cuda_copy_d2h_async(h_prefill_cpu_mixed_, d_m_mixed_bf16,
@@ -1853,7 +1864,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         uint8_t is_cpu_miss[S::kNumExperts]{};
         uint32_t n_cpu_exps = 0u;
         uint32_t cpu_total_pairs = 0u;
-        if (hybrid_cpu_enabled) {
+        if (layer_hybrid_cpu) {
             struct MissCand {
                 uint32_t cnt;
                 uint32_t e;
@@ -1867,6 +1878,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 const uint32_t gid = l * S::kNumExperts + e;
                 const int32_t slot = expert_to_slot_[gid];
                 if (slot >= 0 && static_cast<uint32_t>(slot) < active_slots) {
+                    resident_pairs += cnt;
+                } else if (pref_buf_of_e[e] >= 0 && env_cpu_share < 0.999f) {
+                    // Already prefetched into VRAM d_stage during dense compute — never discard free prefetched weights!
                     resident_pairs += cnt;
                 } else {
                     miss_cands[n_miss_cands++] = {cnt, e};
@@ -1948,9 +1962,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             if (cur.nu > 0) res_waves.push_back(cur);
         }
 
-        // Pack prefetched GPU miss waves (already streamed into d_stage[0..n_pref_bufs-1] during dense compute!)
+        // Pack prefetched GPU miss waves (already streamed into d_stage[0..layer_pref_bufs-1] during dense compute!)
         bool buf_has_pref_wave[kMaxStageBufs]{};
-        for (uint32_t b_idx = 0u; b_idx < n_pref_bufs; ++b_idx) {
+        for (uint32_t b_idx = 0u; b_idx < layer_pref_bufs; ++b_idx) {
             if (pref_n[b_idx] == 0u) continue;
             const size_t first_wave_idx = miss_waves.size();
             MoeWave cur{};
@@ -2054,8 +2068,20 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (u_cur > 0u) {
             if (!cuda_copy_h2d_async(d_m_g_meta, h_meta, meta_total_bytes, stream_, err)) return fail();
         }
-        // Ensure commit_stream_ BF16 D2H of d_m_mixed_bf16 completes before MoE overwrites aliased d_m_mixed_f16!
-        if (d2h_mixed_in_flight && (!res_waves.empty() || !miss_waves.empty())) {
+        const uint32_t fp4_min_cnt = use_fp4_tc ? ops::prefill_fp4_tc_min_cnt() : 32u;
+        bool any_wave_needs_f16 = !pf_f32 && !use_fp4_tc && (!res_waves.empty() || !miss_waves.empty());
+        if (!pf_f32 && use_fp4_tc) {
+            for (const auto& rw : res_waves) {
+                if (rw.min_cnt < fp4_min_cnt) { any_wave_needs_f16 = true; break; }
+            }
+            if (!any_wave_needs_f16) {
+                for (const auto& mw : miss_waves) {
+                    if (mw.min_cnt < fp4_min_cnt) { any_wave_needs_f16 = true; break; }
+                }
+            }
+        }
+        // Ensure commit_stream_ BF16 D2H of d_m_mixed_bf16 completes only if MoE will overwrite aliased d_m_mixed_f16!
+        if (d2h_mixed_in_flight && any_wave_needs_f16) {
             if (!cuda_stream_wait_event(stream_, ev_commit_done_, err)) return fail();
         }
         // If a stage_buf has no prefetched GPU compute wave, kick off its first non-prefetched wave immediately!
@@ -2077,12 +2103,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         auto* d_x_fp4_scratch = use_fp4_tc ? reinterpret_cast<uint8_t*>(d_w_bf16_extra) : nullptr;
         auto* d_inter_fp4_scratch = use_fp4_tc ? reinterpret_cast<uint8_t*>(d_w_bf16_primary) : nullptr;
 
-        // 5. Enqueue ALL resident hit waves on stream_ (overlapped with PCIe DMA & CPU!)
-        for (const auto& rw : res_waves) {
-            const bool has_small = (rw.min_cnt < 32u);
+        auto launch_moe_wave = [&](const MoeWave& w) -> bool {
+            const bool has_small = (w.min_cnt < fp4_min_cnt);
             if (pf_f32) {
-                if (!ops::nvfp4_experts_batch_grouped_q8(d_all_slots + rw.u0, d_all_uoff + rw.u0, d_all_ucnt + rw.u0, rw.nu,
-                                                         d_all_ptok + rw.p0, d_all_pw + rw.p0,
+                if (!ops::nvfp4_experts_batch_grouped_q8(d_all_slots + w.u0, d_all_uoff + w.u0, d_all_ucnt + w.u0, w.nu,
+                                                         d_all_ptok + w.p0, d_all_pw + w.p0,
                                                          d_m_mixed, d_m_x_q8, d_m_x_sc, d_m_inter_q8, d_m_inter_sc, d_m_block_out,
                                                          batch, S::kHiddenSize, S::kMoeInter,
                                                          S::kGateDataOff, S::kGateScaleOff,
@@ -2091,14 +2116,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                          S::kMetaOff, stream_, err,
                                                          /*zero_out=*/!out_zeroed,
                                                          /*x_q8_ready=*/x_q8_ready)) {
-                    return fail();
+                    return false;
                 }
                 out_zeroed = true;
                 x_q8_ready = true;
-                continue;
+                return true;
             }
-            if (!ops::nvfp4_experts_batch_grouped(d_all_slots + rw.u0, d_all_uoff + rw.u0, d_all_ucnt + rw.u0, rw.nu,
-                                                  d_all_ptok + rw.p0, d_all_pw + rw.p0,
+            if (!ops::nvfp4_experts_batch_grouped(d_all_slots + w.u0, d_all_uoff + w.u0, d_all_ucnt + w.u0, w.nu,
+                                                  d_all_ptok + w.p0, d_all_pw + w.p0,
                                                   d_m_mixed, d_m_moe_inter, d_m_block_out,
                                                   batch, S::kHiddenSize, S::kMoeInter,
                                                   S::kGateDataOff, S::kGateScaleOff,
@@ -2114,9 +2139,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                   /*x_fp4_scratch_dev=*/d_x_fp4_scratch,
                                                   /*x_fp4_ready=*/x_fp4_ready,
                                                   /*inter_fp4_scratch_dev=*/d_inter_fp4_scratch,
-                                                  /*wave_total_pairs=*/rw.np,
+                                                  /*wave_total_pairs=*/w.np,
                                                   /*wave_has_small_cnt=*/has_small)) {
-                return fail();
+                return false;
             }
             out_zeroed = true;
             if (use_fp4_tc) {
@@ -2125,74 +2150,48 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             } else {
                 x_f16_ready = true;
             }
-        }
+            return true;
+        };
 
-        // 6. Enqueue ALL multi-buffered ping-pong GPU miss waves BEFORE starting CPU work so GPU+PCIe roar concurrently!
+        // 5. Optimal PCIe-hiding wave order:
+        //    5a) Prefetched miss waves FIRST -> frees d_stage[0] immediately so copy_stream_ begins streaming
+        //        remaining non-prefetched misses at t ≈ 0.7 ms instead of sitting idle during res_waves!
+        //    5b) Resident hit waves SECOND -> overlaps 100% of remaining PCIe H2D with zero VRAM-stage dependency!
+        //    5c) Non-prefetched miss waves THIRD -> weights are already in VRAM by the time stream_ reaches them!
+        size_t n_pref_waves = 0u;
+        while (n_pref_waves < miss_waves.size() && miss_waves[n_pref_waves].prefetched) ++n_pref_waves;
+
         bool buf_comp_recorded[kMaxStageBufs]{};
-        for (size_t wi = 0; wi < miss_waves.size(); ++wi) {
+        auto run_miss_wave = [&](size_t wi) -> bool {
             auto& mw = miss_waves[wi];
             if (mw.first_for_buf) {
-                if (!cuda_stream_wait_event(stream_, ev_h2d[mw.stage_buf], err)) return fail();
+                if (!cuda_stream_wait_event(stream_, ev_h2d[mw.stage_buf], err)) return false;
             }
-            const bool has_small = (mw.min_cnt < 32u);
-            if (pf_f32) {
-                if (!ops::nvfp4_experts_batch_grouped_q8(d_all_slots + mw.u0, d_all_uoff + mw.u0, d_all_ucnt + mw.u0, mw.nu,
-                                                         d_all_ptok + mw.p0, d_all_pw + mw.p0,
-                                                         d_m_mixed, d_m_x_q8, d_m_x_sc, d_m_inter_q8, d_m_inter_sc, d_m_block_out,
-                                                         batch, S::kHiddenSize, S::kMoeInter,
-                                                         S::kGateDataOff, S::kGateScaleOff,
-                                                         S::kUpDataOff, S::kUpScaleOff,
-                                                         S::kDownDataOff, S::kDownScaleOff,
-                                                         S::kMetaOff, stream_, err,
-                                                         /*zero_out=*/!out_zeroed,
-                                                         /*x_q8_ready=*/x_q8_ready)) {
-                    return fail();
-                }
-            } else {
-                if (!ops::nvfp4_experts_batch_grouped(d_all_slots + mw.u0, d_all_uoff + mw.u0, d_all_ucnt + mw.u0, mw.nu,
-                                                      d_all_ptok + mw.p0, d_all_pw + mw.p0,
-                                                      d_m_mixed, d_m_moe_inter, d_m_block_out,
-                                                      batch, S::kHiddenSize, S::kMoeInter,
-                                                      S::kGateDataOff, S::kGateScaleOff,
-                                                      S::kUpDataOff, S::kUpScaleOff,
-                                                      S::kDownDataOff, S::kDownScaleOff,
-                                                      S::kMetaOff, stream_, err,
-                                                      /*zero_out=*/!out_zeroed,
-                                                      /*x_f16_dev=*/d_m_mixed_f16,
-                                                      /*x_f16_ready=*/x_f16_ready,
-                                                      /*num_unique_dev=*/nullptr,
-                                                      /*gate_softcap=*/0.0f,
-                                                      /*up_softcap=*/0.0f,
-                                                      /*x_fp4_scratch_dev=*/d_x_fp4_scratch,
-                                                      /*x_fp4_ready=*/x_fp4_ready,
-                                                      /*inter_fp4_scratch_dev=*/d_inter_fp4_scratch,
-                                                      /*wave_total_pairs=*/mw.np,
-                                                      /*wave_has_small_cnt=*/has_small)) {
-                    return fail();
-                }
-            }
+            if (!launch_moe_wave(mw)) return false;
             if (mw.last_for_buf) {
-                if (!cuda_event_record(ev_comp[mw.stage_buf], stream_, err)) return fail();
+                if (!cuda_event_record(ev_comp[mw.stage_buf], stream_, err)) return false;
                 buf_comp_recorded[mw.stage_buf] = true;
                 // Immediately enqueue the next unqueued wave targeting this freed stage_buf!
-                for (size_t nj = wi + 1u; nj < miss_waves.size(); ++nj) {
+                for (size_t nj = std::max(wi + 1u, n_pref_waves); nj < miss_waves.size(); ++nj) {
                     if (!miss_waves[nj].h2d_enqueued && miss_waves[nj].stage_buf == mw.stage_buf) {
-                        if (!cuda_stream_wait_event(copy_stream_, ev_comp[mw.stage_buf], err)) return fail();
-                        if (!enqueue_gids_h2d(miss_waves[nj].gids.data(), miss_waves[nj].nu, mw.stage_buf)) return fail();
+                        if (!cuda_stream_wait_event(copy_stream_, ev_comp[mw.stage_buf], err)) return false;
+                        if (!enqueue_gids_h2d(miss_waves[nj].gids.data(), miss_waves[nj].nu, mw.stage_buf)) return false;
                         miss_waves[nj].h2d_enqueued = true;
                         break;
                     }
                 }
             }
-            out_zeroed = true;
-            if (pf_f32) {
-                x_q8_ready = true;
-            } else if (use_fp4_tc) {
-                x_fp4_ready = true;
-                if (has_small) x_f16_ready = true;
-            } else {
-                x_f16_ready = true;
-            }
+            return true;
+        };
+
+        for (size_t wi = 0u; wi < n_pref_waves; ++wi) {
+            if (!run_miss_wave(wi)) return fail();
+        }
+        for (const auto& rw : res_waves) {
+            if (!launch_moe_wave(rw)) return fail();
+        }
+        for (size_t wi = n_pref_waves; wi < miss_waves.size(); ++wi) {
+            if (!run_miss_wave(wi)) return fail();
         }
         // Make copy_stream_ wait for this layer's last compute on every used stage_buf before next layer prefetches!
         for (uint32_t b_idx = 0u; b_idx < n_stage_bufs; ++b_idx) {
@@ -2365,7 +2364,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
     if (count >= gpu_prefill_min && w_->pinned_experts.host_base() != nullptr && active_expert_slots_ >= 320u) {
         if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + count, err)) return false;
         const uint32_t max_mega_cap = read_prefill_max_batch_env();
-        const bool hybrid_cpu = (read_prefill_cpu_share_env() != 0.0f) && (cpu_pool_.num_threads() > 0u);
+        const float env_cpu_share = read_prefill_cpu_share_env();
+        const bool pinned_fp4_tc = !blas_.is_sm61() && w_->pinned_experts.is_pinned() && ops::prefill_fp4_tc_enabled();
         const uint32_t nt = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
         const uint32_t dwin = drafter_ ? drafter_->config().sliding_window : 0u;
         uint32_t off = 0;
@@ -2376,6 +2376,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                 return false;
             }
             const uint32_t rem = count - off;
+            const bool hybrid_cpu = (env_cpu_share != 0.0f) && (cpu_pool_.num_threads() > 0u) &&
+                                    !(env_cpu_share < 0.0f && pinned_fp4_tc && rem >= 1024u);
             const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
                 rem, active_expert_slots_, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
                 dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61());
@@ -2663,7 +2665,8 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
             ok = false;
         }
         const uint32_t max_mega_cap = read_prefill_max_batch_env();
-        const bool hybrid_cpu = (read_prefill_cpu_share_env() != 0.0f) && (cpu_pool_.num_threads() > 0u);
+        const float env_cpu_share = read_prefill_cpu_share_env();
+        const bool pinned_fp4_tc = !blas_.is_sm61() && w_->pinned_experts.is_pinned() && ops::prefill_fp4_tc_enabled();
         const uint32_t nt = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
         const uint32_t dwin = drafter_ ? drafter_->config().sliding_window : 0u;
         uint32_t off = 0;
@@ -2675,6 +2678,8 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
                 break;
             }
             const uint32_t rem = count - off;
+            const bool hybrid_cpu = (env_cpu_share != 0.0f) && (cpu_pool_.num_threads() > 0u) &&
+                                    !(env_cpu_share < 0.0f && pinned_fp4_tc && rem >= 1024u);
             const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
                 rem, active_expert_slots_, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
                 dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61());
