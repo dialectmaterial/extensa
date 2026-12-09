@@ -124,6 +124,57 @@ public:
                             float gate_softcap = 0.0f,
                             float up_softcap = 0.0f);
 
+    // Large-batch grouped layer misses for hybrid CPU+GPU prefill (arbitrary batch & cnt, e.g. B up to 16384):
+    // Lazily sizes dynamic quantization buffers (0 overhead during decode), pre-unpacks NVFP4 weight rows once
+    // across multi-token tiles, and writes deterministic FP32 partial outputs to `out_batch[batch, hidden_size]`.
+    void run_prefill_misses(const uint8_t* const* unique_slots,
+                            const uint32_t* unique_off,
+                            const uint32_t* unique_cnt,
+                            uint32_t num_unique,
+                            const uint32_t* pair_tok,
+                            const float* pair_w,
+                            uint32_t total_pairs,
+                            const float* x_batch,
+                            float* out_batch,
+                            uint32_t batch,
+                            uint32_t hidden_size,
+                            uint32_t inter_size,
+                            uint64_t gate_data_off,
+                            uint64_t gate_scale_off,
+                            uint64_t up_data_off,
+                            uint64_t up_scale_off,
+                            uint64_t down_data_off,
+                            uint64_t down_scale_off,
+                            uint64_t meta_off,
+                            CpuStageProfile* prof = nullptr,
+                            float gate_softcap = 0.0f,
+                            float up_softcap = 0.0f);
+
+    // Compact-bandwidth hybrid prefill variant: reads BF16 activations (already produced on GPU for router/shared)
+    // and writes FP16 partial outputs (halves PCIe D2H+H2D activation traffic and pinned host staging RAM!).
+    void run_prefill_misses_bf16_f16(const uint8_t* const* unique_slots,
+                                     const uint32_t* unique_off,
+                                     const uint32_t* unique_cnt,
+                                     uint32_t num_unique,
+                                     const uint32_t* pair_tok,
+                                     const float* pair_w,
+                                     uint32_t total_pairs,
+                                     const uint16_t* x_batch_bf16,
+                                     uint16_t* out_batch_f16,
+                                     uint32_t batch,
+                                     uint32_t hidden_size,
+                                     uint32_t inter_size,
+                                     uint64_t gate_data_off,
+                                     uint64_t gate_scale_off,
+                                     uint64_t up_data_off,
+                                     uint64_t up_scale_off,
+                                     uint64_t down_data_off,
+                                     uint64_t down_scale_off,
+                                     uint64_t meta_off,
+                                     CpuStageProfile* prof = nullptr,
+                                     float gate_softcap = 0.0f,
+                                     float up_softcap = 0.0f);
+
     uint32_t num_threads() const { return num_threads_; }
 
 private:
@@ -131,7 +182,9 @@ private:
         const uint8_t* const* host_slots{nullptr};
         const float* weights{nullptr};
         const float* x_batch_f32{nullptr};
+        const uint16_t* x_batch_bf16{nullptr};
         float* out_f32{nullptr};
+        uint16_t* out_f16{nullptr};
         const uint8_t* single_slot{nullptr};
         float* const* batch_out_ptrs{nullptr};
         const uint32_t* unique_off{nullptr};
@@ -196,6 +249,16 @@ private:
     std::vector<int8_t> inter_q8_odd_;
     std::vector<int32_t> inter_bias12_;
     std::vector<float> inter_scales_;
+
+    // Lazy large-batch buffers for run_prefill_misses (0 bytes allocated during decode)
+    std::vector<int8_t> pf_x_q8_even_;
+    std::vector<int8_t> pf_x_q8_odd_;
+    std::vector<int32_t> pf_x_bias12_;
+    std::vector<float> pf_x_scales_;
+    std::vector<int8_t> pf_inter_q8_even_;
+    std::vector<int8_t> pf_inter_q8_odd_;
+    std::vector<int32_t> pf_inter_bias12_;
+    std::vector<float> pf_inter_scales_;
 };
 
 }  // namespace extensa::ops

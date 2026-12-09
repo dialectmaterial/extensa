@@ -92,6 +92,8 @@ void compute_ple_row_ids(int32_t tok,
 
 struct PleCacheLayout {
     static constexpr uint32_t kDefaultMb = 8u;
+    static constexpr uint32_t kHighRamDefaultMb = 64u;
+    static constexpr uint64_t kHighRamThresholdBytes = 24ull << 30;  // 24 GiB
     static constexpr uint32_t kMinMb = 1u;
     static constexpr uint32_t kMaxMb = 256u;
 
@@ -139,6 +141,52 @@ inline bool should_pcie_split_decode_miss(uint32_t miss_cnt,
                                           bool has_target_slot) {
     return (min_cnt > 0u) && (miss_cnt >= min_cnt) && range_pinned && has_target_slot;
 }
+
+// Choose smart default PLE cache size (64 MiB when host RAM >= 24 GiB, else 8 MiB).
+uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes);
+
+struct PrefillMegaBatchPlan {
+    static constexpr uint32_t kHardMaxBatch = 16384u;
+    static constexpr uint32_t kDenseTile = 256u;
+    static constexpr uint32_t kStageHalf = 32u;
+    static constexpr uint32_t kMaxStageBufs = 6u;
+    static constexpr uint32_t kMaxWavePairs = 16384u;
+
+    uint32_t mega_batch{0u};       // Chosen batch size <= requested_batch (0 if VRAM pool too small)
+    uint32_t dense_tile{kDenseTile};
+    uint32_t n_stage_bufs{2u};
+    uint32_t n_borrow_slots{0u};
+    uint64_t borrow_bytes{0u};
+};
+
+// Dynamically size a prefill mega-batch (up to 16384 tokens) to available borrowable VRAM slots
+// while preserving resident expert cache headroom and keeping dense sub-tiles compact (T=256).
+PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
+                                                    uint32_t active_expert_slots,
+                                                    uint32_t cur_pos,
+                                                    uint32_t indexer_budget,
+                                                    uint32_t drafter_window,
+                                                    uint32_t drafter_num_taps,
+                                                    bool hybrid_cpu_enabled = false,
+                                                    uint32_t max_batch_cap = PrefillMegaBatchPlan::kHardMaxBatch);
+
+struct PrefillMoeSplit {
+    uint32_t cpu_experts{0u};
+    uint32_t gpu_experts{0u};
+    uint32_t cpu_pairs{0u};
+    uint32_t gpu_pairs{0u};
+};
+
+// Split active missed experts (sorted ascending by token count) between CPU pool and GPU streaming.
+// env_cpu_share < 0 enables balanced auto-tuning (calibrated to pinned vs pageable PCIe and FP4 TC speed);
+// env_cpu_share == 0 disables CPU offload; (0, 1] enforces an explicit fraction of missed experts on CPU.
+PrefillMoeSplit plan_prefill_moe_split(const uint32_t* sorted_miss_cnts,
+                                       uint32_t n_miss,
+                                       uint32_t batch,
+                                       uint32_t resident_pairs,
+                                       float env_cpu_share,
+                                       bool fp4_tc_active = false,
+                                       bool experts_pinned = true);
 
 class Qwen4Engine {
 public:
@@ -619,7 +667,11 @@ private:
 
     // Small pinned host buffers for fast async transfers
     void* h_pinned_block_{nullptr};
-    void* h_mega_pinned_{nullptr};  // Lazy 2 MiB pinned host block for layerwise GPU prefill
+    void* h_mega_pinned_{nullptr};  // Lazy pinned host block for layerwise GPU prefill (grows up to 16K mega-batch)
+    uint64_t h_mega_pinned_bytes_{0};
+    uint16_t* h_prefill_cpu_mixed_{nullptr};  // Lazy pinned [cap_toks, 2048] BF16 activations for hybrid CPU prefill MoE
+    uint16_t* h_prefill_cpu_out_{nullptr};    // Lazy pinned [cap_toks, 2048] FP16 partial outputs for hybrid CPU prefill MoE
+    uint32_t h_prefill_cpu_cap_toks_{0};
     int32_t* h_router_ids_{nullptr};
     float* h_router_weights_{nullptr};
     int32_t* h_argmax_id_{nullptr};

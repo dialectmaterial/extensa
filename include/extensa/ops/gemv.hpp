@@ -250,10 +250,24 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
                                      void* stream,
                                      std::string& err);
 
+// Returns true when Blackwell sm_100+/sm_120a native W4A4 FP4 Tensor Core prefill MoE is available & enabled
+// (default enabled on sm_100+, toggleable via EXTENSA_PREFILL_FP4_TC=1/0).
+bool prefill_fp4_tc_enabled();
+
+// Scratch bytes required for quantized NVFP4 activations of shape [n_rows, cols] (data + UE4M3 scales + FP32 row scales).
+inline uint64_t nvfp4_act_scratch_bytes(uint32_t n_rows, uint32_t cols) {
+    const uint64_t data_b = (static_cast<uint64_t>(n_rows) * (cols >> 1) + 255ull) & ~255ull;
+    const uint64_t sc_b = (static_cast<uint64_t>(n_rows) * (cols >> 4) + 255ull) & ~255ull;
+    const uint64_t rsc_b = (static_cast<uint64_t>(n_rows) * sizeof(float) + 255ull) & ~255ull;
+    return data_b + sc_b + rsc_b;
+}
+
 // Grouped batched NVFP4 routed experts for B <= 32 tokens (prefill & DFlash2 verification):
 // Reads each unique hit expert's weights ONCE across up to 8 routed tokens!
 // When x_f16_dev != nullptr, uses zero-barrier direct-FP16 TC kernels (~275+ GB/s, 87% GDDR7 roof!).
 // If x_f16_ready is true, skips converting x_dev -> x_f16_dev (reusing shared_expert_fused's x_f16!).
+// When x_fp4_scratch_dev & inter_fp4_scratch_dev are supplied on Blackwell sm_120a with batch >= 1024
+// (or force_fp4_tc = true), high-multiplicity experts (cnt >= 32) run on native mma.m16n8k64 NVFP4 Tensor Cores!
 bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  const uint32_t* unique_off_dev,
                                  const uint32_t* unique_cnt_dev,
@@ -280,6 +294,12 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  bool x_f16_ready = false,
                                  const uint32_t* num_unique_dev = nullptr,
                                  float gate_softcap = 0.0f,
-                                 float up_softcap = 0.0f);
+                                 float up_softcap = 0.0f,
+                                 uint8_t* x_fp4_scratch_dev = nullptr,
+                                 bool x_fp4_ready = false,
+                                 uint8_t* inter_fp4_scratch_dev = nullptr,
+                                 uint32_t wave_total_pairs = 0u,
+                                 bool wave_has_small_cnt = true,
+                                 bool force_fp4_tc = false);
 
 }  // namespace extensa::ops

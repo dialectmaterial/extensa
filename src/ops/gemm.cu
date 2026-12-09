@@ -497,4 +497,32 @@ bool BlasContext::gemm_bf16_raw(const uint16_t* w_bf16_dev,
     return true;
 }
 
+bool BlasContext::gemm_bf16_raw_to_bf16(const uint16_t* w_bf16_dev,
+                                        const uint16_t* x_bf16_dev,
+                                        uint16_t* y_bf16_dev,
+                                        uint32_t batch,
+                                        uint32_t rows,
+                                        uint32_t cols,
+                                        void* stream,
+                                        std::string& err) {
+    (void) stream;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const cublasStatus_t st = cublasGemmEx(
+        static_cast<cublasHandle_t>(handle_),
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        static_cast<int>(rows), static_cast<int>(batch), static_cast<int>(cols),
+        &alpha,
+        w_bf16_dev, CUDA_R_16BF, static_cast<int>(cols),
+        x_bf16_dev, CUDA_R_16BF, static_cast<int>(cols),
+        &beta,
+        y_bf16_dev, CUDA_R_16BF, static_cast<int>(rows),
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        err = "cublasGemmEx(bf16_raw_to_bf16) failed: status " + std::to_string(static_cast<int>(st));
+        return false;
+    }
+    return true;
+}
+
 }  // namespace extensa::ops

@@ -19,6 +19,7 @@ bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev,
                                 uint32_t batch = 1);
 
 // Per-stream RMSNorm (batched across `batch` tokens): xn[b, c, d] = RMSNorm(R[b, c], eps) * gamma[c, d].
+// If out_bf16_dev != nullptr, simultaneously emits BF16 copy in-register (eliminates separate F32->BF16 pass!).
 bool rmsnorm_per_stream(const float* in_dev,
                         const float* gamma_dev,
                         float* out_dev,
@@ -27,10 +28,19 @@ bool rmsnorm_per_stream(const float* in_dev,
                         float eps,
                         void* stream,
                         std::string& err,
-                        uint32_t batch = 1);
+                        uint32_t batch = 1,
+                        uint16_t* out_bf16_dev = nullptr);
 
 // Hyper-connection post-down SiLU: lo[i] = silu(lo[i] / hc).
 bool gr_down_silu(float* lo_dev, uint32_t hc_lr, uint32_t hc, void* stream, std::string& err);
+
+// Fused HC post-down SiLU + BF16 conversion: out_bf16[i] = bf16(silu(lo[i] / hc)).
+bool gr_down_silu_to_bf16(const float* lo_dev,
+                          uint16_t* out_bf16_dev,
+                          uint32_t count,
+                          uint32_t hc,
+                          void* stream,
+                          std::string& err);
 
 // Hyper-connection gated mix (batched): mixed[b, d] = (1/hc) * sum_c xn[b, c, d] * sigmoid(gate[b, c, d]).
 bool gr_pre_gated_mix(const float* xn_dev,
@@ -41,6 +51,16 @@ bool gr_pre_gated_mix(const float* xn_dev,
                       void* stream,
                       std::string& err,
                       uint32_t batch = 1);
+
+// Vectorized HC gated mix reading BF16 gate (halves hc.up output + mix input GDDR7 bandwidth!).
+bool gr_pre_gated_mix_bf16_gate(const float* xn_dev,
+                                const uint16_t* gate_bf16_dev,
+                                float* mixed_dev,
+                                uint32_t hidden,
+                                uint32_t hc,
+                                void* stream,
+                                std::string& err,
+                                uint32_t batch = 1);
 
 // Hyper-connection residual write (batched): R[b, c, d] += block_out[b, d] * (2 * sigmoid(inject[b, c] / hc)).
 bool gr_post_residual(float* R_dev,
@@ -55,6 +75,7 @@ bool gr_post_residual(float* R_dev,
 // Fused residual write + next per-stream RMSNorm (eliminates 79 launches & redundant R reads!):
 //   R[b, c, d] += block_out[b, d] * (2 * sigmoid(inject[b, c] / hc))
 //   xn[b, c, d] = RMSNorm(R[b, c], eps) * next_gamma[c, d]
+// If xn_bf16_out_dev != nullptr, simultaneously emits BF16 copy in-register!
 bool gr_post_residual_rmsnorm(float* R_dev,
                               const float* block_out_dev,
                               const float* inject_dev,
@@ -65,7 +86,8 @@ bool gr_post_residual_rmsnorm(float* R_dev,
                               float eps,
                               void* stream,
                               std::string& err,
-                              uint32_t batch = 1);
+                              uint32_t batch = 1,
+                              uint16_t* xn_bf16_out_dev = nullptr);
 
 // Dequantize 2048 FP8-E4M3 bytes * weight_scale -> FP32 [2048].
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev,
@@ -619,7 +641,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                QsaKvView kv = {},
                                uint32_t branch_split = 0u,
                                int32_t rope_delta = 0,
-                               const int32_t* mrope_pos_3d_all_dev = nullptr);
+                               const int32_t* mrope_pos_3d_all_dev = nullptr,
+                               bool scores_full_batch = false);
 
 // Batched exact causal GQA decode over INT8 KV cache + fused sigmoid output gate across `batch` tokens.
 // Supports both dense (selected_cells_batch == nullptr or seq_len <= budget) and sparse (seq_len > budget)!
@@ -685,7 +708,7 @@ bool add_gated_shared(float* routed_out_dev,
                       const float* cpu_out_dev = nullptr,
                       bool has_gpu_hits = true);
 
-// Batched combine GPU hits + CPU misses + gated shared expert across `batch <= 32` tokens in ONE launch!
+// Batched combine GPU hits + CPU misses + gated shared expert across `batch` tokens in ONE launch!
 bool add_gated_shared_batch(float* routed_out_dev,
                             const float* shared_out_dev,
                             const float* shared_gate_scalars_dev,
@@ -696,6 +719,18 @@ bool add_gated_shared_batch(float* routed_out_dev,
                             uint32_t batch,
                             void* stream,
                             std::string& err);
+
+// Batched combine GPU hits + FP16 CPU misses + gated shared expert (halves hybrid CPU->GPU PCIe traffic!).
+bool add_gated_shared_batch_f16_cpu(float* routed_out_dev,
+                                    const float* shared_out_dev,
+                                    const float* shared_gate_scalars_dev,
+                                    const uint16_t* cpu_out_f16_dev,
+                                    uint32_t has_gpu_mask,
+                                    uint32_t has_cpu_mask,
+                                    uint32_t hidden,
+                                    uint32_t batch,
+                                    void* stream,
+                                    std::string& err);
 
 // Fast GPU argmax over vocab logits -> single int32_t token ID on device.
 bool argmax_f32(const float* logits_dev, uint32_t n, int32_t* out_idx_dev, void* stream, std::string& err);

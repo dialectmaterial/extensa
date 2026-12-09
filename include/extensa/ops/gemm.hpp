@@ -86,6 +86,14 @@ public:
                        uint32_t cols,
                        void* stream,
                        std::string& err);
+    bool gemm_bf16_raw_to_bf16(const uint16_t* w_bf16_dev,
+                               const uint16_t* x_bf16_dev,
+                               uint16_t* y_bf16_dev,
+                               uint32_t batch,
+                               uint32_t rows,
+                               uint32_t cols,
+                               void* stream,
+                               std::string& err);
 
 private:
     void* handle_{nullptr};
