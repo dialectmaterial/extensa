@@ -37,68 +37,68 @@
   <line x1="84" y1="176" x2="996" y2="176" stroke="#3b3d52" stroke-width="1.2"/>
 
   <!-- Huge Mobile-First Hero -->
-  <text x="80" y="294" class="sans" font-size="108" font-weight="700" fill="#a6e3a1" letter-spacing="-4.5">112–128</text>
+  <text x="80" y="294" class="sans" font-size="108" font-weight="700" fill="#a6e3a1" letter-spacing="-4.5">133–166</text>
   <text x="86" y="348" class="sans" font-size="34" font-weight="300" fill="#cdd6f4" letter-spacing="-0.6">tok/s everyday interactive chat · <tspan fill="#94e2d5" font-weight="600">213 peak</tspan></text>
-  <text x="86" y="384" class="mono sub">8–10× faster than llama.cpp on the exact same 8 GB laptop GPU</text>
+  <text x="86" y="384" class="mono sub">10–13× faster than llama.cpp on the exact same 8 GB laptop GPU</text>
 
   <!-- Decode Comparison Bars -->
   <g transform="translate(0, 434)">
     <text x="84" y="0" class="mono lbl-dim">LLAMA.CPP (Q4_K_XL · 4-BIT)</text>
     <text x="996" y="0" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#9197b1">10–15 tok/s</text>
     <rect x="84" y="14" width="912" height="20" fill="#313244"/>
-    <rect x="84" y="14" width="48.6" height="20" fill="#585b70"/>
+    <rect x="84" y="14" width="49.6" height="20" fill="#585b70"/>
     <text x="84" y="58" class="mono sub">full 4-bit · CPU MoE offload</text>
   </g>
   <g transform="translate(0, 542)">
     <text x="84" y="0" class="mono lbl-dim">LLAMA.CPP (IQ2_XXS · 2-BIT)</text>
     <text x="996" y="0" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#bac2de">44–51 tok/s</text>
     <rect x="84" y="14" width="912" height="20" fill="#313244"/>
-    <rect x="84" y="14" width="192.5" height="20" fill="#6c7086"/>
+    <rect x="84" y="14" width="188.3" height="20" fill="#6c7086"/>
     <text x="84" y="58" class="mono sub">2-bit compressed · short context</text>
   </g>
   <g transform="translate(0, 650)">
     <text x="84" y="0" class="mono lbl">EXTENSA · 8K LONG CONTEXT</text>
-    <text x="996" y="0" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#89b4fa">98–113 tok/s</text>
+    <text x="996" y="0" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#89b4fa">100–120 tok/s</text>
     <rect x="84" y="14" width="912" height="20" fill="#313244"/>
-    <rect x="84" y="14" width="440.6" height="20" fill="#89b4fa"/>
-    <text x="84" y="58" class="mono sub">8,192-token prompt · 108.7 tok/s code</text>
+    <rect x="84" y="14" width="456.0" height="20" fill="#89b4fa"/>
+    <text x="84" y="58" class="mono sub">8K prompt · 111–120 tok/s greedy · 128K ctx</text>
   </g>
   <g transform="translate(0, 758)">
     <text x="84" y="0" class="mono lbl-hi">EXTENSA · INTERACTIVE CHAT</text>
-    <text x="996" y="0" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#a6e3a1">112–128 tok/s</text>
+    <text x="996" y="0" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#a6e3a1">133–166 tok/s</text>
     <rect x="84" y="14" width="912" height="20" fill="#313244"/>
-    <rect x="84" y="14" width="507.9" height="20" fill="#a6e3a1"/>
-    <text x="84" y="58" class="mono sub">T=0.7 · Leviathan-Chen DFlash2 · 128K ctx</text>
+    <rect x="84" y="14" width="594.8" height="20" fill="#a6e3a1"/>
+    <text x="84" y="58" class="mono sub">T=0.7 · Block-Verify DFlash2 · INT4/INT8 KV</text>
   </g>
   <g transform="translate(0, 866)">
     <text x="84" y="0" class="mono lbl">EXTENSA · CODE / JSON PEAK</text>
-    <text x="996" y="0" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#94e2d5">147–213 tok/s</text>
+    <text x="996" y="0" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#94e2d5">149–213 tok/s</text>
     <rect x="84" y="14" width="912" height="20" fill="#313244"/>
-    <rect x="84" y="14" width="863.4" height="20" fill="#94e2d5"/>
-    <text x="84" y="58" class="mono sub">greedy structured / Python / GSM8K</text>
+    <rect x="84" y="14" width="844.6" height="20" fill="#94e2d5"/>
+    <text x="84" y="58" class="mono sub">greedy code / structured JSON / GSM8K</text>
   </g>
 
   <!-- 3-Pillar Bottom Strip (Prefill · Context · Fidelity) -->
   <line x1="84" y1="984" x2="996" y2="984" stroke="#3b3d52" stroke-width="1.2"/>
   <g transform="translate(84, 1030)">
-    <text x="0" y="0" class="mono stat-k">PREFILL (50×+)</text>
-    <text x="0" y="54" class="sans stat-v">1,845 <tspan font-size="20" font-weight="300" fill="#89b4fa">tok/s</tspan></text>
-    <text x="0" y="84" class="mono sub">8K in 4.44s · 15K @ 1,706</text>
+    <text x="0" y="0" class="mono stat-k">COLD PREFILL (100×+)</text>
+    <text x="0" y="54" class="sans stat-v">3,388 <tspan font-size="20" font-weight="300" fill="#89b4fa">tok/s</tspan></text>
+    <text x="0" y="84" class="mono sub">8K in 2.29s · 52K disk cache</text>
 
     <line x1="306" y1="-16" x2="306" y2="96" stroke="#3b3d52" stroke-width="1.2"/>
     <text x="332" y="0" class="mono stat-k">CONTEXT WINDOW</text>
     <text x="332" y="54" class="sans stat-v">128K <tspan font-size="20" font-weight="300" fill="#89b4fa">tokens</tspan></text>
-    <text x="332" y="84" class="mono sub">elastic INT8 KV · 3.65ms idx</text>
+    <text x="332" y="84" class="mono sub">elastic INT4/8 KV · 90ms warm</text>
 
     <line x1="636" y1="-16" x2="636" y2="96" stroke="#3b3d52" stroke-width="1.2"/>
     <text x="662" y="0" class="mono stat-kg">MODEL FIDELITY</text>
-    <text x="662" y="54" class="sans stat-vg">0.019 <tspan font-size="20" font-weight="300" fill="#cdd6f4">KLD</tspan></text>
-    <text x="662" y="84" class="mono sub">p50 0.0009 · 100% top-5</text>
+    <text x="662" y="54" class="sans stat-vg">0.018 <tspan font-size="20" font-weight="300" fill="#cdd6f4">KLD</tspan></text>
+    <text x="662" y="84" class="mono sub">p50 0.0016 · 100% top-5</text>
   </g>
 
   <!-- Bottom Restraint Callout Card -->
   <rect x="84" y="1164" width="912" height="104" fill="#242436" stroke="#3b3d52" stroke-width="1.2"/>
   <rect x="84" y="1164" width="4" height="104" fill="#a6e3a1"/>
   <text x="114" y="1206" class="mono lbl-hi">RAW HF SAFETENSORS  ·  ZERO PYTHON  ·  0 MiB IDLE-SLEEP</text>
-  <text x="114" y="1242" class="mono sub">C++20 + Blackwell CUDA · scales 8–128 GB GPU · 33/33 parity tests PASS</text>
+  <text x="114" y="1242" class="mono sub">C++20 + CUDA (sm_61→120a) · Linux + Windows · 99/99 parity tests PASS</text>
 </svg>

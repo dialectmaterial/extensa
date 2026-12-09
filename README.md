@@ -1,19 +1,19 @@
 # Extensa
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![GPU](https://img.shields.io/badge/Blackwell-sm__120a%20%C2%B7%208%20GB%20VRAM-76b900)](configure.py)
+[![GPU](https://img.shields.io/badge/CUDA-sm__61%20%E2%86%92%20sm__120a%20%C2%B7%208%20GB%20VRAM-76b900)](configure.py)
 [![Stack](https://img.shields.io/badge/C%2B%2B20%20%2B%20CUDA-Zero%20Python%20Runtime-f7a41d)](configure.py)
 [![Model](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20NVFP4%20%2B%20DFlash2-8b5cf6)](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
 
-### Run a 35B frontier model (36 GB of weights) at 112-128 tok/s on an 8 GB laptop GPU, with up to 128K context.
+### Run a 35B frontier model (36 GB of weights) at 133–166 tok/s decode and 3,388 tok/s cold prefill on an 8 GB laptop GPU, with up to 128K context.
 
 [`Qwen4-35B-A3B`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) is over **4× larger** than the 8 GB of VRAM on a laptop RTX 5060: 16.9 GiB of MoE experts (even in NVFP4) plus a 19.1 GiB embedding table. Most inference engines either refuse to load it or crawl at around 10 tok/s while waiting on the CPU.
 
-**Extensa** is a C++20 and CUDA inference engine built from scratch for everyday 8 GB+ consumer GPUs, with no Python runtime and no weight conversion. Named after Descartes' *res extensa*, it coordinates your GPU, system RAM, CPU cores, and NVMe SSD as a single pipeline to run raw Hugging Face safetensors at interactive speed, complete with an OpenAI-compatible server, tool calling, structured JSON output, and automatic idle sleep.
+**Extensa** is a C++20 and CUDA inference engine built from scratch for everyday 8 GB+ consumer GPUs (from Pascal GTX 10-series `sm_61` through Blackwell RTX 50-series `sm_120a`), with no Python runtime and no weight conversion. Named after Descartes' *res extensa*, it coordinates your GPU, system RAM, CPU cores, and NVMe SSD as a single pipeline to run raw Hugging Face safetensors at interactive speed, complete with an OpenAI + Anthropic-compatible server, tool calling, structured JSON output, persistent NVMe prefix caching, and automatic idle sleep.
 
-| **112-128 tok/s chat** | **1,845 tok/s prefill** | **128K+ context** | **0.019 KLD fidelity** |
+| **133–166 tok/s chat** | **3,388 tok/s cold prefill** | **128K+ context** | **0.018 KLD fidelity** |
 | :---: | :---: | :---: | :---: |
-| Everyday chat at `T=0.7` (up to 213 tok/s on code and JSON) | Over 50× faster prompt processing than `llama.cpp` on the same GPU | Demand-paged KV cache with shared prefix reuse across chats | Nearly identical to raw BF16 weights (`0.0009` median KLD), `0 MiB` VRAM when idle |
+| Everyday chat at `T=0.7` (up to 213 tok/s on code and JSON; 100–120 tok/s at 8K) | 8K cold prompt in `2.29–2.55s` (`100×+` vs `llama.cpp`; **52K tok/s** warm NVMe cache) | Demand-paged INT4/INT8 KV cache with persistent NVMe prefix reuse across restarts | Tighter than raw FP8 (`0.0016` median KLD, `100%` top-5), `0 MiB` VRAM when idle |
 
 ![extensa Qwen4-35B-A3B RTX 5060 Laptop 8 GB Benchmarks](assets/benchmark-5060.png)
 
@@ -24,38 +24,38 @@
 Most high-speed LLM engines assume a 24–128 GB datacenter card. Extensa is engineered to live smoothly on the laptop or desktop you actually work on every day:
 
 - **Zero Python runtime, zero repacking:** Builds with `ninja` into a single native C++20/CUDA binary (`build/extensa`) that reads raw Hugging Face `safetensors` shards directly on startup (with an optional `--portable` x86_64 AVX2 build and zero Vulkan SDK build dependency for opt-in iGPU offload).
-- **8–10× faster than `llama.cpp` on the same 8 GB GPU:** Delivers **112–128 tok/s** in real interactive `T=0.7` chat (and **147–213 tok/s** on GSM8K/code/JSON) at **128K context** on an 8 GB RTX 5060 Laptop (`3,184 / 10,240` hot experts in VRAM) — **8–10× faster** than full-quality `llama.cpp` (`10–15 tok/s`), **2×+ faster** than even 2-bit `UD-IQ2_XXS` (`44–51 tok/s`), and **50×+ faster** on prompt prefill (`1,706–1,845` vs `~30 tok/s`). Auto-scales automatically to 16–128 GB Blackwell GPUs (bulk-loading all `10,240` experts into VRAM on 24 GB+ cards with zero CPU misses!).
+- **10–13× faster than `llama.cpp` on the same 8 GB GPU:** Delivers **133–166 tok/s** in real interactive `T=0.7` chat (and **149–213 tok/s** on greedy code/JSON, **100–120 tok/s** at 8K context) at **128K context** on an 8 GB RTX 5060 Laptop — **10–13× faster** than full-quality `llama.cpp` (`10–15 tok/s`), **3× faster** than 2-bit `UD-IQ2_XXS` (`44–51 tok/s`), and **100×+ faster** on cold 8K prompt prefill (**`3,032–3,388 tok/s`**, `2.29–2.55s` vs `~30 tok/s`). Auto-scales across Pascal (`sm_61` GTX 1080/1070 via native `__dp4a` — see [SM61_DP4A_REPORT.md](docs/SM61_DP4A_REPORT.md)), Ampere/Ada (`sm_86`/`sm_89`), and 8–128 GB Blackwell GPUs (bulk-loading all `10,240` experts into VRAM on 24 GB+ cards with zero CPU misses!).
 - **Gives 100% of your GPU back when idle:** Pass `--idle-sleep 300` and Extensa tears down its CUDA context (`0 MiB` VRAM via `cudaDeviceReset()`) and releases host expert RAM while `/health` stays responsive (`"sleeping": true`), transparently reloading on the next request via sequential shard streaming with per-shard page-cache eviction (zero swap storm on 32 GB laptops).
-- **Elastic 128K+ context & Radix Prefix Cache:** Demand-paged INT8/INT4 KV pages borrow tail VRAM slots only as your conversation grows, spill cold pages to pinned host RAM backed by a compact VRAM-resident pooled QSA indexer, and deduplicate multi-turn / system-prompt KV pages across branching chats in an SGLang-style **Radix Prefix Cache** (`1.5 GiB` unique RAM cap, with optional NVMe-backed disk persistence via `--prefix-cache-disk-mib` so `>= 2,048`-token system prompts and chats survive `--idle-sleep` and restarts).
+- **Elastic 128K+ context & Persistent NVMe Radix Prefix Cache:** Demand-paged INT4/INT8 KV pages (`--kv-mode int4` uses only 4 tail expert slots per 1K page) borrow VRAM slots only as your conversation grows, spill cold pages to pinned host RAM backed by a compact VRAM-resident pooled FP8-TC QSA indexer, and deduplicate multi-turn / system-prompt KV pages across branching chats in an SGLang-style **Radix Prefix Cache** (`1.5 GiB` unique RAM cap, with NVMe disk persistence via `--prefix-cache-disk-mib` restoring 8K prefixes in **`90 ms` = `52,248 tok/s`** across `--idle-sleep` and server restarts).
 - **Drop-in OpenAI + Anthropic-compatible server + Streaming Tool Calling & Structured JSON Outputs:** Streaming SSE `/v1/chat/completions` and Anthropic Messages API `/v1/messages`, `<think>` reasoning separation, `reasoning_effort` / Anthropic `thinking` + `output_config.effort`, `developer` role, incremental streaming tool calls (`tools` / `tool_calls` / `tool_use` with schema-aware typing, token-level forced `tool_choice`, and `parallel_tool_calls: false` / `disable_parallel_tool_use`), exact SSE `stop` / `stop_sequences` filtering, OpenAI `response_format` (`json_object` & `json_schema`) with **0.00 ms grammar-forced speculation** (keeping `<think>` unconstrained), `Transfer-Encoding: chunked` + `Expect: 100-continue` + mid-prefill/decode client disconnect cancellation, live `/metrics` JSON telemetry, and constant-time `Authorization: Bearer` / `x-api-key` auth (`--api-key-file`).
 
 ---
 
 ## Benchmarks (RTX 5060 Laptop · 8 GB VRAM)
 
-Measured on an **NVIDIA GeForce RTX 5060 Laptop GPU** (`sm_120a`, 7.62 GiB usable VRAM, 315.5 GB/s GDDR7) + **Intel Core Ultra 7 255H** (6P+8E AVX-VNNI, 32 GB DDR5) + NVMe SSD, running [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (**`--ctx 131072`**; `3,184 / 10,240` expert slots in VRAM after Stage 4–6 VRAM reclamation):
+Measured on an **NVIDIA GeForce RTX 5060 Laptop GPU** (`sm_120a`, 115W, 7.62 GiB usable VRAM, 384 GB/s GDDR7) + **Intel Core Ultra 7 255H** (6P+8E AVX-VNNI, 32 GB DDR5) + NVMe SSD, running [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (**`--ctx 131072 --kv-mode int4`**; raw Hugging Face safetensors, zero conversion):
 
-| Engine | Hardware | VRAM | Everyday Decode (`c=1`) | Prefill | Notes |
+| Engine | Hardware | VRAM | Everyday Decode (`c=1`) | Cold 8K Prefill | Notes |
 |---|---|---:|---:|---:|---|
-| **Extensa (NVFP4 + Q6_32 + DFlash2)** | **RTX 5060 Laptop** | **8 GB** | **112–128 tok/s** interactive<br>(`147–213` GSM8K/code/JSON) | **1,706 – 1,845 tok/s** (8K–15.6K) | **`0.019` KLD** (`0.0009` p50) · **128K ctx** · `58/58` tests pass |
+| **Extensa (NVFP4 + Q6_32 + FP8/FP4-TC + DFlash2)** | **RTX 5060 Laptop** | **8 GB** | **133–166 tok/s** interactive<br>(`100–120` @ 8K · `149–213` code/JSON) | **3,032 – 3,388 tok/s**<br>(`2.29–2.55s` cold · `52K` disk cache) | **`0.018` KLD** (`0.0016` p50) · **128K ctx** · raw safetensors · `99/99` tests pass |
 | `llama.cpp` (`UD-IQ2_XXS` 2-bit) | RTX 5060 Laptop | 8 GB | 44–51 tok/s | ~100–200 tok/s | Heavy 2-bit quantization loss, short context |
 | `llama.cpp` (`Q4_K_XL` 4-bit hybrid) | RTX 5060 / 5060 Ti | 8–16 GB | 10–15 tok/s | 25–35 tok/s | Full 4-bit quality, bottlenecked by CPU MoE offload |
 | `vLLM` / `SGLang` | Datacenter / 24 GB+ | 24–80 GB | 50–160 tok/s | fast | Multi-user serving engines; cannot load on 8–16 GB GPUs |
 
-> **Honest everyday numbers & verified fidelity:** Measured live at `--ctx 131072` on an 8 GB RTX 5060 Laptop: real interactive `T=0.7` chat runs **112–128 tok/s** (`112.3` technical prose, `125.3` C++20, `128.3` chat, `147.3` GSM8K) via exact Leviathan-Chen & Sun et al. Block Verification, 8,192-token long-context decode runs **98–113 tok/s** (`108.7` code; `+11.1%` cold-start boost via prompt-seeded warm-start), verbatim code edits hit **198.8 tok/s** via `V=16` Suffix Automaton matching, and greedy code/JSON peaks at **205–213 tok/s** — with **1,706–1,845 tok/s** prefill (`+24.8%` on 51.6K spilled-KV prefill via VRAM pooled QSA indexing), **`0.019` mean / `0.0009` median KL-divergence** vs raw unquantized BF16 dense (`100%` reference top-1 in top-5 over 322 mixed code/prose/JSON tokens), `58/58` unit & GPU/Vulkan parity tests passing, and **0 MiB** VRAM when idle-sleeping.
+> **Honest everyday numbers & verified fidelity:** Measured live at `--ctx 131072 --kv-mode int4` on an 8 GB RTX 5060 Laptop: interactive `T=0.7` chat runs **133–166 tok/s** (`153.7–166.4` cool, `132.8–143.5` thermal-steady) via inclusive Sun et al. Block Verification + dynamic verify windows, 8K long-context decode runs **100–120 tok/s** (`111–120` greedy, up to `130 tok/s` CLI), verbatim code edits hit **198.8 tok/s** via `V=16` Suffix Automaton matching, and greedy code/JSON peaks at **181–213 tok/s**. Cold 8K prefill runs **`3,032–3,388 tok/s`** (`2.29–2.55s`, **55.4 TFLOPS** `N=128/K=128` W4A4 NVFP4 MoE + `cublasLt` FP8-E4M3 dense + 2Q sparse QSA FP8-TC), while repeat prefixes restore from the persistent NVMe Radix Prefix Cache in **`90 ms` (`52,248 tok/s`)**. Fidelity vs raw unquantized `BF16 + INT8_KV` is **`0.018` mean / `0.0016` median KL-divergence** (`100%` reference top-1 in top-5 on dense `1024+128`, **`0.0155`** mean / **`97.7%` top-1** on 3K sparse QSA prefill), with `99/99` unit & GPU/Vulkan parity tests passing and **0 MiB** VRAM when idle-sleeping. On Pascal **GTX 1080 8 GB (`sm_61`)**, Extensa's native `__dp4a` backend delivers **~75 tok/s** decode (`46 tok/s` @ 16K context) — see [SM61_DP4A_REPORT.md](docs/SM61_DP4A_REPORT.md).
 
 ---
 
 ## Quickstart
 
 ### Requirements
-- **Linux x86_64** or **Windows 10/11 x64 (native MSVC + Ninja + IOCP)** with an **NVIDIA Blackwell GPU** (`sm_120a`: RTX 5060 / 5070 / 5080 / 5090 / PRO 5000, ≥ 8 GB VRAM — primary tested target) or **experimental RTX 30xx/40xx** (`sm_86` / `sm_89`, auto-detected by `configure.py` with bit-exact SWAR FP4/FP8 unpacking)
-- **x86_64 CPU** with `AVX2` + `FMA` + `F16C` (AMD Ryzen & Intel Haswell+; `AVX-VNNI` auto-detected when available; 32 GB+ system RAM recommended for 8–16 GB GPUs)
-- **Build tools (Linux):** CUDA Toolkit 13.0+ (12.x+ for `sm_86`/`sm_89`), `g++` (C++20), `ninja`, `liburing`, `libpcre2`, and `python3` (only to generate `build.ninja`)
+- **Linux x86_64** or **Windows 10/11 x64 (native MSVC + Ninja + IOCP)** with an **NVIDIA GPU** from **Blackwell (`sm_120a`: RTX 5060–5090 / PRO 5000, primary target)**, **Ada/Ampere (`sm_89`/`sm_86`: RTX 40xx/30xx)**, or **Pascal (`sm_61`: GTX 1080/1070 via native `__dp4a`, CUDA 12.x)** — auto-detected by `configure.py` (≥ 8 GB VRAM)
+- **x86_64 CPU** with `AVX2` + `FMA` + `F16C` (AMD Ryzen & Intel Haswell+; `AVX-VNNI` auto-detected when available, zero-Port-5 interleaved non-VNNI AVX2 path on older CPUs; 32 GB+ system RAM recommended for 8–16 GB GPUs, or `--expert-store mmap` on 16 GB hosts)
+- **Build tools (Linux):** CUDA Toolkit 13.0+ for Blackwell (12.x for `sm_61`/`sm_86`/`sm_89`), `g++` (C++20), `ninja`, `liburing`, `libpcre2`, and `python3` (only to generate `build.ninja`)
   - **Arch / Omarchy:** `sudo pacman -S ninja liburing pcre2`
   - **Ubuntu / Debian:** `sudo apt install ninja-build liburing-dev libpcre2-dev`
   - **Fedora:** `sudo dnf install ninja-build liburing-devel pcre2-devel`
-- **Build tools (Windows):** Visual Studio 2022/2026 (`cl.exe` x64, no MSYS/MinGW required), CUDA Toolkit 12.x/13.0+, `ninja`, `python3`, and `pcre2` (via `vcpkg install pcre2:x64-windows`)
+- **Build tools (Windows):** Visual Studio 2022/2026 (`cl.exe` x64, works in PowerShell, Developer Prompt, or MSYS2/UCRT64), CUDA Toolkit 12.x/13.0+, `ninja`, `python3`, and `pcre2` (via `vcpkg install pcre2:x64-windows-static` or `pcre2:x64-windows`; CI-verified across `dynamic-md`, `static-mt`, and `pascal-sm61`)
 - **Model weights (~46 GB NVMe total):**
   - Target (`~44 GB`): [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
   - Drafter (`~2 GB`, optional, strongly recommended): [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
@@ -120,7 +120,7 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 # Inspect model shards, VRAM budget, and expert slot allocation
 ./build/extensa inspect ~/.local/share/models/qwen4-35b-a3b-nvfp4 --ctx 16384
 
-# Run unit & GPU/Vulkan kernel parity tests (58/58)
+# Run unit & GPU/Vulkan kernel parity tests (99/99)
 ./build/extensa-test
 ```
 
@@ -139,12 +139,12 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
    - Pairs DFlash2 with **Dual-Branch Tree Speculation** (`EXTENSA_TREE_SPEC`, verifying primary + runner-up/SAM Branch B in the same batched pass with automatic Branch-B KV compaction), a zero-VRAM **O(1) Online Suffix Automaton (SAM)** over up to 256K tokens widening the verify window to `V=16` on verbatim matches (`198.8 tok/s` on code edits), and a compiled **JSON / JSON-Schema Pushdown Automaton** that injects deterministic schema tokens at `0.00 ms` draft cost while keeping `<think>...</think>` reasoning unconstrained.
 4. **ReplaySSM Immutable FP32 Gated DeltaNet & Immutable Conv/PLE Replay**
    - Verifies all 30 GDN layers in registers via 4-CTA/head kernels against immutable FP32 state, conv buffers, and PLE ring history up to `V=16`, committing only the accepted prefix (`0.00e+00` FP32 parity) — eliminating verification snapshot buffers and redundant D2D copies.
-5. **Dual-Bus Hybrid MoE (CUDA + AVX-VNNI + Opt-In Vulkan iGPU) & 1,845 tok/s Streaming Prefill**
-   - **Decode:** 40 KB device `expert_to_slot` mirror + 1-CTA `moe_plan_route_batch` launches indirect Blackwell FP16 Tensor Core grouped NVFP4 GPU hits immediately behind `shared_expert` (zero host sync), overlapped concurrently with a sysfs P+E topology-aware (excluding LP-E) **AVX-VNNI / 8-group AVX2** CPU miss tier on 2 MiB THP memory (`64 B` cache-line padded atomics, single-barrier fused `x_quant` + Gate/Up/SiLU + Down). Optionally split misses onto an integrated GPU via zero-copy **Vulkan (`EXTENSA_IGPU=1`)** sharing the same DDR5 pages (`VK_EXT_external_memory_host` + `VK_KHR_buffer_device_address`, runtime `dlopen` of `libvulkan.so.1`).
-   - **Prefill:** For prompts `≥ 96` tokens, borrows tail expert slots to run a **6-buffer cross-layer overlapped PCIe pipeline** (`21.7 GB/s` effective) into `N=32` grouped NVFP4 Tensor Core MoE, dequant-once dense cuBLAS GEMMs, deduplicated batched PLE, multi-CTA tiled + 4-pass radix sparse QSA indexing (`3.65 ms/10L` at 128K), and zero-barrier 4-head register-shared Split-KV attention (**`1,706–1,845 tok/s`** at 8K–15.6K context), restoring hot slots in `10–27 ms`.
-6. **Elastic Demand-Paged INT8 KV, VRAM Pooled Indexer & Deduplicated Radix Prefix Cache**
-   - Allocates exact-parity INT8 KV + FP16 scales + FP32 MQA indexer blocks in **1,024-token pages** (`11.56 MiB` = 7 tail expert slots) on demand (`0 MiB` static KV reservation), keeps the first 2K attention-sink pages + most recent pages hot in GDDR7 while spilling cold middle pages to GPU-mapped pinned host RAM backed by a compact **VRAM-resident pooled QSA indexer** (`1.25 MiB / 1K` tokens, `+24.8%` faster 51.6K spilled-KV prefill).
-   - Stores shared system/developer and multi-turn chat prefixes in an SGLang-style **Radix Prefix Cache** that deduplicates completed 1,024-token KV pages across sibling/child branches via `shared_ptr` and evicts stale LRU leaves first (`1.5 GiB` unique RAM cap). With `--prefix-cache-disk-mib <N>`, checkpoints `>= 2,048` tokens are also persisted atomically to NVMe (`--prefix-cache-dir`, default `$XDG_CACHE_HOME/extensa/prefix-cache`) with checksum/fingerprint/KV-mode validation, LRU eviction, and a `>= 4 GiB` free-space guard so long prompts restore instantaneously after `--idle-sleep` or server restarts.
+5. **Dual-Bus Hybrid MoE (CUDA + AVX-VNNI/AVX2 + Opt-In Vulkan iGPU) & 3,388 tok/s Blackwell FP8+FP4 Prefill**
+   - **Decode:** 40 KB device `expert_to_slot` mirror + 1-CTA `moe_plan_route_batch` launches indirect Blackwell FP16 Tensor Core grouped NVFP4 GPU hits immediately behind `shared_expert` (zero host sync, with Blackwell Programmatic Dependent Launch and selective multi-token PCIe miss-splitting + promote-in-place for `cnt >= 4` misses), overlapped concurrently with a sysfs P+E topology-aware (excluding LP-E) **AVX-VNNI / zero-Port-5 AVX2** CPU miss tier on zero-cliff partial 2 MiB THP pinned memory (`64 B` cache-line padded atomics, single-barrier fused `x_quant` + Gate/Up/SiLU + Down). Optionally split misses onto an integrated GPU via zero-copy **Vulkan (`EXTENSA_IGPU=1`, requiring `subgroupSize=32`)** sharing the same DDR5 pages (`VK_EXT_external_memory_host` + `VK_KHR_buffer_device_address`, runtime `dlopen` of `libvulkan.so.1`). On Pascal (`sm_61`), routes cleanly through dedicated `src/ops/gemv_sm61.cu` `__dp4a` kernels.
+   - **Prefill:** Dynamic up-to-16K mega-batch borrows tail expert slots to run **`cublasLt` FP8-E4M3 Tensor Core** dense projections (reusing `Q6_32`/`MXFP8`/`FP8` weights without changing decode precision), L2-fused HC (`gr_rmsnorm_fp8_inject`, 34 → 14 MiB) and L2-compact BF16/FP8 Chunk-64 Schur-complement WY GDN (31 → 19 MiB), **2-query/CTA exact sorted-union sparse QSA FP8-TC** (0-bank-conflict SMEM, 3 CTAs/SM), async overlapped deduplicated PLE `io_uring` fetch (64 MiB default PLE cache), and **55.4 TFLOPS `BM=64/128, BN=128, BK=128` 2/3-stage `cp.async` W4A4 NVFP4 grouped MoE** (`cnt >= 8`) with fused SwiGLU+NVFP4 quantize and PCIe-hiding wave ordering (**`3,032–3,388 tok/s`** cold 8K prefill in `2.29–2.55s`, restoring hot slots in `10–52 ms`).
+6. **Elastic Demand-Paged INT4/INT8 KV, VRAM Pooled FP8-TC Indexer & Persistent NVMe Radix Prefix Cache**
+   - Allocates exact-parity INT8 KV (`11.56 MiB` = 7 slots/1K page) or Sign-Magnitude Group-32 INT4 KV (`--kv-mode int4`, **4 slots/1K page**, `15.2 KB` SMEM 4 CTAs/SM 6-split decode) in **1,024-token pages** on demand (`0 MiB` static KV reservation), keeps the first 2K attention-sink pages + most recent pages hot in GDDR7 while spilling cold middle pages to GPU-mapped pinned host RAM backed by a compact **VRAM-resident pooled FP8-TC QSA indexer**.
+   - Stores shared system/developer and multi-turn chat prefixes in an SGLang-style **Radix Prefix Cache** that deduplicates completed 1,024-token KV pages across sibling/child branches via `shared_ptr` and evicts stale LRU leaves first (`1.5 GiB` unique RAM cap). With `--prefix-cache-disk-mib <N>`, checkpoints `>= 2,048` tokens are persisted atomically to NVMe (`--prefix-cache-dir`, default `$XDG_CACHE_HOME/extensa/prefix-cache`) with checksum/fingerprint/KV-mode validation, LRU eviction, and a `>= 4 GiB` free-space guard — restoring 8K prefixes in **`90 ms` (`52,248 tok/s`)** across `--idle-sleep` or server restarts.
 
 ---
 
@@ -171,7 +171,7 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 | `--ctx <N>` | `16384` | Maximum context length (elastic demand-paged INT8/INT4 KV + host spill up to `128K+`) |
 | `--kv-mode int8\|int4` | `int8` | QSA KV cache format (`int8` = 7 expert slots/1K page; `int4` = sign-magnitude Group-32 INT4 KV at 4 slots/1K page with FP8-TC compressed QSA indexer; `qwen4_moe`) |
 | `--vram-headroom <MiB>` | `64` | Free VRAM headroom reserved for desktop/compositor before sizing the expert cache |
-| `--ple-cache-mb <N>` | `8` | Direct-mapped in-RAM PLE row cache size in MiB (`1–256`, rounded down to a power of 2) |
+| `--ple-cache-mb <N>` | `64` | Direct-mapped in-RAM PLE row cache size in MiB (`1–256`, rounded down to a power of 2) |
 | `--effort <level>` | `low` | Qwen4 reasoning effort: `off` \| `low` \| `high` \| `xhigh` |
 | `--temp <F>` / `--top-p <F>` / `--top-k <N>` | `0.0` (`0.7` in `serve`) / `0.95` / `40` | Sampling parameters (`0.0` = exact greedy) |
 | `--rep-penalty <F>` / `--seed <N>` | `1.0` / `42` | On-GPU raw-logit repetition penalty & deterministic Philox4x32-10 RNG seed (`generate`; random per request in `serve` when omitted) |
@@ -203,6 +203,8 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 - `EXTENSA_DRAFT_VOCAB` — Override DFlash2 draft head shortlist size (`32768`, `81920`, or `0` for full 248K)
 - `EXTENSA_CPU_SELECTOR` — Set to `1` to force CPU rank-256 DFlash2 candidate selector instead of GPU-mapped selector
 - `EXTENSA_GPU_PREFILL_MIN` — Minimum prompt token count to activate layerwise PCIe streaming GPU prefill (default `96`)
+- `EXTENSA_PREFILL_FP8_TC` / `EXTENSA_PREFILL_FP8_FAST_ACCUM` — Toggle Blackwell `cublasLt` FP8-E4M3 dense prefill (default `1`; auto-disabled under `EXTENSA_DENSE_BF16=1`)
+- `EXTENSA_PREFILL_FP4_TC` / `EXTENSA_PREFILL_FP4_TC_N128` / `EXTENSA_PREFILL_CPU_SHARE` — Control Blackwell W4A4 NVFP4 prefill MoE (`N=128/K=128` default `1`) and hybrid CPU prefill offload share on unpinned layers
 - `EXTENSA_IGPU` / `EXTENSA_IGPU_FRAC` / `EXTENSA_IGPU_MIN_U` — Opt-in zero-copy Vulkan integrated GPU MoE co-processor (`EXTENSA_IGPU=1`, default fraction `0.45` or `1.0` for low-CPU-load mode, minimum unique misses `8`)
 - `EXTENSA_DENSE_BF16` — Set to `1` to keep dense weights in raw BF16 for reference KLD measurement
 - `EXTENSA_DISABLE_THP_PIN` — Set to `1` to disable 2 MiB THP pinned host arena registration
@@ -226,19 +228,20 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 
 ```text
 extensa/
-├── configure.py                 # Generates build.ninja (--models, --cuda-arch, --cuda-path, --portable, --lto, --debug)
+├── configure.py                 # Generates build.ninja (--models, --cuda-arch, --cuda-path, --static, --portable, --lto, --debug)
+├── docs/                        # Architecture & performance notes (SM61_DP4A_REPORT.md, PHASE8_SUB1800_PREFILL.md)
 ├── include/extensa/ & src/
-│   ├── core/                    # TigerStyle asserts, zero-dep JSON, safetensors, 2 MiB THP/VRAM arenas, Radix Prefix Cache, io_uring PLE
-│   ├── ops/                     # sm_120a/89/86 Q6_32/FP8/NVFP4 CUDA kernels, Philox RNG, AVX-VNNI CPU MoE & Vulkan iGPU shaders
+│   ├── core/                    # TigerStyle asserts, zero-dep JSON, safetensors, 2 MiB THP/VRAM arenas, NVMe Radix Prefix Cache, io_uring/IOCP PLE
+│   ├── ops/                     # Modular CUDA kernels (gemm.cu, gemv_{fp8_bf16,moe_nvfp4,q6,sm61}.cu), AVX-VNNI/AVX2 CPU MoE & Vulkan iGPU shaders
 │   ├── tokenizer/               # Native tiktoken.model BPE + PCRE2-JIT pretokenizer + chat framing
 │   ├── server/                  # Non-blocking OpenAI + Anthropic HTTP/SSE server, incremental streaming tool calling, forced tool_choice, JSON Schema PDA grammar, exact SSE stop filter, /metrics & idle-sleep
-│   └── models/qwen4_moe/        # Qwen4-35B-A3B engine, GDN/QSA/HC ops, ReplaySSM, O(1) SAM, tree verify, elastic KV & DFlash2
-└── tests/                       # C++20/CUDA/Vulkan unit & numerical parity test suite (build/extensa-test, 58/58)
+│   └── models/qwen4_moe/        # Modular engine (engine_{init,cache,decode,prefill}.cpp, ops_{hc_ple,gdn,qsa}.cu, dflash2, lora, vision) + inkling2_mini
+└── tests/                       # Modular C++20/CUDA/Vulkan unit & parity suite (test_{core_server,qwen4_kernels,qwen4_phases,inkling2}.cpp, 99/99)
 ```
 
 ---
 
-## Development History (Phases 1–13)
+## Development History (Phases 1–16)
 
 <details>
 <summary><strong>Click to expand verified milestone log</strong></summary>
@@ -256,6 +259,9 @@ extensa/
 - **Phase 11 — Complete On-GPU Sampling, Exact HF RoPE Table, Batched Verify PLE & Official 8K Basalt Receipts:** On-GPU sequential-equivalent `apply_repetition_penalty_batch` (eliminating 8 MB logits D2H even with `rep_penalty != 1.0`), deterministic rollback-safe `Philox4x32-10` RNG (`--seed`), FP64-derived `__constant__` QSA RoPE `inv_freq` table, single-launch batched embed + Layer 1 PLE with inline verify snapshots, `--prompt-file` / `--prompt-ids-file`, **`108.7 tok/s` on exact 8K Basalt `code.ids`** (beating 16 GB 5060 Ti's `107.3 tok/s`), `33/33` unit tests PASS.
 - **Phase 12 — RTX 5060 UX Hardening & Stages 1–6 Frontier Optimization:** Exact SSE stop-sequence filter, zero-swap-storm sequential shard wake, 40-layer GPU/CPU join profiler, GPU stochastic bilinear selector + Sun et al. Block Verification (`+13.5%` tok/s at `rep_penalty=1.12`), DFlash2 fused `Gate+Up+SwiGLU` / SWA Split-KV=2 (`1.72 ms/r`), 4-CTA GDN, QSA Split-KV=2, zero-loop fused `lm_head` argmax, VRAM reclamation (`+118` slots → `3,184/10,240` with `V=16`), O(log N) indexed binary min-heap + prompt-seeded warm-start (`+11.1%` cold-start 8K), 2 MiB THP + 8-group AVX2 CPU MoE + 1-CTA device `moe_plan`, O(1) Online Suffix Automaton (`V=16`, `198.8 tok/s` on verbatim code edits), and VRAM-resident QSA pooled index (`+24.8%` faster 51.6K spilled-KV prefill).
 - **Phase 13 — Branching Tree Speculation, Radix Prefix Cache, JSON Schema Grammar, `/metrics` & Opt-In Vulkan iGPU MoE:** Dual-Branch Tree Speculation across GDN/PLE/QSA with Branch-B KV compaction, SGLang-style deduplicated Radix Prefix Cache (`shared_ptr` 1K KV pages, leaf-LRU eviction), compiled JSON / JSON-Schema PDA with `0.00 ms` forced-token speculation (OpenAI `response_format` + `--json-object`/`--json-schema`), `GET /metrics` telemetry, and runtime-loaded zero-copy Vulkan iGPU NVFP4 MoE co-processor (`EXTENSA_IGPU=1`); `52/52` unit tests PASS.
+- **Phase 14 — On-Load LoRA, MXFP8 Shared Experts, Chunk-64 WY GDN, INT4 KV & Persistent NVMe Prefix Cache:** Zero-overhead on-load PEFT LoRA merging (`--lora`), Block-32 MXFP8 shared experts, Chunk-64 Schur-complement WY GDN prefill + 2D conv1d, Sign-Magnitude Group-32 INT4 KV (`--kv-mode int4`, 4 expert slots/1K page) + FP8-TC QSA indexer, and atomic NVMe disk persistence for the Radix Prefix Cache (`--prefix-cache-disk-mib`, **`90 ms` = `52,248 tok/s`** warm restore across restarts & `--idle-sleep`).
+- **Phase 15 — Decode Kernel Floor, Blackwell PDL, Selective PCIe Miss-Splitting & Windows Hardening:** 15.2 KB SMEM 4-CTA/SM 6-split INT4 QSA decode (`1.73×`), FP8-TC indexer (`2.61×`), 40K+1K DFlash2 shortlist & Blackwell PDL, confidence-gated dynamic verify window + inclusive stochastic gate + zero-cliff partial 2 MiB THP slab pinning, selective multi-token decode PCIe miss-splitting (`cnt >= 4`) & promote-in-place (`decode_hit 68.7% → 78.0%`, `133–166 tok/s` interactive `T=0.7`), plus Windows native static `/MT` (`--static`), MSYS2 path normalization, and Intel Iris Xe Vulkan `requiredSubgroupSize = 32` fixes.
+- **Phase 16 — Modular Split, Pascal `sm_61` dp4a Backend (PR #7) & 3,388 tok/s Cold 8K Prefill:** Split monolithic `gemv.cu`/`ops.cu`/`engine.cpp`/`test_phase1.cpp` into focused modules; integrated KGoldenboy's Pascal `sm_61` `__dp4a` & FP32-prefill backend (`src/ops/gemv_sm61.cu` + permanent CUDA 12.8 `pascal-sm61` Windows CI job); and cut cold 8K prefill from `4.61s (1,822 tok/s)` to **`2.29–2.55s (3,032–3,388 tok/s, +83%)`** via dynamic 16K mega-batch, Blackwell `cublasLt` FP8-E4M3 dense prefill, async overlapped PLE `io_uring`, **55.4 TFLOPS** `N=128/K=128` 2/3-stage `cp.async` W4A4 NVFP4 grouped MoE with PCIe-hiding wave ordering, 2Q/CTA exact sorted-union sparse QSA FP8-TC, and L2-fused HC/GDN (`0.018` dense / `0.0155` sparse KLD, `99/99` tests PASS). See [docs/PHASE8_SUB1800_PREFILL.md](docs/PHASE8_SUB1800_PREFILL.md) for the next `< 1.8s` cold prefill roadmap.
 
 </details>
 

@@ -39,14 +39,14 @@
   <text x="110" y="102" class="mono kicker-txt">DECODE THROUGHPUT · RTX 5060 8 GB</text>
   <line x1="68" y1="114" x2="592" y2="114" stroke="#3b3d52" stroke-width="1"/>
 
-  <text x="66" y="162" class="sans" font-size="44" font-weight="700" fill="#a6e3a1" letter-spacing="-1.8">112–128 <tspan font-size="18" font-weight="300" fill="#cdd6f4" letter-spacing="0">tok/s interactive</tspan></text>
-  <text x="592" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#94e2d5">8–10× VS LLAMA.CPP</text>
+  <text x="66" y="162" class="sans" font-size="44" font-weight="700" fill="#a6e3a1" letter-spacing="-1.8">133–166 <tspan font-size="18" font-weight="300" fill="#cdd6f4" letter-spacing="0">tok/s interactive</tspan></text>
+  <text x="592" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#94e2d5">10–13× VS LLAMA.CPP</text>
   <text x="592" y="172" text-anchor="end" class="mono row-sub">213 peak · same 8 GB GPU</text>
   <g transform="translate(0, 198)">
     <text x="68" y="0" class="mono row-name-dim">LLAMA.CPP (Q4_K_XL · 4-BIT)</text>
     <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#9197b1">10–15 tok/s</text>
     <rect x="68" y="7" width="524" height="11" fill="#313244"/>
-    <rect x="68" y="7" width="27.3" height="11" fill="#585b70"/>
+    <rect x="68" y="7" width="28.5" height="11" fill="#585b70"/>
   </g>
   <g transform="translate(0, 236)">
     <text x="68" y="0" class="mono row-name-dim">LLAMA.CPP (IQ2_XXS · 2-BIT)</text>
@@ -56,19 +56,19 @@
   </g>
   <g transform="translate(0, 274)">
     <text x="68" y="0" class="mono row-name">EXTENSA · 8K LONG-CTX</text>
-    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#89b4fa">98–113 tok/s</text>
+    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#89b4fa">100–120 tok/s</text>
     <rect x="68" y="7" width="524" height="11" fill="#313244"/>
-    <rect x="68" y="7" width="247.6" height="11" fill="#89b4fa"/>
+    <rect x="68" y="7" width="262.0" height="11" fill="#89b4fa"/>
   </g>
   <g transform="translate(0, 312)">
     <text x="68" y="0" class="mono row-name-hi">EXTENSA · INTERACTIVE (T=0.7)</text>
-    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#a6e3a1">112–128 tok/s</text>
+    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#a6e3a1">133–166 tok/s</text>
     <rect x="68" y="7" width="524" height="11" fill="#313244"/>
-    <rect x="68" y="7" width="285.5" height="11" fill="#a6e3a1"/>
+    <rect x="68" y="7" width="341.7" height="11" fill="#a6e3a1"/>
   </g>
   <g transform="translate(0, 350)">
     <text x="68" y="0" class="mono row-name">EXTENSA · CODE / JSON PEAK</text>
-    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#94e2d5">147–213 tok/s</text>
+    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#94e2d5">149–213 tok/s</text>
     <rect x="68" y="7" width="524" height="11" fill="#313244"/>
     <rect x="68" y="7" width="485.3" height="11" fill="#94e2d5"/>
   </g>
@@ -76,12 +76,12 @@
   <!-- TOP-RIGHT PANE 02: PREFILL -->
   <rect x="636" y="70" width="528" height="320" fill="#1e1e2e" stroke="#3b3d52" stroke-width="1.2"/>
   <text x="668" y="102" class="mono kicker-num">02 /</text>
-  <text x="710" y="102" class="mono kicker-txt">PREFILL THROUGHPUT · LAYERWISE GPU</text>
+  <text x="710" y="102" class="mono kicker-txt">PREFILL THROUGHPUT · FP8 + FP4 TC</text>
   <line x1="668" y1="114" x2="1132" y2="114" stroke="#3b3d52" stroke-width="1"/>
 
-  <text x="666" y="162" class="sans" font-size="44" font-weight="700" fill="#edf1ff" letter-spacing="-1.8">1,845 <tspan font-size="18" font-weight="300" fill="#89b4fa" letter-spacing="0">tok/s peak</tspan></text>
-  <text x="1132" y="156" text-anchor="end" class="mono fid-v">50×+ VS LLAMA.CPP</text>
-  <text x="1132" y="172" text-anchor="end" class="mono row-sub">dequant-once + N=32 TC</text>
+  <text x="666" y="162" class="sans" font-size="44" font-weight="700" fill="#edf1ff" letter-spacing="-1.8">3,388 <tspan font-size="18" font-weight="300" fill="#89b4fa" letter-spacing="0">tok/s cold</tspan></text>
+  <text x="1132" y="156" text-anchor="end" class="mono fid-v">100×+ VS LLAMA.CPP</text>
+  <text x="1132" y="172" text-anchor="end" class="mono row-sub">FP8 dense + N=128 FP4 MoE</text>
   <g transform="translate(0, 200)">
     <text x="668" y="0" class="mono row-name-dim">LLAMA.CPP (Q4_K_XL HYBRID)</text>
     <text x="1132" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#9197b1">~30 tok/s</text>
@@ -90,56 +90,56 @@
     <text x="668" y="31" class="mono row-sub">25–35 tok/s · CPU-bound MoE offload</text>
   </g>
   <g transform="translate(0, 256)">
-    <text x="668" y="0" class="mono row-name">EXTENSA · 15K CONTEXT</text>
-    <text x="1132" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#89b4fa">1,706 tok/s</text>
+    <text x="668" y="0" class="mono row-name">EXTENSA · 8K COLD (GREEDY)</text>
+    <text x="1132" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#89b4fa">3,277 tok/s</text>
     <rect x="668" y="7" width="464" height="11" fill="#313244"/>
-    <rect x="668" y="7" width="395.8" height="11" fill="#89b4fa"/>
-    <text x="668" y="31" class="mono row-sub">15,652 tok in 9.18s · 128K radix QSA</text>
+    <rect x="668" y="7" width="422.4" height="11" fill="#89b4fa"/>
+    <text x="668" y="31" class="mono row-sub">7,750 tok in 2.37s · 55.4 TFLOPS MoE</text>
   </g>
   <g transform="translate(0, 312)">
-    <text x="668" y="0" class="mono row-name-hi">EXTENSA · 8K CONTEXT</text>
-    <text x="1132" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#a6e3a1">1,845 tok/s</text>
+    <text x="668" y="0" class="mono row-name-hi">EXTENSA · 8K COLD (PEAK)</text>
+    <text x="1132" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#a6e3a1">3,388 tok/s</text>
     <rect x="668" y="7" width="464" height="11" fill="#313244"/>
-    <rect x="668" y="7" width="428.0" height="11" fill="#a6e3a1"/>
-    <text x="668" y="31" class="mono row-sub">8,192 tok in 4.44s · 6-buf PCIe (50×+)</text>
+    <rect x="668" y="7" width="436.7" height="11" fill="#a6e3a1"/>
+    <text x="668" y="31" class="mono row-sub">2.29s cold · 52K tok/s disk cache (90 ms)</text>
   </g>
 
-  <!-- BOTTOM-LEFT PANE 03: CONTEXT WINDOW (3 clean larger rows) -->
+  <!-- BOTTOM-LEFT PANE 03: CONTEXT WINDOW -->
   <rect x="36" y="402" width="588" height="249" fill="#1e1e2e" stroke="#3b3d52" stroke-width="1.2"/>
   <text x="68" y="434" class="mono kicker-num">03 /</text>
-  <text x="110" y="434" class="mono kicker-txt">CONTEXT WINDOW · ELASTIC PAGED KV</text>
+  <text x="110" y="434" class="mono kicker-txt">CONTEXT WINDOW · ELASTIC INT4/8 KV</text>
   <line x1="68" y1="446" x2="592" y2="446" stroke="#3b3d52" stroke-width="1"/>
 
   <text x="66" y="502" class="sans" font-size="46" font-weight="700" fill="#edf1ff" letter-spacing="-1.8">128K <tspan font-size="18" font-weight="300" fill="#89b4fa" letter-spacing="0">tokens</tspan></text>
-  <text x="592" y="494" text-anchor="end" class="mono fid-v">108.7 tok/s @ 8K</text>
+  <text x="592" y="494" text-anchor="end" class="mono fid-v">111 tok/s @ 8K</text>
   <text x="592" y="512" text-anchor="end" class="mono row-sub">0 MiB static KV waste</text>
 
   <g transform="translate(68, 554)">
-    <text x="0" y="0" class="mono fid-k">128K SPARSE INDEXER</text>
-    <text x="524" y="0" text-anchor="end" class="mono fid-b">3.65 ms / 10L (4-pass radix)</text>
-    <text x="0" y="34" class="mono fid-k">ELASTIC INT8 KV + LRU</text>
-    <text x="524" y="34" text-anchor="end" class="mono fid-n">1K pages · 3,074 hot experts · 1.5 GiB</text>
+    <text x="0" y="0" class="mono fid-k">ELASTIC INT4/INT8 KV</text>
+    <text x="524" y="0" text-anchor="end" class="mono fid-b">4 slots / 1K page · 2Q FP8-TC QSA</text>
+    <text x="0" y="34" class="mono fid-k">NVME PREFIX CACHE</text>
+    <text x="524" y="34" text-anchor="end" class="mono fid-n">90 ms restore (52K tok/s) · survives sleep</text>
     <text x="0" y="68" class="mono fid-k">IDLE-SLEEP MEMORY</text>
     <text x="524" y="68" text-anchor="end" class="mono fid-v">0 MiB VRAM (auto-wake in ~5.5s)</text>
   </g>
 
-  <!-- BOTTOM-RIGHT PANE 04: MODEL FIDELITY (Measured KLD!) -->
+  <!-- BOTTOM-RIGHT PANE 04: MODEL FIDELITY -->
   <rect x="636" y="402" width="528" height="249" fill="#1e1e2e" stroke="#3b3d52" stroke-width="1.2"/>
   <rect x="636" y="402" width="3" height="249" fill="#a6e3a1"/>
   <text x="668" y="434" class="mono kicker-num-g">04 /</text>
   <text x="710" y="434" class="mono kicker-txt">MODEL FIDELITY · VS RAW BF16 DENSE</text>
   <line x1="668" y1="446" x2="1132" y2="446" stroke="#3b3d52" stroke-width="1"/>
 
-  <text x="666" y="502" class="sans" font-size="46" font-weight="700" fill="#a6e3a1" letter-spacing="-1.8">0.019 <tspan font-size="20" font-weight="300" fill="#cdd6f4" letter-spacing="0">KLD mean</tspan></text>
-  <text x="1132" y="494" text-anchor="end" class="mono fid-v">0.0009 MEDIAN (p50)</text>
-  <text x="1132" y="512" text-anchor="end" class="mono row-sub">100% ref top-1 in top-5 · 33/33</text>
+  <text x="666" y="502" class="sans" font-size="46" font-weight="700" fill="#a6e3a1" letter-spacing="-1.8">0.018 <tspan font-size="20" font-weight="300" fill="#cdd6f4" letter-spacing="0">KLD mean</tspan></text>
+  <text x="1132" y="494" text-anchor="end" class="mono fid-v">0.0016 MEDIAN (p50)</text>
+  <text x="1132" y="512" text-anchor="end" class="mono row-sub">100% ref top-1 in top-5 · 99/99</text>
 
   <g transform="translate(668, 554)">
     <text x="0" y="0" class="mono fid-k">EXPERTS &amp; DENSE</text>
-    <text x="464" y="0" text-anchor="end" class="mono fid-v">RAW NVFP4 + Q6_32 (1.5× &lt; FP8)</text>
+    <text x="464" y="0" text-anchor="end" class="mono fid-v">RAW NVFP4 + Q6_32 (FP8-TC PREFILL)</text>
     <text x="0" y="34" class="mono fid-k">STATE &amp; KV CACHE</text>
-    <text x="464" y="34" text-anchor="end" class="mono fid-n">EXACT FP32 GDN · INT8 KV (0.00e+00)</text>
-    <text x="0" y="68" class="mono fid-k">SPECULATIVE DECODE</text>
-    <text x="464" y="68" text-anchor="end" class="mono fid-v">EXACT LEVIATHAN-CHEN DFLASH2</text>
+    <text x="464" y="34" text-anchor="end" class="mono fid-n">EXACT FP32 GDN · INT4/INT8 KV</text>
+    <text x="0" y="68" class="mono fid-k">PORTABILITY</text>
+    <text x="464" y="68" text-anchor="end" class="mono fid-v">PASCAL sm_61 → BLACKWELL · WIN+LIN</text>
   </g>
 </svg>
