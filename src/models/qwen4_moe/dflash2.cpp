@@ -266,6 +266,143 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
 
 }  // namespace
 
+SpecCostModel::SpecCostModel() { reset_all(); }
+
+void SpecCostModel::reset_acceptance() {
+    for (uint32_t j = 0u; j < kMaxSlots; ++j) {
+        sigma[j] = 0.65f;
+        draft_p_ema[j] = 0.65f;
+        slot_obs[j] = 0u;
+    }
+}
+
+void SpecCostModel::reset_all() {
+    reset_acceptance();
+    draft_overhead_ms = 2.8f;
+    verify_fixed_ms = 14.0f;
+    verify_var_unit_ms = 2.2f;
+    cost_obs = 0u;
+}
+
+bool SpecCostModel::enabled() {
+    const char* env = std::getenv("EXTENSA_SPEC_COST_MODEL");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+float SpecCostModel::predict_step_ms(uint32_t W) const {
+    if (W <= 1u) return std::max(0.1f, verify_fixed_ms);
+    const float w_f = static_cast<float>(W);
+    const float n_tiles = static_cast<float>((W + kTcTileN - 1u) / kTcTileN);
+    const float gpu_fixed = verify_fixed_ms * (1.0f + 0.65f * (n_tiles - 1.0f));
+    const float gpu_linear = 0.015f * verify_fixed_ms * static_cast<float>(W - 2u);
+    const float cpu_var = verify_var_unit_ms * std::pow(w_f, 0.75f);
+    return std::max(0.1f, draft_overhead_ms + gpu_fixed + gpu_linear + cpu_var);
+}
+
+float SpecCostModel::calibrated_slot_prob(uint32_t j, float raw_p) const {
+    const float rp = std::clamp(raw_p, 0.01f, 0.99f);
+    if (j >= kMaxSlots || slot_obs[j] == 0u) return rp;
+    const float n = static_cast<float>(slot_obs[j]);
+    const float w = n / (n + 6.0f);
+    const float ratio = std::clamp(sigma[j] / std::max(draft_p_ema[j], 0.15f), 0.45f, 1.75f);
+    const float cal = 1.0f + w * (ratio - 1.0f);
+    return std::clamp(rp * cal, 0.02f, 0.99f);
+}
+
+uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
+                                             uint32_t max_V,
+                                             uint32_t min_V,
+                                             bool stochastic) const {
+    if (max_V <= 1u) return max_V;
+    const uint32_t eff_min = std::min<uint32_t>(std::max<uint32_t>(min_V, 2u), max_V);
+    if (max_V <= eff_min) return max_V;
+
+    // Expected emitted tokens E[a(v) + 1] = 1 + sum_{j=0}^{v-1} prod_{i=0}^{j} q_i.
+    float cum_p = 1.0f;
+    float exp_tok = 1.0f;
+    uint32_t best_W = eff_min;
+    float best_rate = -1.0f;
+
+    for (uint32_t W = 2u; W <= max_V; ++W) {
+        const uint32_t j = W - 2u;
+        float q_j = (j < kMaxSlots) ? sigma[j] : 0.35f;
+        if (draft_probs != nullptr) {
+            q_j = calibrated_slot_prob(j, draft_probs[j]);
+        }
+        if (stochastic && j == 0u && draft_probs != nullptr) {
+            // Preserve high-acceptance stochastic Block Verification prefix floor
+            q_j = std::max(q_j, std::clamp(draft_probs[0], 0.02f, 0.99f));
+        }
+        cum_p *= q_j;
+        exp_tok += cum_p;
+        if (W >= eff_min) {
+            const float step_ms = predict_step_ms(W);
+            const float rate = exp_tok / step_ms;
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_W = W;
+            }
+        }
+    }
+    return best_W;
+}
+
+void SpecCostModel::observe_round(uint32_t W_verified,
+                                  uint32_t n_draft_verify,
+                                  uint32_t matched_drafts,
+                                  const float* draft_probs,
+                                  float draft_plus_commit_ms,
+                                  float verify_ms,
+                                  float cpu_miss_ms,
+                                  bool update_acceptance) {
+    if (verify_ms > 0.1f && verify_ms < 500.0f && W_verified >= 2u) {
+        const float alpha_c = (cost_obs < 8u) ? (1.0f / static_cast<float>(cost_obs + 1u)) : 0.12f;
+        if (draft_plus_commit_ms > 0.05f && draft_plus_commit_ms < 50.0f) {
+            draft_overhead_ms = (cost_obs == 0u)
+                ? draft_plus_commit_ms
+                : ((1.0f - alpha_c) * draft_overhead_ms + alpha_c * draft_plus_commit_ms);
+        }
+        const float cpu_clamped = std::clamp(cpu_miss_ms, 0.0f, verify_ms * 0.85f);
+        const float n_tiles = static_cast<float>((W_verified + kTcTileN - 1u) / kTcTileN);
+        const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f) + 0.015f * static_cast<float>(W_verified - 2u);
+        const float obs_fixed = std::max(verify_ms - cpu_clamped, 0.25f * verify_ms) / tile_mult;
+        const float obs_var = cpu_clamped / std::pow(static_cast<float>(W_verified), 0.75f);
+        verify_fixed_ms = (cost_obs == 0u)
+            ? obs_fixed
+            : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
+        verify_var_unit_ms = (cost_obs == 0u)
+            ? obs_var
+            : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+        ++cost_obs;
+    }
+
+    if (update_acceptance && n_draft_verify > 0u) {
+        const uint32_t lim = std::min<uint32_t>(n_draft_verify, kMaxSlots);
+        const uint32_t obs_end = std::min<uint32_t>(matched_drafts + 1u, lim);
+        for (uint32_t j = 0u; j < obs_end; ++j) {
+            const float acc = (j < matched_drafts) ? 1.0f : 0.0f;
+            const float alpha_a = (slot_obs[j] < 10u) ? (1.0f / static_cast<float>(slot_obs[j] + 2u)) : 0.08f;
+            sigma[j] = (1.0f - alpha_a) * sigma[j] + alpha_a * acc;
+            if (draft_probs != nullptr) {
+                const float rp = std::clamp(draft_probs[j], 0.01f, 0.99f);
+                draft_p_ema[j] = (1.0f - alpha_a) * draft_p_ema[j] + alpha_a * rp;
+            }
+            ++slot_obs[j];
+        }
+    }
+}
+
+bool ReAnchorState::enabled() {
+    const char* env = std::getenv("EXTENSA_DFLASH_REANCHOR");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return false;
+}
+
 DFlash2Drafter::~DFlash2Drafter() { release(); }
 
 void DFlash2Drafter::release() {
@@ -675,6 +812,10 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
 bool DFlash2Drafter::reset(void* stream, std::string& err) {
     if (!loaded_) return true;
     reset_supplement();
+    cost_model_greedy_.reset_acceptance();
+    cost_model_stoch_.reset_acceptance();
+    reanchor_state_.clear();
+    last_alt_cont_len_ = 0u;
     return cuda_memset_zero_async(d_ring_base_, ring_total_bytes_, stream, err);
 }
 
@@ -840,6 +981,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const void* g_pen_ids = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_ids_dev) : nullptr;
     const void* g_pen_cnt = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_counts_dev) : nullptr;
     const bool pdl_active = pdl_enabled();
+    const bool reanchor_active = (!stochastic && gpu_sel_active && ReAnchorState::enabled());
+    last_alt_cont_len_ = 0u;
 
     void* graph_exec = nullptr;
     for (const auto& g : draft_graphs_) {
@@ -850,6 +993,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             g.gpu_sel == gpu_sel_active &&
             g.stochastic == stochastic &&
             g.pdl_active == pdl_active &&
+            g.reanchor == reanchor_active &&
             g.pen_ids == g_pen_ids &&
             g.pen_counts == g_pen_cnt) {
             graph_exec = g.exec;
@@ -961,7 +1105,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             static_cast<const uint16_t*>(d_pred_cb_mapped_),
                             static_cast<const uint16_t*>(d_succ_cb_mapped_),
                             d_anchor_pos_ + 1, D1, cfg_.selector_top_k, cfg_.selector_rank, cfg_.vocab_size,
-                            d_out_draft_, d_out_probs_, stream, err)) {
+                            d_out_draft_, d_out_probs_, stream, err,
+                            reanchor_active ? 2u : 0u)) {
                         return false;
                     }
                 }
@@ -1007,6 +1152,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         entry.gpu_sel = gpu_sel_active;
         entry.stochastic = stochastic;
         entry.pdl_active = pdl_active;
+        entry.reanchor = reanchor_active;
         entry.pen_ids = g_pen_ids;
         entry.pen_counts = g_pen_cnt;
         draft_graphs_.push_back(entry);
@@ -1021,6 +1167,13 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         if (out_probs) std::memcpy(out_probs, h_out_probs_, static_cast<size_t>(D1) * sizeof(float));
         if (out_pos0_alt_tok) *out_pos0_alt_tok = h_out_draft_[D1];
         if (out_pos0_alt_prob) *out_pos0_alt_prob = h_out_probs_[D1];
+        if (reanchor_active && D1 >= 3u && h_out_draft_[D1] >= 0 && D1 + 3u <= 16u) {
+            last_alt_cont_[0] = h_out_draft_[D1 + 1u];
+            last_alt_cont_[1] = h_out_draft_[D1 + 2u];
+            last_alt_cont_probs_[0] = h_out_probs_[D1 + 1u];
+            last_alt_cont_probs_[1] = h_out_probs_[D1 + 2u];
+            last_alt_cont_len_ = (last_alt_cont_[0] >= 0) ? ((last_alt_cont_[1] >= 0) ? 2u : 1u) : 0u;
+        }
         if (stochastic && out_gpu_stoch_used) *out_gpu_stoch_used = true;
     } else {
         const uint16_t* pred_ptr = h_pred_cb_mapped_

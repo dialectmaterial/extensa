@@ -338,6 +338,13 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     small_state_bytes_ = state_zero_bytes_ - gdn_state_total_bytes_;
     idx_tail_total_bytes_ = state_zero_bytes_ - idx_tail_begin;
 
+    // 1b. Phase 9A: Zero-extra-VRAM split-plane Q6_32 repack for bit-exact screened lm_head (before expert_cache_vram alloc!).
+    //     Uses transient ~125 MiB scratch while free VRAM is ample, then frees immediately (0 bytes permanent overhead!).
+    if (w_ != nullptr && w_->lm_head.blocks != nullptr && w_->lm_head.bf16_ref == nullptr &&
+        ops::screened_lmhead_enabled() && !blas_.is_sm61()) {
+        if (!ops::q6_repack_bitplane_inplace(w_->lm_head, stream_, err)) return false;
+    }
+
     // 2. Stage 4 R1: Allocate Unified VRAM Expert Cache AFTER runtime_vram_ and blas_ are allocated!
     if (w_->expert_cache_vram.base() == nullptr && w_->pinned_experts.host_base() != nullptr) {
         uint64_t hm_mib = vram_headroom_mib;

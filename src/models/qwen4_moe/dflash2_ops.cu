@@ -926,7 +926,8 @@ __global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
                                            uint32_t top_k,
                                            uint32_t vocab_size,
                                            int32_t* __restrict__ out_tokens,
-                                           float* __restrict__ out_probs) {
+                                           float* __restrict__ out_probs,
+                                           uint32_t alt_cont_steps) {
     const uint32_t tid = threadIdx.x;   // 0..511
     const uint32_t warp = tid >> 5;     // 0..15 (candidate index)
     const uint32_t lane = tid & 31u;    // 0..31 (8 rank dims per lane = 256)
@@ -935,8 +936,10 @@ __global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
     __shared__ float s_lp[16];
     __shared__ int32_t s_cid[16];
     __shared__ int32_t s_prev;
+    __shared__ int32_t s_alt_prev;
 
     ::extensa::pdl_wait();
+    if (tid == 0u) s_alt_prev = -1;
     int32_t prev = *anchor_tok_dev;
     for (uint32_t p = 0; p < n_pos; ++p) {
         if (tid < 256u) {
@@ -1006,11 +1009,79 @@ __global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
                 if (out_probs != nullptr) {
                     out_probs[n_pos] = (second_id >= 0) ? expf(fminf(0.0f, second_lp)) : 0.0f;
                 }
+                s_alt_prev = second_id;
             }
             s_prev = best_id;
         }
         __syncthreads();
         prev = s_prev;
+    }
+
+    // Phase 10B (opt-in): Walk up to `alt_cont_steps` (<= 2) Markov Branch-B steps starting from pos-0 runner-up!
+    const uint32_t max_alt = (alt_cont_steps > 2u) ? 2u : alt_cont_steps;
+    int32_t alt_prev = s_alt_prev;
+    if (max_alt > 0u && alt_prev >= 0 && n_pos + 1u + max_alt <= 16u) {
+        for (uint32_t s = 0u; s < max_alt; ++s) {
+            const uint32_t p = 1u + s;
+            if (p >= n_pos) {
+                if (tid == 0u) {
+                    out_tokens[n_pos + 1u + s] = -1;
+                    if (out_probs != nullptr) out_probs[n_pos + 1u + s] = 0.0f;
+                }
+                break;
+            }
+            if (tid < 256u) {
+                const uint32_t prev_u =
+                    (alt_prev >= 0 && static_cast<uint32_t>(alt_prev) < vocab_size) ? static_cast<uint32_t>(alt_prev) : 0u;
+                s_ph[tid] = __bfloat162float(__ushort_as_bfloat16(pred_cb[static_cast<size_t>(prev_u) * 256u + tid])) *
+                            sel_h[static_cast<size_t>(p) * 256u + tid];
+            }
+            __syncthreads();
+
+            if (warp < top_k) {
+                const int32_t cid = cand_ids[static_cast<size_t>(p) * top_k + warp];
+                const uint32_t cid_u =
+                    (cid >= 0 && static_cast<uint32_t>(cid) < vocab_size) ? static_cast<uint32_t>(cid) : 0u;
+                const uint4 raw = reinterpret_cast<const uint4*>(
+                    succ_cb + static_cast<size_t>(cid_u) * 256u)[lane];
+                const uint32_t r0 = lane * 8u;
+                const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+                float dot = 0.0f;
+#pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    const uint16_t lo = static_cast<uint16_t>(words[j] & 0xFFFFu);
+                    const uint16_t hi = static_cast<uint16_t>(words[j] >> 16);
+                    dot += s_ph[r0 + j * 2u] * __bfloat162float(__ushort_as_bfloat16(lo));
+                    dot += s_ph[r0 + j * 2u + 1u] * __bfloat162float(__ushort_as_bfloat16(hi));
+                }
+                dot = warp_sum(dot);
+                if (lane == 0u) {
+                    const float lp = cand_lp[static_cast<size_t>(p) * top_k + warp];
+                    s_score[warp] = lp + dot;
+                    s_lp[warp] = lp;
+                    s_cid[warp] = cid;
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0u) {
+                float best_score = -FLT_MAX;
+                float best_lp = -10.0f;
+                int32_t best_id = cand_ids[static_cast<size_t>(p) * top_k];
+                for (uint32_t c = 0; c < top_k; ++c) {
+                    if (s_score[c] > best_score) {
+                        best_score = s_score[c];
+                        best_lp = s_lp[c];
+                        best_id = s_cid[c];
+                    }
+                }
+                out_tokens[n_pos + 1u + s] = best_id;
+                if (out_probs != nullptr) out_probs[n_pos + 1u + s] = expf(fminf(0.0f, best_lp));
+                s_alt_prev = best_id;
+            }
+            __syncthreads();
+            alt_prev = s_alt_prev;
+        }
     }
     ::extensa::pdl_trigger();
 }
@@ -1508,7 +1579,8 @@ bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
                                 int32_t* out_tokens_dev,
                                 float* out_probs_dev,
                                 void* stream,
-                                std::string& err) {
+                                std::string& err,
+                                uint32_t alt_cont_steps) {
     if (rank != 256u || top_k > 16u) {
         err = "lazy_select_candidate_path currently requires rank == 256 and top_k <= 16";
         return false;
@@ -1517,7 +1589,7 @@ bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
     return ::extensa::pdl_launch("dflash2_lazy_select", err, dflash2_lazy_select_kernel,
                                  dim3(1u), dim3(512u), 0, static_cast<cudaStream_t>(stream),
                                  cand_ids_dev, cand_lp_dev, sel_h_dev, pred_cb_dev, succ_cb_dev, anchor_tok_dev,
-                                 n_pos, top_k, vocab_size, out_tokens_dev, out_probs_dev);
+                                 n_pos, top_k, vocab_size, out_tokens_dev, out_probs_dev, alt_cont_steps);
 }
 
 bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,

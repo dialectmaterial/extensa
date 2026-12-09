@@ -80,6 +80,60 @@ struct alignas(16) DraftStochParams {
     uint32_t pad[5]{};
 };
 
+// Phase 10A: Closed-Form Online Speculative Draft-Width Cost Model (EXTENSA_SPEC_COST_MODEL=1/0, default 1).
+// Tracks live EMA per-slot conditional acceptance probabilities sigma[j] (calibrated against drafter probs)
+// and measured step costs (fixed overhead D + fixed GPU verify cost + sublinear CPU MoE miss slope + N=8 TC stair).
+// Picks W* = v* + 1 maximizing E[accepted(v) + 1] / (D + V(v + 1)).
+struct SpecCostModel {
+    static constexpr uint32_t kMaxSlots = 15u;
+    static constexpr uint32_t kTcTileN = 8u;
+
+    float sigma[kMaxSlots]{};
+    float draft_p_ema[kMaxSlots]{};
+    uint32_t slot_obs[kMaxSlots]{};
+
+    float draft_overhead_ms{2.8f};
+    float verify_fixed_ms{14.0f};
+    float verify_var_unit_ms{2.2f};
+    uint32_t cost_obs{0u};
+
+    SpecCostModel();
+    void reset_acceptance();
+    void reset_all();
+
+    static bool enabled();
+
+    float predict_step_ms(uint32_t W) const;
+    float calibrated_slot_prob(uint32_t j, float raw_p) const;
+    uint32_t choose_verify_window(const float* draft_probs,
+                                  uint32_t max_V,
+                                  uint32_t min_V = 3u,
+                                  bool stochastic = false) const;
+    void observe_round(uint32_t W_verified,
+                       uint32_t n_draft_verify,
+                       uint32_t matched_drafts,
+                       const float* draft_probs,
+                       float draft_plus_commit_ms,
+                       float verify_ms,
+                       float cpu_miss_ms,
+                       bool update_acceptance = true);
+};
+
+// Phase 10B: Rejected-row target argmax state for opt-in ReAnchor (EXTENSA_DFLASH_REANCHOR=1/0, default 0).
+struct ReAnchorState {
+    static constexpr uint32_t kMaxRej = 15u;
+    int32_t rej_tokens[kMaxRej]{};
+    int32_t rej_argmax[kMaxRej]{};
+    uint32_t rej_count{0u};
+    int32_t bonus_anchor{-1};
+
+    void clear() {
+        rej_count = 0u;
+        bonus_anchor = -1;
+    }
+    static bool enabled();
+};
+
 class DFlash2Drafter {
 public:
     DFlash2Drafter() = default;
@@ -143,6 +197,19 @@ public:
 
     const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
 
+    // Phase 10A online speculative draft-width cost models (separate acceptance EMAs for greedy vs stochastic).
+    SpecCostModel& cost_model(bool stochastic) { return stochastic ? cost_model_stoch_ : cost_model_greedy_; }
+    const SpecCostModel& cost_model(bool stochastic) const { return stochastic ? cost_model_stoch_ : cost_model_greedy_; }
+
+    // Phase 10B opt-in rejected-row re-anchor state and Markov Branch-B continuation from last draft().
+    ReAnchorState& reanchor_state() { return reanchor_state_; }
+    const ReAnchorState& reanchor_state() const { return reanchor_state_; }
+    uint32_t last_pos0_alt_cont(int32_t out_ids[2], float out_probs[2]) const {
+        if (out_ids) { out_ids[0] = last_alt_cont_[0]; out_ids[1] = last_alt_cont_[1]; }
+        if (out_probs) { out_probs[0] = last_alt_cont_probs_[0]; out_probs[1] = last_alt_cont_probs_[1]; }
+        return last_alt_cont_len_;
+    }
+
     // Save/restore the compact ~10.3 MiB KV ring for server prefix-caching checkpoints.
     bool save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const;
     bool restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err);
@@ -181,6 +248,7 @@ private:
         bool gpu_sel{false};
         bool stochastic{false};
         bool pdl_active{false};
+        bool reanchor{false};
         const void* pen_ids{nullptr};
         const void* pen_counts{nullptr};
     };
@@ -272,6 +340,14 @@ private:
     const void* mask_init_emb_key_{nullptr};
     uint32_t draft_vocab_limit_{kDefaultDraftVocabLimit};  // Pruned [0..40960) + dynamic 1024-token supplement
     float* d_sp_logits_{nullptr};                          // [block, kMaxSuppTokens] dynamic supplement logits scratch
+
+    // Phase 10A online cost models & Phase 10B opt-in re-anchor / Markov Branch-B continuation state
+    SpecCostModel cost_model_greedy_{};
+    SpecCostModel cost_model_stoch_{};
+    ReAnchorState reanchor_state_{};
+    int32_t last_alt_cont_[2]{-1, -1};
+    float last_alt_cont_probs_[2]{0.0f, 0.0f};
+    uint32_t last_alt_cont_len_{0u};
 };
 
 // CUDA kernels used by DFlash2Drafter (also exported for unit testing).
@@ -437,7 +513,8 @@ bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
                                 int32_t* out_tokens_dev,
                                 float* out_probs_dev,
                                 void* stream,
-                                std::string& err);
+                                std::string& err,
+                                uint32_t alt_cont_steps = 0u);
 
 // GPU stochastic rank-256 bilinear candidate path sampler (1 block x 512 threads, zero graph recapture!):
 // Computes top-16 bilinear dots + tail widening (up to 64), applies exact raw-logit repetition penalty

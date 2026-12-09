@@ -98,6 +98,50 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                void* stream,
                                std::string& err);
 
+// Zero-extra-VRAM split-plane Q6_32 bit-plane layout for Phase 9A bit-exact screened lm_head:
+// Repacks Q6Matrix.blocks IN-PLACE from Q6Block1024Pod (800 B/blk) into two contiguous planes (same 800 B/blk!):
+//   Plane 0 (68% of bytes): rows * (cols/1024) * 544 B = {hi4[64] (bits 5..2), gs[32]}
+//   Plane 1 (32% of bytes): rows * (cols/1024) * 256 B = {lo2_pair[32] (bits 1..0)}
+// Idempotent; no-op on sm_61 or bf16_ref. All gemv_q6* functions transparently dispatch bit-plane matrices.
+bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& err);
+bool q6_is_bitplane(const Q6Matrix& w);
+void q6_unregister_bitplane(const void* blocks_ptr);
+
+// Runtime toggle for Phase 9A bit-exact screened lm_head (EXTENSA_SCREENED_LMHEAD=1/0, default 1).
+bool screened_lmhead_enabled();
+
+// Scratch bytes required for bit-exact screened Q6_32 lm_head argmax or top-K (chunked at min(max_batch, 8)).
+uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows,
+                                             uint32_t cols,
+                                             uint32_t max_batch,
+                                             uint32_t max_top_k = 64u);
+
+// Bit-exact screened Q6_32 lm_head argmax (any batch >= 1, chunked in <=8 slices):
+// Pass 1 reads ONLY Plane 0 (hi4 + gs = 68% of bytes) to compute provable intervals [c - m, c + m];
+// Pass 2 runs exact 4-warp Split-K FP16 TC dot products ONLY on surviving rows (ub >= thr).
+// Produces 100% bit-exact argmax vs full gemv_q6_lmhead_argmax_batch!
+bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
+                                          const float* x_dev,
+                                          uint32_t batch,
+                                          void* scratch_dev,
+                                          int32_t* out_ids_dev,
+                                          void* stream,
+                                          std::string& err,
+                                          uint32_t* out_survivors_dev = nullptr);
+
+// Bit-exact screened Q6_32 lm_head top-K (any batch >= 1, 1 <= top_k <= 64):
+// Produces 100% bit-exact top-K (ids, vals) vs full gemv_q6_lmhead_topk_batch!
+bool gemv_q6_lmhead_screened_topk_batch(const Q6Matrix& w,
+                                        const float* x_dev,
+                                        uint32_t batch,
+                                        uint32_t top_k,
+                                        void* scratch_dev,
+                                        int32_t* out_ids_dev,
+                                        float* out_vals_dev,
+                                        void* stream,
+                                        std::string& err,
+                                        uint32_t* out_survivors_dev = nullptr);
+
 // 2-bit screened exact-FP8-rescored lm_head operations (for 248K vocab in ~0.45 ms!):
 // Scratch buffer size needed in bytes for up to `max_batch <= 8` tokens.
 uint64_t lm_head_screen_scratch_bytes(uint32_t max_batch, uint32_t cols);

@@ -1485,23 +1485,39 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
     if (verify_mode) {
         // Compute exact Q6_32 lm_head for ALL `batch` verify rows in ONE weight read!
-        // Stage 3C: Persistent 104-CTA fused argmax / top-K eliminates the 7.95 MB FP32 logits write+read when !has_rep_pen!
+        // Phase 9A: Bit-exact screened lm_head reads ONLY hi4+gs (68% of bytes) and rescores survivors in exact FP16-TC order!
+        // Reuses free d_logits_ (7.58 MiB when drafter active) as zero-extra-VRAM screen scratch (~5.20 MiB max).
         (void) greedy_verify;
         prof_start();
         if (!run_hyper_conn_read_batch(w_->final_hc_mixer, batch, /*has_inject=*/false, err, attn_xn_ready)) return false;
+        const bool can_screen = (ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
+                                 w_->lm_head.bf16_ref == nullptr && d_logits_ != nullptr && drafter_ != nullptr);
         if (verify_argmax_out_dev != nullptr && batch <= kMaxVerifyWindow) {
-            for (uint32_t off = 0u; off < batch; off += 8u) {
-                const uint32_t b = std::min<uint32_t>(8u, batch - off);
-                if (!ops::gemv_q6_lmhead_argmax_batch(w_->lm_head,
-                                                      d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                      b, d_b_tmp8192_, verify_argmax_out_dev + off, stream_, err)) {
+            if (can_screen) {
+                if (!ops::gemv_q6_lmhead_screened_argmax_batch(w_->lm_head, d_b_mixed_, batch,
+                                                               d_logits_, verify_argmax_out_dev, stream_, err)) {
                     return false;
+                }
+            } else {
+                for (uint32_t off = 0u; off < batch; off += 8u) {
+                    const uint32_t b = std::min<uint32_t>(8u, batch - off);
+                    if (!ops::gemv_q6_lmhead_argmax_batch(w_->lm_head,
+                                                          d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                          b, d_b_tmp8192_, verify_argmax_out_dev + off, stream_, err)) {
+                        return false;
+                    }
                 }
             }
         } else if (verify_topk_ids_dev != nullptr && verify_topk_vals_dev != nullptr &&
                    verify_topk_k > 0u && verify_topk_k <= 64u && batch <= kMaxLogitsRows) {
-            if (!ops::gemv_q6_lmhead_topk_batch(w_->lm_head, d_b_mixed_, batch, verify_topk_k, d_b_tmp8192_,
-                                                verify_topk_ids_dev, verify_topk_vals_dev, stream_, err)) {
+            if (can_screen) {
+                if (!ops::gemv_q6_lmhead_screened_topk_batch(w_->lm_head, d_b_mixed_, batch, verify_topk_k,
+                                                             d_logits_, verify_topk_ids_dev, verify_topk_vals_dev,
+                                                             stream_, err)) {
+                    return false;
+                }
+            } else if (!ops::gemv_q6_lmhead_topk_batch(w_->lm_head, d_b_mixed_, batch, verify_topk_k, d_b_tmp8192_,
+                                                       verify_topk_ids_dev, verify_topk_vals_dev, stream_, err)) {
                 return false;
             }
         } else {
@@ -1671,6 +1687,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 }
                 if (take >= min_take) {
                     V = take + 1u;
+                    // Phase 10A tile-stair snap: never cross the N=8 FP16 TC tile stair for a single 9th token!
+                    if (V == 9u && SpecCostModel::enabled()) {
+                        V = 8u;
+                    }
                     ngram_hit = true;
                 }
             }
@@ -1692,6 +1712,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     bool gpu_stoch_used = false;
     int32_t pos0_alt_tok = -1;
     float pos0_alt_prob = 0.0f;
+    double round_draft_ms = 0.0;
 
     // Pre-prepare sorted unique recent-token penalty counts ONCE for both draft q alignment and target p!
     std::vector<int32_t> base_pen_ids;
@@ -1760,13 +1781,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             return false;
         }
         has_stochastic_draft = use_stoch;
-        stats_.prof_dflash_draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
+        round_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
+        stats_.prof_dflash_draft_ms += round_draft_ms;
 
-        // Phase 3: Confidence-gated dynamic verify window V in [3..max_V] (configurable via EXTENSA_SPEC_CONF):
-        // Greedy uses spec_conf_thresh_ (default 0.18, min_V=3); stochastic Block Verification preserves the
-        // baseline inclusive (cum < 0.015 || pr < 0.14) rule unless EXTENSA_SPEC_CONF is explicitly overridden!
-        // SAM V=16 verbatim matches and greedy/stochastic exactness stay 100% intact.
-        if (has_stochastic_draft && !spec_conf_override_) {
+        // Phase 10A: Closed-Form Online Speculative Draft-Width Cost Model (EXTENSA_SPEC_COST_MODEL=1/0, default 1).
+        // Maximizes E[a(v) + 1] / (D + V(v + 1)) using calibrated per-slot conditional acceptance EMAs + live
+        // GPU/CPU verify cost decomposition snapped to N=8 TC tile stairs. Honors explicit EXTENSA_SPEC_CONF override!
+        if (SpecCostModel::enabled() && !spec_conf_override_) {
+            const uint32_t min_v = (has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u;
+            V = drafter_->cost_model(has_stochastic_draft).choose_verify_window(
+                draft_probs, max_V, min_v, has_stochastic_draft);
+        } else if (has_stochastic_draft && !spec_conf_override_) {
             V = compute_stochastic_verify_window(draft_probs, max_V);
         } else {
             V = compute_dynamic_verify_window(draft_probs, max_V, spec_conf_thresh_, /*min_V=*/3u);
@@ -1861,6 +1886,38 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                         if (cand == S::kEosTokenId || cand == S::kEotTokenId) break;
                         branch_b_ids[V_B++] = cand;
                     }
+                } else if (ReAnchorState::enabled() && max_new_tokens >= 3u) {
+                    // Phase 10B (opt-in): Seed Branch B continuation from rejected-row target argmax (1-tok shift)
+                    // or zero-cost Markov selector walk from pos0_alt_tok (budget-matched within max_total_V!).
+                    const auto& ra = drafter_->reanchor_state();
+                    if (ra.rej_count >= 1u && ra.bonus_anchor == anchor_tok && pos0_alt_tok == ra.rej_tokens[0]) {
+                        const uint32_t avail_ra = std::min<uint32_t>({ra.rej_count, 2u, max_new_tokens - 2u});
+                        for (uint32_t k = 0u; k < avail_ra; ++k) {
+                            const int32_t cand = ra.rej_argmax[k];
+                            if (cand < 0 || cand == S::kEosTokenId || cand == S::kEotTokenId) break;
+                            if (V_A + V_B >= max_total_V) {
+                                if (V_A > 4u) --V_A;
+                                else break;
+                            }
+                            branch_b_ids[V_B++] = cand;
+                        }
+                    } else {
+                        int32_t alt_c[2]{-1, -1};
+                        float alt_p[2]{0.0f, 0.0f};
+                        const uint32_t n_alt = drafter_->last_pos0_alt_cont(alt_c, alt_p);
+                        for (uint32_t k = 0u; k < n_alt && V_B < 3u && V_B + 1u < max_new_tokens; ++k) {
+                            const float min_p = (k == 0u) ? 0.35f : 0.45f;
+                            if (alt_c[k] < 0 || alt_p[k] < min_p ||
+                                alt_c[k] == S::kEosTokenId || alt_c[k] == S::kEotTokenId) {
+                                break;
+                            }
+                            if (V_A + V_B >= max_total_V) {
+                                if (V_A > 4u) --V_A;
+                                else break;
+                            }
+                            branch_b_ids[V_B++] = alt_c[k];
+                        }
+                    }
                 }
             } else if (!is_greedy && has_stochastic_draft && gpu_stoch_used && eff_k_cfg <= 64u &&
                        draft_probs[0] < 0.72f && pos0_alt_prob >= 0.12f) {
@@ -1868,6 +1925,23 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 if (V_A >= max_total_V) V_A = max_total_V - 1u;
                 branch_b_ids[0] = pos0_alt_tok;
                 V_B = 1u;
+            }
+        }
+        // Phase 10B (opt-in): Rejected-row insertion re-anchor splice on Branch A tail (0 extra verify cost!).
+        // If previous round inserted 1 token `anchor_tok` before our drafted suffix (draft_ids[0] == ra.rej_tokens[0]),
+        // splice the target's already-computed argmax `ra.rej_argmax` into low-confidence Branch A tail slots.
+        if (ReAnchorState::enabled() && is_greedy && V_B == 0u && V_A >= 3u) {
+            const auto& ra = drafter_->reanchor_state();
+            if (ra.rej_count >= 1u && ra.bonus_anchor == anchor_tok && draft_ids[0] == ra.rej_tokens[0]) {
+                for (uint32_t k = 0u; k < ra.rej_count && k + 1u < V_A - 1u; ++k) {
+                    const int32_t cand = ra.rej_argmax[k];
+                    if (cand < 0 || cand == S::kEosTokenId || cand == S::kEotTokenId) break;
+                    if (draft_probs[k + 1u] < 0.45f && cand != draft_ids[k + 1u]) {
+                        draft_ids[k + 1u] = cand;
+                        break;
+                    }
+                    if (k + 1u < ra.rej_count && draft_ids[k + 1u] != ra.rej_tokens[k + 1u]) break;
+                }
             }
         }
     }
@@ -1906,11 +1980,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
 
     // 3. Exact V-token target verification pass (linear or 2-branch tree forked at anchor!)
     const bool use_fused_lmhead_argmax = !constrained_active && is_greedy && (V <= kMaxVerifyWindow);
-    const bool use_fused_lmhead_topk = false;
+    const bool use_fused_lmhead_topk =
+        !constrained_active && !is_greedy && !has_rep_pen &&
+        params.temperature > 0.0f && eff_k_cfg <= 64u && (V <= kMaxLogitsRows) &&
+        ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) && w_->lm_head.bf16_ref == nullptr;
+    auto* d_fused_tk_ids = use_fused_lmhead_topk ? reinterpret_cast<int32_t*>(d_b_tmp4096_) : nullptr;
+    auto* d_fused_tk_vals = use_fused_lmhead_topk ? (d_b_tmp4096_ + static_cast<size_t>(V) * eff_k_cfg) : nullptr;
+    const double cpu_ms_before_verify = stats_.miss_h2d_ms;
     const auto t_v0 = Clock::now();
     if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy,
                        use_fused_lmhead_argmax ? d_verify_argmax_ids_ : nullptr,
-                       nullptr, nullptr, 0u, branch_split)) {
+                       d_fused_tk_ids, d_fused_tk_vals, use_fused_lmhead_topk ? eff_k_cfg : 0u, branch_split)) {
         return false;
     }
 
@@ -2455,7 +2535,27 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
         }
     }
-    stats_.prof_dflash_verify_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
+    const double round_verify_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
+    const double round_cpu_ms = std::max(0.0, stats_.miss_h2d_ms - cpu_ms_before_verify);
+    stats_.prof_dflash_verify_ms += round_verify_ms;
+
+    // Phase 10B (opt-in): Record rejected Branch-A verify rows & their already-computed target argmaxes!
+    if (drafter_) {
+        auto& ra = drafter_->reanchor_state();
+        ra.clear();
+        if (ReAnchorState::enabled() && is_greedy && !constrained_active && win_branch == 0u &&
+            matched_drafts < n_draft_verify && bonus_tok >= 0 &&
+            bonus_tok != S::kEosTokenId && bonus_tok != S::kEotTokenId) {
+            const uint32_t rej_start = matched_drafts + 1u;  // verify_ids index of first rejected draft token
+            const uint32_t avail = (V_A > rej_start) ? std::min<uint32_t>(V_A - rej_start, ReAnchorState::kMaxRej) : 0u;
+            ra.bonus_anchor = bonus_tok;
+            for (uint32_t k = 0u; k < avail; ++k) {
+                ra.rej_tokens[k] = verify_ids[rej_start + k];
+                ra.rej_argmax[k] = h_verify_argmax_ids_[rej_start + k];
+            }
+            ra.rej_count = avail;
+        }
+    }
 
     // 4. Stop cleanly if any accepted draft token is EOS/EOT (or `</tool_call>` when disable_parallel is active)
     const int32_t* win_drafts = (win_branch == 1u) ? branch_b_ids : draft_ids;
@@ -2485,6 +2585,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // 5. ReplaySSM + Stage 4 R4 immutable commits on dedicated commit_stream_ (linear or winning Branch B!),
     //    fully overlapped behind drafter_->commit(...) + next-round drafter_->draft(...) on stream_!
     const uint32_t branch_b_commit = (win_branch == 1u && accepted > 1u) ? V_A : 0u;
+    double round_rollback_ms = 0.0;
     {
         const auto t_r0 = Clock::now();
         auto launch_deferred_commit = [&]() -> bool {
@@ -2565,13 +2666,28 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             return false;
         }
         ngram_index_range(base_hist_size, base_hist_size + accepted);
-        stats_.prof_dflash_rollback_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_r0).count();
+        round_rollback_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_r0).count();
+        stats_.prof_dflash_rollback_ms += round_rollback_ms;
     }
 
     // 6. Commit the `accepted` real target taps into DFlash2's KV ring (compacting Branch B taps if it won!)
     const auto t_c0 = Clock::now();
     if (!drafter_->commit(accepted, base_pos, stream_, err, branch_b_commit)) return false;
-    stats_.prof_dflash_commit_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_c0).count();
+    const double round_commit_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_c0).count();
+    stats_.prof_dflash_commit_ms += round_commit_ms;
+
+    // Phase 10A: Update online speculative draft-width cost model with live round timing & acceptance!
+    if (drafter_) {
+        const float draft_ov_ms = static_cast<float>(round_draft_ms + round_rollback_ms + round_commit_ms);
+        const bool update_acc = (!ngram_hit && !constrained_active && win_branch == 0u && !stopped_on_draft_eos);
+        drafter_->cost_model(has_stochastic_draft).observe_round(
+            V, n_draft_verify, matched_drafts,
+            update_acc ? draft_probs : nullptr,
+            ngram_hit ? 0.0f : draft_ov_ms,
+            static_cast<float>(round_verify_ms),
+            static_cast<float>(round_cpu_ms),
+            update_acc);
+    }
 
     // Feed newly emitted tokens into dynamic draft supplement + online vocab widening hysteresis
     if (drafter_) {
