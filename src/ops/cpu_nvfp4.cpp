@@ -230,7 +230,8 @@ void quantize_split_bf16_q8_16(const uint16_t* EXTENSA_RESTRICT x,
                                float* EXTENSA_RESTRICT scales) {
     const uint32_t ng = n >> 4;
     for (uint32_t g = 0; g < ng; ++g) {
-        quantize_one_group_bf16_q8_16(x + g * 16u, q_even + g * 8u, q_odd + g * 8u, bias12[g], scales[g]);
+        const uint32_t slot = avx2_group_slot(g, ng);
+        quantize_one_group_bf16_q8_16(x + g * 16u, q_even + g * 8u, q_odd + g * 8u, bias12[slot], scales[slot]);
     }
 }
 
@@ -621,7 +622,11 @@ inline void unpack_nvfp4_row_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
                            _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r1, kMask0F)));
         _mm256_store_si256(reinterpret_cast<__m256i*>(u_od + g * 8u + 32u),
                            _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r1, 4), kMask0F)));
+#ifdef __AVXVNNI__
         _mm256_store_ps(wsc + g, decode_ue4m3_x8_avx2(w_scales + g));
+#else
+        _mm256_store_ps(wsc + g, decode_ue4m3_x8_interleaved_avx2(w_scales + g));
+#endif
     }
 }
 
@@ -681,7 +686,11 @@ inline void nvfp4_preunpacked_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT u0_ev,
             const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
             const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
+#ifdef __AVXVNNI__
             const __m256i d8 = dot8_vnni_u8(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
+#else
+            const __m256i d8 = dot8_avx2_interleaved(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
+#endif
             a0[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(ws0, xsc), a0[k]);
         }
 
@@ -700,7 +709,11 @@ inline void nvfp4_preunpacked_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT u0_ev,
             const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
             const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
+#ifdef __AVXVNNI__
             const __m256i d8 = dot8_vnni_u8(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
+#else
+            const __m256i d8 = dot8_avx2_interleaved(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
+#endif
             a1[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(ws1, xsc), a1[k]);
         }
     }
@@ -1503,8 +1516,8 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
                 quantize_one_group_q8_16(sw16,
                                          pf_inter_q8_even_.data() + p_g * 8u,
                                          pf_inter_q8_odd_.data() + p_g * 8u,
-                                         pf_inter_bias12_[p_g],
-                                         pf_inter_scales_[p_g]);
+                                         pf_inter_bias12_[p_g - g_idx + avx2_group_slot(g_idx, inter_groups)],
+                                         pf_inter_scales_[p_g - g_idx + avx2_group_slot(g_idx, inter_groups)]);
             } else {
                 alignas(32) float g16[kTokTile][16];
                 alignas(32) float u16[kTokTile][16];
@@ -1567,8 +1580,8 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
                         quantize_one_group_q8_16(sw16,
                                                  pf_inter_q8_even_.data() + p_g * 8u,
                                                  pf_inter_q8_odd_.data() + p_g * 8u,
-                                                 pf_inter_bias12_[p_g],
-                                                 pf_inter_scales_[p_g]);
+                                                 pf_inter_bias12_[p_g - g_idx + avx2_group_slot(g_idx, inter_groups)],
+                                                 pf_inter_scales_[p_g - g_idx + avx2_group_slot(g_idx, inter_groups)]);
                     }
                 }
             }
