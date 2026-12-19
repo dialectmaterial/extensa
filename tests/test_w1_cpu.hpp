@@ -8,6 +8,7 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
+#include "test_fp16_scalar.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -176,6 +177,7 @@ inline uint16_t f32_to_bf16_ref(float v) {
 }
 
 inline void run_w1_cpu_tests_and_microbench() {
+    EXTENSA_ASSERT(test_fp16_scalar_rounding());
     using namespace extensa;
     using namespace extensa::ops;
     using namespace extensa::models::qwen4_moe;
