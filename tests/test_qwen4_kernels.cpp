@@ -3888,6 +3888,17 @@ void test_v08_b3_b7_vram_cache_parity() {
             ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
         }
         PinnedArena arena;
+#ifdef _WIN32
+        EXTENSA_ASSERT(!arena.init_file_backed(
+            tmp_path.string(), 0ull, 65536ull, MapAdvice::Random, err));
+        EXTENSA_ASSERT(err.find("not supported on Windows") != std::string::npos);
+        EXTENSA_ASSERT(!arena.is_file_backed());
+        err.clear();
+        arena.release();
+        std::error_code ec;
+        fs::remove(tmp_path, ec);
+        std::printf("[PASS] v08_b5_mmap_unsupported_windows\n");
+#else
         EXTENSA_ASSERT_MSG(arena.init_file_backed(tmp_path.string(), 0ull, 65536ull, MapAdvice::Random, err), err.c_str());
         EXTENSA_ASSERT(arena.is_file_backed());
         volatile uint8_t touch = arena.host_base()[0] ^ arena.host_base()[65535];
@@ -3899,6 +3910,7 @@ void test_v08_b3_b7_vram_cache_parity() {
         std::error_code ec;
         fs::remove(tmp_path, ec);
         std::printf("[PASS] v08_b5_mmap_mincore_dontneed\n");
+#endif
     }
 
     VramArena arena;

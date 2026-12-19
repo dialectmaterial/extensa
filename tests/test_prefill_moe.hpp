@@ -7,6 +7,7 @@
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
+#include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 #include "extensa/ops/fp8_pack.hpp"
@@ -589,22 +590,25 @@ inline void run_all_prefill_moe_tests() {
     void* stream = nullptr;
     EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
     test_l2_discard_safety(stream);
-#ifndef _WIN32
     const char* prev_2t = std::getenv("EXTENSA_MOE_PREFILL_FP4_2TERM");
+    const bool had_2t = prev_2t != nullptr;
     const std::string prev_2t_s = prev_2t ? prev_2t : "";
+
     const char* prev_hc = std::getenv("EXTENSA_PREFILL_HC_FP8TC");
+    const bool had_hc = prev_hc != nullptr;
     const std::string prev_hc_s = prev_hc ? prev_hc : "";
-    setenv("EXTENSA_MOE_PREFILL_FP4_2TERM", "1", 1);
-    setenv("EXTENSA_PREFILL_HC_FP8TC", "1", 1);
-#endif
+
+    compat::set_env("EXTENSA_MOE_PREFILL_FP4_2TERM", "1");
+    compat::set_env("EXTENSA_PREFILL_HC_FP8TC", "1");
+
     test_moe_prefill_fp4_2term(stream);
     test_hc_prefill_fp8tc(stream);
-#ifndef _WIN32
-    if (prev_2t) setenv("EXTENSA_MOE_PREFILL_FP4_2TERM", prev_2t_s.c_str(), 1);
-    else unsetenv("EXTENSA_MOE_PREFILL_FP4_2TERM");
-    if (prev_hc) setenv("EXTENSA_PREFILL_HC_FP8TC", prev_hc_s.c_str(), 1);
-    else unsetenv("EXTENSA_PREFILL_HC_FP8TC");
-#endif
+
+    if (had_2t) compat::set_env("EXTENSA_MOE_PREFILL_FP4_2TERM", prev_2t_s.c_str());
+    else compat::unset_env("EXTENSA_MOE_PREFILL_FP4_2TERM");
+
+    if (had_hc) compat::set_env("EXTENSA_PREFILL_HC_FP8TC", prev_hc_s.c_str());
+    else compat::unset_env("EXTENSA_PREFILL_HC_FP8TC");
     cuda_stream_destroy(stream);
 }
 
