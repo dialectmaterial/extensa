@@ -397,6 +397,13 @@ bool PinnedArena::copy_h2d_batch_async(const H2DBatchCopy* copies, size_t count,
         return true;
     };
 
+#if defined(_WIN32)
+    // Avoid asynchronous batch-copy failures with registered host memory.
+    if (!registered_slabs_.empty()) {
+        return fallback_individual();
+    }
+#endif
+
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
     const int mode = read_dma_batch_mode();
     static std::atomic<bool> s_batch_runtime_disabled{false};
