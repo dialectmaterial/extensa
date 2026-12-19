@@ -3012,20 +3012,6 @@ __device__ __forceinline__ uint8_t moe2_cvt_e2m1_pair(float lo, float hi) {
     return static_cast<uint8_t>(packed & 0xffu);
 }
 
-__device__ __forceinline__ uint32_t moe2_bf16x2_from_e2m1x2(uint32_t byte_val) {
-    uint32_t r;
-    asm("{\n"
-        ".reg .b8 b0;\n"
-        "cvt.u8.u32 b0, %1;\n"
-        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
-        "}"
-        : "=r"(r)
-        : "r"(byte_val));
-    return r;
-}
-
-__device__ __forceinline__ float moe2_bf_lo(uint32_t u) { return __uint_as_float(u << 16); }
-__device__ __forceinline__ float moe2_bf_hi(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
 
 __device__ __forceinline__ int moe2_swz64(int row, int seg16) {
     return row * 64 + ((seg16 ^ (row & 3)) << 4);
@@ -3063,9 +3049,9 @@ __device__ __forceinline__ void moe2_quant_block16_2term(
     for (int i = 0; i < 8; ++i) {
         const uint8_t pb = moe2_cvt_e2m1_pair(v[2 * i] * inv_hi, v[2 * i + 1] * inv_hi);
         bhi[i] = pb;
-        const uint32_t d = moe2_bf16x2_from_e2m1x2(pb);
-        const float r0 = fmaf(-moe2_bf_lo(d), eff_hi, v[2 * i]);
-        const float r1 = fmaf(-moe2_bf_hi(d), eff_hi, v[2 * i + 1]);
+        const float2 d = fp4x2_to_f32x2(pb);
+        const float r0 = fmaf(-d.x, eff_hi, v[2 * i]);
+        const float r1 = fmaf(-d.y, eff_hi, v[2 * i + 1]);
         rem[2 * i] = r0;
         rem[2 * i + 1] = r1;
         rmax = fmaxf(rmax, fmaxf(fabsf(r0), fabsf(r1)));

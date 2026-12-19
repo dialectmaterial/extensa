@@ -1591,7 +1591,7 @@ __device__ __forceinline__ void cp_async_wait() {
 
 __device__ __forceinline__ void atomic_add_f32x2(float* dst, float v0, float v1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("red.relaxed.gpu.global.add.noftz.v2.f32 [%0], {%1, %2};"
+    asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};"
                  :: "l"(dst), "f"(v0), "f"(v1) : "memory");
 #else
     atomicAdd(dst, v0);
