@@ -537,6 +537,29 @@ int main(int argc, char** argv) {
     test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_decode_abort_and_restore();
+    {
+        using namespace extensa::models::qwen4_moe;
+        VisionConfig cfg{};
+        RgbImage image{1920, 1080, {}};
+        ImageGridTHW grid{};
+        std::string err;
+        EXTENSA_ASSERT(plan_image_grid(image, cfg, 4194304, 0, grid, err));
+        EXTENSA_ASSERT(grid.merged_tokens() == 60 * 34);
+        EXTENSA_ASSERT(plan_image_grid(image, cfg, 4194304, 256, grid, err));
+        EXTENSA_ASSERT(grid.merged_tokens() <= 256 && grid.num_patches() <= 1024);
+        EXTENSA_ASSERT(plan_image_grid(image, cfg, 131072, 800, grid, err));
+        EXTENSA_ASSERT(grid.merged_tokens() <= 128);
+        image = {200, 1, {}};
+        EXTENSA_ASSERT(plan_image_grid(image, cfg, 4194304, 64, grid, err));
+        EXTENSA_ASSERT(grid.merged_tokens() <= 64);
+        image = {201, 1, {}};
+        EXTENSA_ASSERT(!plan_image_grid(image, cfg, 4194304, 256, grid, err));
+        image = {256, 256, std::vector<uint8_t>(256 * 256 * 3, 42)};
+        PreprocessedImage original, bounded;
+        EXTENSA_ASSERT(preprocess_image(image, cfg, original, err));
+        EXTENSA_ASSERT(preprocess_image(image, cfg, bounded, err, 4194304, 1));
+        EXTENSA_ASSERT(bounded.grid.merged_tokens() == 64 && original.patches == bounded.patches);
+    }
     test_sleeping_weights();
     test_p1_ple_cache_layout();
     test_track_bc_stoch_tree_tvd_cpu();

@@ -1561,25 +1561,43 @@ RgbImage resize_rgb_bicubic(const RgbImage& src, uint32_t dst_w, uint32_t dst_h)
     return dst;
 }
 
+bool plan_image_grid(const RgbImage& img, const VisionConfig& cfg, uint64_t max_pixels_override,
+                     uint32_t token_limit, ImageGridTHW& grid, std::string& err) {
+    const uint32_t factor = cfg.patch_size * cfg.spatial_merge_size;
+    const uint64_t unit = static_cast<uint64_t>(factor) * factor;
+    uint64_t max_px = max_pixels_override ? std::min(cfg.max_pixels, max_pixels_override) : cfg.max_pixels;
+    if (token_limit && unit && token_limit <= max_px / unit) {
+        max_px = std::min(max_px, std::max(cfg.min_pixels, token_limit * unit));
+    }
+    uint32_t rh = 0, rw = 0;
+    if (!smart_resize(img.height, img.width, factor, cfg.min_pixels, max_px, rh, rw, err)) return false;
+    // Very thin images and minimum-size upscaling can round past the requested limit.
+    if (token_limit && static_cast<uint64_t>(rh) * rw > max_px) {
+        const auto cells = std::max<uint64_t>(1, max_px / unit);
+        auto& longer = rh >= rw ? rh : rw;
+        const auto shorter = std::min(rh, rw) / factor;
+        longer = static_cast<uint32_t>(std::max<uint64_t>(1, cells / shorter) * factor);
+    }
+    grid = ImageGridTHW{1u, rh / cfg.patch_size, rw / cfg.patch_size};
+    return true;
+}
+
 bool preprocess_image(const RgbImage& img,
                       const VisionConfig& cfg,
                       PreprocessedImage& out,
                       std::string& err,
-                      uint64_t max_pixels_override) {
-    const uint32_t factor = cfg.patch_size * cfg.spatial_merge_size;
-    const uint64_t max_px = (max_pixels_override > 0) ? std::min(cfg.max_pixels, max_pixels_override) : cfg.max_pixels;
-    uint32_t rh = 0, rw = 0;
-    if (!smart_resize(img.height, img.width, factor, cfg.min_pixels, max_px, rh, rw, err)) return false;
-
-    const RgbImage resized = resize_rgb_bicubic(img, rw, rh);
-    const uint32_t grid_h = rh / cfg.patch_size;
-    const uint32_t grid_w = rw / cfg.patch_size;
+                      uint64_t max_pixels_override,
+                      uint32_t token_limit) {
+    if (!plan_image_grid(img, cfg, max_pixels_override, token_limit, out.grid, err)) return false;
+    const uint32_t grid_h = out.grid.h;
+    const uint32_t grid_w = out.grid.w;
+    const uint32_t rw = grid_w * cfg.patch_size;
+    const RgbImage resized = resize_rgb_bicubic(img, rw, grid_h * cfg.patch_size);
     const uint32_t ms = cfg.spatial_merge_size;
     const uint32_t ps = cfg.patch_size;
     const uint32_t tp = cfg.temporal_patch_size;
     const uint32_t patch_dim = cfg.patch_input_dim();
 
-    out.grid = ImageGridTHW{1u, grid_h, grid_w};
     out.patches.resize(static_cast<size_t>(grid_h) * grid_w * patch_dim);
 
     const float inv255 = 1.0f / 255.0f;

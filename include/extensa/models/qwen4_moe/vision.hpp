@@ -118,11 +118,17 @@ bool smart_resize(uint32_t height,
 
 RgbImage resize_rgb_bicubic(const RgbImage& src, uint32_t dst_w, uint32_t dst_h);
 
+// Grid planning does not allocate or touch the RGB payload. A zero token limit
+// preserves the model's smart_resize policy, including its minimum pixel count.
+bool plan_image_grid(const RgbImage& img, const VisionConfig& cfg, uint64_t max_pixels_override,
+                     uint32_t token_limit, ImageGridTHW& grid, std::string& err);
+
 bool preprocess_image(const RgbImage& img,
                       const VisionConfig& cfg,
                       PreprocessedImage& out,
                       std::string& err,
-                      uint64_t max_pixels_override = 0);
+                      uint64_t max_pixels_override = 0,
+                      uint32_t token_limit = 0);
 
 // Deterministic, conversation-length-invariant per-image max_pixels cap.
 // Independent of total image count and runtime elastic KV shrink so earlier images in multi-turn

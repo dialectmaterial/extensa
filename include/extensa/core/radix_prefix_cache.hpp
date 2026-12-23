@@ -23,7 +23,7 @@ namespace extensa {
 struct ImageSpanKey {
     uint32_t start_pos{0};     // index of first image_token_id in expanded token sequence
     uint32_t token_count{0};   // number of image_token_id tokens for this image
-    uint64_t hash_lo{0};       // 128-bit FastHash64 over (grid.t, grid.h, grid.w, preprocessed patches)
+    uint64_t hash_lo{0};       // 128-bit FastHash64 over decoded dimensions, target grid and RGB bytes
     uint64_t hash_hi{0};
 
     bool operator==(const ImageSpanKey& o) const {

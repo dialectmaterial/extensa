@@ -157,6 +157,8 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 
 ### HTTP Endpoints (`extensa serve`)
 
+**Repeated images.** Qwen4 checks decoded RGB and the target grid before building vision patches. Reusing an embedding still requires HTTP image decoding and can require language-model prefill if the text prefix changed. To trade image detail for fewer visual tokens, set [`EXTENSA_VISION_MAX_TOKENS`](docs/ENV.md) per server. The default preserves automatic sizing. For example, `256` fits a 1024-patch bucket with 2×2 merging. This can reduce small-text accuracy. The [image replay probe](tools/check_vision_replay.py) checks identical images and a same-size replacement.
+
 - `POST /v1/chat/completions` — OpenAI Chat Completions (SSE streaming with prefill `: keepalive` comments, `<think>` separation, `reasoning_effort`, streaming `tool_calls`, forced `tool_choice`, `response_format` JSON / JSON Schema, exact SSE `stop` sequences).
 - `POST /v1/responses` — OpenAI Responses API (used by Codex CLI).
 - `POST /v1/messages` & `POST /v1/messages/count_tokens` — Anthropic Messages API (SSE event stream with prefill `: keepalive` comments, `thinking`, `output_config.effort`, streaming `tool_use` / `tool_result`, multimodal inputs, `x-api-key` auth).

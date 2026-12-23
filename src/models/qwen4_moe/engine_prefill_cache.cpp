@@ -18,6 +18,7 @@
 #include "extensa/server/tool_choice.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -690,11 +691,16 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         : (256ull << 20);
     const uint64_t stable_px_cap = compute_stable_image_max_pixels(vcfg, max_ctx_, init_avail_vram);
 
-    std::vector<PreprocessedImage> preproc(images.size());
+    uint32_t token_limit = 0;
+    if (const char* value = std::getenv("EXTENSA_VISION_MAX_TOKENS"); value && *value) {
+        const char* end = value + std::strlen(value);
+        const auto parsed = std::from_chars(value, end, token_limit);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) token_limit = 0;
+    }
+    uint64_t image_cap = stable_px_cap;
     std::vector<ImageGridTHW> grids(images.size());
     for (size_t i = 0; i < images.size(); ++i) {
-        if (!preprocess_image(images[i], vcfg, preproc[i], err, stable_px_cap)) return false;
-        grids[i] = preproc[i].grid;
+        if (!plan_image_grid(images[i], vcfg, image_cap, token_limit, grids[i], err)) return false;
     }
 
     out_expanded_ids = unexpanded_prompt_ids;
@@ -706,9 +712,9 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         const uint64_t fallback_px_cap = std::max<uint64_t>(
             vcfg.min_pixels, std::min<uint64_t>(stable_px_cap, ctx_tok_budget * px_per_tok));
         if (fallback_px_cap < stable_px_cap) {
+            image_cap = fallback_px_cap;
             for (size_t i = 0; i < images.size(); ++i) {
-                if (!preprocess_image(images[i], vcfg, preproc[i], err, fallback_px_cap)) return false;
-                grids[i] = preproc[i].grid;
+                if (!plan_image_grid(images[i], vcfg, image_cap, token_limit, grids[i], err)) return false;
             }
             out_expanded_ids = unexpanded_prompt_ids;
             if (!expand_image_pads(out_expanded_ids, grids, vcfg, err)) return false;
@@ -725,7 +731,8 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
     if (!compute_mrope_positions(out_expanded_ids, grids, vcfg, full_pos3d, rope_delta, err)) return false;
 
     // Build deterministic 128-bit content-addressed spans for every image in `out_expanded_ids`.
-    // Hashing post-preprocess `preproc[i]` ensures any resolution/max_px_cap change invalidates cleanly.
+    // Hash the decoded RGB, source dimensions and final grid. Within one engine the
+    // transform is deterministic. This permits cache lookup before resizing or patchification.
     std::vector<ImageSpanKey> cur_spans;
     cur_spans.reserve(images.size());
     {
@@ -739,16 +746,13 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
             }
             FastHash64 h1(0x9E3779B97F4A7C15ull);
             FastHash64 h2(0xD1B54A32D192ED03ull);
-            h1.update_pod(grids[i].t);
-            h1.update_pod(grids[i].h);
-            h1.update_pod(grids[i].w);
-            h2.update_pod(grids[i].t);
-            h2.update_pod(grids[i].h);
-            h2.update_pod(grids[i].w);
-            if (!preproc[i].patches.empty()) {
-                const size_t pbytes = preproc[i].patches.size() * sizeof(float);
-                h1.update(preproc[i].patches.data(), pbytes);
-                h2.update(preproc[i].patches.data(), pbytes);
+            for (auto* hash : {&h1, &h2}) {
+                hash->update_pod(images[i].width);
+                hash->update_pod(images[i].height);
+                hash->update_pod(grids[i].t);
+                hash->update_pod(grids[i].h);
+                hash->update_pod(grids[i].w);
+                hash->update(images[i].pixels.data(), images[i].pixels.size());
             }
             ImageSpanKey sp;
             sp.start_pos = static_cast<uint32_t>(scan);
@@ -872,7 +876,15 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
 
     std::vector<PreprocessedImage> miss_preproc;
     miss_preproc.reserve(miss_indices.size());
-    for (size_t idx : miss_indices) miss_preproc.push_back(preproc[idx]);
+    for (size_t idx : miss_indices) {
+        if (cancel.is_cancelled()) {
+            if (out_cancelled) *out_cancelled = true;
+            err = "cancelled";
+            return false;
+        }
+        if (!preprocess_image(images[idx], vcfg, miss_preproc.emplace_back(), err, image_cap, token_limit))
+            return false;
+    }
 
     // Launch async Intel NPU Vision ONLY for uncached images (0 ms when all images are already cached!).
     const bool launch_npu_async = !miss_preproc.empty() && vision_.can_encode_on_npu(miss_preproc);
