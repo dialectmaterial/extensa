@@ -2370,7 +2370,24 @@ void test_stage3_serial_gpu_kernels() {
                     max_diff_swiglu, max_diff_pair);
     }
 
-    // 2. Persistent 104-CTA fused Q6_32 lm_head argmax & top-64 exact parity vs gemv_q6_batch + argmax/topk_batch_f32
+    // Standalone kernel tests do not necessarily load a model before sizing workspace.
+    ops::cache_decode_grid_hint();
+    const bool large = ops::large_blackwell_decode();
+    for (uint32_t b = 1; b <= 8; ++b) {
+        for (uint32_t k = 1; k <= 64; ++k) {
+            const uint64_t bytes = ops::gemv_q6_lmhead_topk_scratch_bytes(2048, b, k);
+            const uint32_t ctas = !large ? 104u : (b * k <= 256u ? 336u : 240u);
+            EXTENSA_ASSERT(bytes == b * 4096ull + ctas * b * k * sizeof(uint64_t));
+            EXTENSA_ASSERT(bytes <= (1ull << 20));
+        }
+    }
+    const uint64_t screen = ops::gemv_q6_lmhead_screen_scratch_bytes(248320, 2048, 8);
+    EXTENSA_ASSERT(screen == (large ? 6405632ull : 5440512ull));
+    EXTENSA_ASSERT(screen <= 8ull * 248320 * sizeof(float));
+    EXTENSA_ASSERT(ops::draft_lmhead_scratch_floats(8) <=
+                   dflash2_kernels::topk_logprobs_scratch_floats(8, 248320, 64));
+
+    // 2. Fused Q6_32 lm_head argmax & top-64 exact parity vs gemv_q6_batch + argmax/topk_batch_f32
     {
         const uint32_t B = 7u, R = 16384u, C = 2048u, K = 64u;
         std::vector<uint16_t> h_w(static_cast<size_t>(R) * C);
@@ -2383,7 +2400,8 @@ void test_stage3_serial_gpu_kernels() {
         auto* d_w_bf16 = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(R) * C * 2ull, 256));
         auto* d_x = static_cast<float*>(arena.alloc(static_cast<uint64_t>(B) * C * 4ull, 256));
         auto* d_logits = static_cast<float*>(arena.alloc(static_cast<uint64_t>(B) * R * 4ull, 256));
-        auto* d_scratch = arena.alloc(1ull << 20, 256);
+        const uint64_t ws = std::max<uint64_t>(1ull << 20, ops::gemv_q6_lmhead_topk_scratch_bytes(C, B, K));
+        auto* d_scratch = arena.alloc(ws, 256);
         auto* d_ref_arg = static_cast<int32_t*>(arena.alloc(B * 4ull, 256));
         auto* d_got_arg = static_cast<int32_t*>(arena.alloc(B * 4ull, 256));
         auto* d_ref_ids = static_cast<int32_t*>(arena.alloc(B * K * 4ull, 256));
@@ -2429,12 +2447,55 @@ void test_stage3_serial_gpu_kernels() {
         EXTENSA_ASSERT(max_vdiff == 0.0f);
         std::printf("[PASS] stage3_q6_lmhead_fused_argmax_topk (B=%u R=%u K=%u, 100%% bit-exact IDs & val_diff=%.2e)\n",
                     B, R, K, max_vdiff);
+
+        if (dflash2_kernels::df2_fast_tc_supported()) {
+            constexpr uint32_t DK = 16u;
+            auto* d_half = static_cast<uint16_t*>(arena.alloc(B * C * sizeof(uint16_t), 256));
+            auto* d_lse = static_cast<float*>(arena.alloc(B * sizeof(float), 256));
+            EXTENSA_ASSERT(ops::draft_lmhead_scratch_floats(B) * sizeof(float) <= ws);
+            EXTENSA_ASSERT_MSG(ops::convert_f32_to_f16(d_x, d_half, B * C, nullptr, err), err.c_str());
+            std::vector<float> logits(B * R), lse(B), plain_lse, plain_lp;
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(logits.data(), d_logits, logits.size() * sizeof(float), err), err.c_str());
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass) {
+                    EXTENSA_ASSERT_MSG(ops::q6_repack_bitplane_inplace(q6, nullptr, err), err.c_str());
+                    EXTENSA_ASSERT_MSG(ops::gemv_q6_lmhead_screened_argmax_batch(
+                        q6, d_x, B, d_scratch, d_got_arg, nullptr, err), err.c_str());
+                    EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_arg.data(), d_got_arg, B * sizeof(int32_t), err), err.c_str());
+                    EXTENSA_ASSERT(got_arg == ref_arg);
+                }
+                EXTENSA_ASSERT_MSG(dflash2_kernels::df2_lmhead_bp_topk_lse(
+                    q6, R, nullptr, nullptr, 0, d_half, B, DK, static_cast<float*>(d_scratch),
+                    d_got_ids, d_got_vals, d_lse, nullptr, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_ids.data(), d_got_ids, B * DK * sizeof(int32_t), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_vals.data(), d_got_vals, B * DK * sizeof(float), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(lse.data(), d_lse, B * sizeof(float), err), err.c_str());
+                for (uint32_t b = 0; b < B; ++b) {
+                    double sum = 0;
+                    for (uint32_t r = 0; r < R; ++r)
+                        sum += std::exp(static_cast<double>(logits[b * R + r]) - ref_vals[b * K]);
+                    EXTENSA_ASSERT(std::fabs(lse[b] - (ref_vals[b * K] + std::log(sum))) < 1e-4);
+                    for (uint32_t k = 0; k < DK; ++k) {
+                        EXTENSA_ASSERT(got_ids[b * DK + k] == ref_ids[b * K + k]);
+                        EXTENSA_ASSERT(got_vals[b * DK + k] == ref_vals[b * K + k] - lse[b]);
+                    }
+                }
+                if (!pass) {
+                    plain_lse = lse;
+                    plain_lp.assign(got_vals.begin(), got_vals.begin() + B * DK);
+                } else {
+                    EXTENSA_ASSERT(std::memcmp(lse.data(), plain_lse.data(), B * sizeof(float)) == 0);
+                    EXTENSA_ASSERT(std::memcmp(got_vals.data(), plain_lp.data(), B * DK * sizeof(float)) == 0);
+                }
+            }
+            ops::q6_unregister_bitplane(q6.blocks);
+        }
     }
 
     // 2b. Two-stage pipelined persistent top-K (EXTENSA_LMHEAD_TOPK_PIPE): Pipe=1 bit-exact vs Pipe=0 for
-    //     B=1..8 x K={1,16,40,64} on Q6_32 AND bit-plane layouts (R = 3 full 104-CTA steps + ragged 37-row tail).
+    //     B=1..8 x K={1,16,40,64} on Q6_32 AND bit-plane layouts, with a ragged tail.
     {
-        const uint32_t R = 104u * 16u * 3u + 37u, C = 2048u, MAX_B = 8u, MAX_K = 64u;
+        const uint32_t R = ops::lmhead_screen_ctas() * 16u * 3u + 37u, C = 2048u, MAX_B = 8u, MAX_K = 64u;
         const uint32_t kKs[4] = {1u, 16u, 40u, 64u};
         std::vector<uint16_t> h_w(static_cast<size_t>(R) * C);
         std::vector<float> h_x(static_cast<size_t>(MAX_B) * C);
@@ -2442,10 +2503,10 @@ void test_stage3_serial_gpu_kernels() {
         for (auto& v : h_x) v = nd(rng);
 
         VramArena arena;
-        EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());
+        EXTENSA_ASSERT_MSG(arena.init((large ? 96ull : 64ull) << 20, err), err.c_str());
         auto* d_w_bf16 = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(R) * C * 2ull, 256));
         auto* d_x = static_cast<float*>(arena.alloc(static_cast<uint64_t>(MAX_B) * C * 4ull, 256));
-        auto* d_scratch = arena.alloc(1ull << 20, 256);
+        auto* d_scratch = arena.alloc(ops::gemv_q6_lmhead_topk_scratch_bytes(C, MAX_B, MAX_K), 256);
         auto* d_ids = static_cast<int32_t*>(arena.alloc(MAX_B * MAX_K * 4ull, 256));
         auto* d_vals = static_cast<float*>(arena.alloc(MAX_B * MAX_K * 4ull, 256));
         ops::Q6Matrix q6{};
@@ -4760,7 +4821,7 @@ void test_blackwell_graph_d3_d5_parity() {
         const uint64_t scr_bytes = ops::gemv_q6_lmhead_screen_scratch_bytes(R, C, MAX_B, K);
         const uint64_t full_topk_ws = std::max<uint64_t>(
             scr_bytes,
-            static_cast<uint64_t>(104u) * MAX_B * K * sizeof(uint64_t) + 65536u);
+            ops::gemv_q6_lmhead_topk_scratch_bytes(C, MAX_B, K));
         VramArena arena;
         EXTENSA_ASSERT_MSG(arena.init(align_up(static_cast<uint64_t>(R) * C * 2u + w.data_bytes() +
                                                w.row_scale_bytes() + full_topk_ws + (8ull << 20), 256u), err),

@@ -654,12 +654,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint32_t greedy_rel_k = 20u;
     const uint32_t lmhead_topk_k = use_greedy_relaxed ? greedy_rel_k : eff_k_cfg;
     const bool use_fused_lmhead_argmax = !constrained_active && is_greedy && !use_greedy_relaxed && (V <= kMaxVerifyWindow);
-    // Sampled multi-row verify can reuse d_logits_ and the exact GPU top-K below.
-    // The full grid exposes 15,520 tiles instead of 104 persistent CTAs.
+    // On large Blackwell use fused sampled verify only when the full 336-CTA grid fits.
     const bool use_fused_lmhead_topk =
         !constrained_active && !has_rep_pen && (V <= kMaxLogitsRows) &&
         ((!is_greedy && params.temperature > 0.0f && eff_k_cfg <= 64u &&
-          (V == 1u || !ops::large_blackwell_decode())) || use_greedy_relaxed) &&
+          (V * lmhead_topk_k <= 256u || !ops::large_blackwell_decode())) || use_greedy_relaxed) &&
         ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
         w_->lm_head.bf16_ref == nullptr;
     auto* d_fused_tk_ids = use_fused_lmhead_topk ? reinterpret_cast<int32_t*>(d_b_tmp4096_) : nullptr;

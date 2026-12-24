@@ -4940,7 +4940,12 @@ __device__ __forceinline__ void df2_lmhead_resolve_tile(uint32_t tile,
     r1_s = r1_ok ? static_cast<uint32_t>(id1) : 0u;
 }
 
-template <bool BitPlane>
+// Preserve the original 256-way FP32 online LSE order on large Blackwell.
+// Extra CTAs take the odd rows of the first 80 tile streams. The last XOR-1
+// merge of those streams moves to the finalizer; top-K uses all 336 lists.
+constexpr uint32_t kDraftLseStreams = 256u;
+
+template <bool BitPlane, bool Split>
 __global__ void __launch_bounds__(128, 4)
 df2_lmhead_bp_topk_lse_kernel(const uint8_t* __restrict__ blocks,
                               const float* __restrict__ r_scales,
@@ -4970,13 +4975,19 @@ df2_lmhead_bp_topk_lse_kernel(const uint8_t* __restrict__ blocks,
     const auto* plain_base = reinterpret_cast<const ::extensa::ops::detail::Q6Block1024Pod*>(blocks);
 
     const uint32_t n_main_tiles = (eff_vocab + 15u) >> 4;
+    const uint32_t stride = Split ? kDraftLseStreams : gridDim.x;
+    const bool odd = Split && blockIdx.x >= stride;
+    const uint32_t first = odd ? blockIdx.x - stride : blockIdx.x;
+    // Adjacent groups share a weight load on split tiles. Only the owning
+    // group publishes its ID, so no duplicate enters top-K or the LSE.
+    const uint32_t row_group = first < gridDim.x - stride ? ((g & ~1u) | uint32_t(odd)) : g;
 
     // 2-stage register pipeline prologue: preload static tile-0 blk-0 weights BEFORE pdl_wait()!
     Df2LmheadStage stage{};
-    if (blockIdx.x < n_main_tiles) {
-        const uint32_t row0 = blockIdx.x * 16u;
-        const uint32_t r0_s = (row0 + g < eff_vocab) ? (row0 + g) : 0u;
-        const uint32_t r1_s = (row0 + g + 8u < eff_vocab) ? (row0 + g + 8u) : 0u;
+    if (first < n_main_tiles) {
+        const uint32_t row0 = first * 16u + row_group;
+        const uint32_t r0_s = (row0 < eff_vocab) ? row0 : 0u;
+        const uint32_t r1_s = (row0 + 8u < eff_vocab) ? (row0 + 8u) : 0u;
         df2_lmhead_load_stage<BitPlane>(stage, p0_base, p1_base, plain_base, r0_s, r1_s, 0u, nblk, warp, c);
     }
 
@@ -4988,10 +4999,9 @@ df2_lmhead_bp_topk_lse_kernel(const uint8_t* __restrict__ blocks,
     const uint32_t n_supp_tiles = (n_supp + 15u) >> 4;
     const uint32_t total_tiles = n_main_tiles + n_supp_tiles;
 
-    // Handle edge case where blockIdx.x >= n_main_tiles but < total_tiles (never true for 40K vocab).
-    if (blockIdx.x >= n_main_tiles && blockIdx.x < total_tiles) {
+    if (first >= n_main_tiles && first < total_tiles) {
         int32_t id0, id1; bool r0_ok, r1_ok; uint32_t r0_s, r1_s;
-        df2_lmhead_resolve_tile(blockIdx.x, n_main_tiles, eff_vocab, total_rows, n_supp, supp_ids, g,
+        df2_lmhead_resolve_tile(first, n_main_tiles, eff_vocab, total_rows, n_supp, supp_ids, row_group,
                                 id0, id1, r0_ok, r1_ok, r0_s, r1_s);
         df2_lmhead_load_stage<BitPlane>(stage, p0_base, p1_base, plain_base, r0_s, r1_s, 0u, nblk, warp, c);
     }
@@ -5009,18 +5019,18 @@ df2_lmhead_bp_topk_lse_kernel(const uint8_t* __restrict__ blocks,
     int32_t cur_id0 = -1, cur_id1 = -1;
     bool cur_r0_ok = false, cur_r1_ok = false;
     uint32_t cur_r0_s = 0u, cur_r1_s = 0u;
-    if (blockIdx.x < total_tiles) {
-        df2_lmhead_resolve_tile(blockIdx.x, n_main_tiles, eff_vocab, total_rows, n_supp, supp_ids, g,
+    if (first < total_tiles) {
+        df2_lmhead_resolve_tile(first, n_main_tiles, eff_vocab, total_rows, n_supp, supp_ids, row_group,
                                 cur_id0, cur_id1, cur_r0_ok, cur_r1_ok, cur_r0_s, cur_r1_s);
     }
 
-    for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
-        const uint32_t next_tile = tile + gridDim.x;
+    for (uint32_t tile = first; tile < total_tiles; tile += stride) {
+        const uint32_t next_tile = tile + stride;
         int32_t nxt_id0 = -1, nxt_id1 = -1;
         bool nxt_r0_ok = false, nxt_r1_ok = false;
         uint32_t nxt_r0_s = 0u, nxt_r1_s = 0u;
         if (next_tile < total_tiles) {
-            df2_lmhead_resolve_tile(next_tile, n_main_tiles, eff_vocab, total_rows, n_supp, supp_ids, g,
+            df2_lmhead_resolve_tile(next_tile, n_main_tiles, eff_vocab, total_rows, n_supp, supp_ids, row_group,
                                     nxt_id0, nxt_id1, nxt_r0_ok, nxt_r1_ok, nxt_r0_s, nxt_r1_s);
         }
 
@@ -5076,9 +5086,9 @@ df2_lmhead_bp_topk_lse_kernel(const uint8_t* __restrict__ blocks,
         s_red[buf][warp][g + 8u][col0] = d[2];
         s_red[buf][warp][g + 8u][col1] = d[3];
         if (warp == 0u && c == 0u) {
-            s_tid_buf[buf][g] = cur_id0;
+            s_tid_buf[buf][g] = row_group == g ? cur_id0 : -1;
             s_tsc_buf[buf][g] = cur_r0_ok ? r_scales[cur_r0_s] : 0.0f;
-            s_tid_buf[buf][g + 8u] = cur_id1;
+            s_tid_buf[buf][g + 8u] = row_group == g ? cur_id1 : -1;
             s_tsc_buf[buf][g + 8u] = cur_r1_ok ? r_scales[cur_r1_s] : 0.0f;
         }
         __syncthreads();
@@ -5141,6 +5151,7 @@ df2_lmhead_bp_topk_lse_kernel(const uint8_t* __restrict__ blocks,
 }
 
 // Stage 2: Grid (batch), Block 128 (~3 us). Exact global LSE + Top-16 merge across the stage-1 grid.
+template <bool Split>
 __global__ void __launch_bounds__(128)
 df2_lmhead_topk_lse_finalize_kernel(const float* __restrict__ scratch,
                                     uint32_t batch,
@@ -5176,13 +5187,22 @@ df2_lmhead_topk_lse_finalize_kernel(const float* __restrict__ scratch,
     __syncthreads();
     const float g_max_l2 = fmaxf(fmaxf(s_w[0], s_w[1]), fmaxf(s_w[2], s_w[3]));
 
+    __syncthreads();  // All warps must finish reading s_w before reusing it for sums.
+    const uint32_t streams = Split ? kDraftLseStreams : num_ctas;
     float sum = 0.0f;
-    for (uint32_t c = tid; c < num_ctas; c += 128u) {
-        const float cs = ::extensa::ops::detail::ld_coherent_f32(bs + c);
-        if (cs > 0.0f) {
-            const float cm = ::extensa::ops::detail::ld_coherent_f32(bm + c);
-            sum += cs * exp2f(cm - g_max_l2);
+    for (uint32_t c = tid; c < streams; c += 128u) {
+        float cs = ::extensa::ops::detail::ld_coherent_f32(bs + c);
+        float cm = ::extensa::ops::detail::ld_coherent_f32(bm + c);
+        if (Split && c + streams < num_ctas) {
+            const float os = ::extensa::ops::detail::ld_coherent_f32(bs + c + streams);
+            const float om = ::extensa::ops::detail::ld_coherent_f32(bm + c + streams);
+            if (os > 0.0f) {
+                const float nm = fmaxf(cm, om);
+                cs = cs * exp2f(cm - nm) + os * exp2f(om - nm);
+                cm = nm;
+            }
         }
+        if (cs > 0.0f) sum += cs * exp2f(cm - g_max_l2);
     }
     sum = warp_sum(sum);
     if (lane == 0u) s_w[warp] = sum;
@@ -5437,21 +5457,27 @@ bool df2_lmhead_bp_topk_lse(const ops::Q6Matrix& lm_head,
     const bool is_bp = ops::q6_is_bitplane(lm_head);
     auto cs = static_cast<cudaStream_t>(stream);
     if (is_bp) {
-        if (!::extensa::pdl_launch("df2_lmhead_bp_topk_lse", err, df2_lmhead_bp_topk_lse_kernel<true>,
+        const auto kernel = num_ctas > kDraftLseStreams ? df2_lmhead_bp_topk_lse_kernel<true, true>
+                                                       : df2_lmhead_bp_topk_lse_kernel<true, false>;
+        if (!::extensa::pdl_launch("df2_lmhead_bp_topk_lse", err, kernel,
                                    dim3(num_ctas), dim3(128u), 0, cs,
                                    lm_head.blocks, lm_head.row_scales, lm_head.rows, eff_vocab,
                                    supp_ids_dev, supp_count_dev, max_supp, x_f16_dev, batch, lm_head.cols, scratch_dev)) {
             return false;
         }
     } else {
-        if (!::extensa::pdl_launch("df2_lmhead_q6_topk_lse", err, df2_lmhead_bp_topk_lse_kernel<false>,
+        const auto kernel = num_ctas > kDraftLseStreams ? df2_lmhead_bp_topk_lse_kernel<false, true>
+                                                       : df2_lmhead_bp_topk_lse_kernel<false, false>;
+        if (!::extensa::pdl_launch("df2_lmhead_q6_topk_lse", err, kernel,
                                    dim3(num_ctas), dim3(128u), 0, cs,
                                    lm_head.blocks, lm_head.row_scales, lm_head.rows, eff_vocab,
                                    supp_ids_dev, supp_count_dev, max_supp, x_f16_dev, batch, lm_head.cols, scratch_dev)) {
             return false;
         }
     }
-    return ::extensa::pdl_launch("df2_lmhead_topk_lse_finalize", err, df2_lmhead_topk_lse_finalize_kernel,
+    const auto finalize = num_ctas > kDraftLseStreams ? df2_lmhead_topk_lse_finalize_kernel<true>
+                                                     : df2_lmhead_topk_lse_finalize_kernel<false>;
+    return ::extensa::pdl_launch("df2_lmhead_topk_lse_finalize", err, finalize,
                                  dim3(batch), dim3(128u), 0, cs,
                                  scratch_dev, batch, num_ctas, top_k, out_ids_dev, out_lp_dev, out_lse_dev);
 }

@@ -122,8 +122,9 @@ bool gemv_q6_lmhead_argmax_batch(const Q6Matrix& w,
                                  void* stream,
                                  std::string& err);
 
-// Persistent 104-CTA fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64, zero logits round-trip!).
-// `scratch_dev` needs >= batch * cols * 2 + 104 * batch * top_k * 8 bytes (~458 KB for batch=8, top_k=64, cols=2048).
+// Persistent fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64).
+// Workspace for a full grid; small vocabularies launch at most ceil(rows / 16) CTAs.
+uint64_t gemv_q6_lmhead_topk_scratch_bytes(uint32_t cols, uint32_t batch, uint32_t top_k);
 bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                const float* x_dev,
                                uint32_t batch,
@@ -152,11 +153,20 @@ bool screened_lmhead_enabled();
 void cache_decode_grid_hint();
 bool large_blackwell_decode();
 
+inline uint32_t lmhead_screen_ctas() {
+    return large_blackwell_decode() ? 336u : 104u;
+}
+
 // Each finalizer warp merges two 16-lane lists. All eight lists need equal trip counts.
 inline uint32_t draft_lmhead_ctas() {
-    constexpr uint32_t small = 104u, large = 256u;
+    constexpr uint32_t small = 104u, large = 336u;
     static_assert(small % 8u == 0u && large % 8u == 0u);
     return large_blackwell_decode() ? large : small;
+}
+
+inline uint64_t draft_lmhead_scratch_floats(uint32_t batch) {
+    // 16 uint64 keys plus the FP32 maximum and sum per row and CTA.
+    return static_cast<uint64_t>(batch) * draft_lmhead_ctas() * 34u;
 }
 
 // Runtime overrides for Blackwell sm_120a dense/MoE/lm_head optimizations (used by internal parity tests):

@@ -263,7 +263,7 @@ __device__ __forceinline__ void lmhead_next_stage_coords(uint32_t blk, uint32_t 
     }
 }
 
-// Persistent 104-CTA 4-warp Split-K fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64):
+// Persistent 4-warp Split-K fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64):
 // Exact 16-rows/CTA 4-warp Split-K DRAM burst pattern + ballot-filtered warp-0-only candidate collection (8 KB smem)!
 template <bool StreamHints, bool PdlV2, bool Pipe>
 __global__ void __launch_bounds__(128, 4)
@@ -2186,7 +2186,7 @@ uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows, uint32_t cols, uint3
     const uint32_t b = (max_batch > 8u) ? 8u : ((max_batch == 0u) ? 1u : max_batch);
     const uint32_t k = (max_top_k > 64u) ? 64u : ((max_top_k == 0u) ? 1u : max_top_k);
     const uint32_t max_tiles = (rows + 15u) / 16u;
-    const uint32_t num_ctas = (max_tiles < 104u) ? ((max_tiles == 0u) ? 1u : max_tiles) : 104u;
+    const uint32_t num_ctas = std::min(std::max(max_tiles, 1u), lmhead_screen_ctas());
     const uint32_t ngrp = cols >> 5;
     auto a256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
 
@@ -2233,14 +2233,14 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
     auto cs = static_cast<cudaStream_t>(stream);
     const uint32_t nblk = w.cols >> 10;
     const uint32_t max_tiles = (w.rows + 15u) / 16u;
-    const uint32_t num_ctas = (max_tiles < 104u) ? max_tiles : 104u;
+    const uint32_t num_ctas = std::min(max_tiles, lmhead_screen_ctas());
     auto a256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
 
     const uint32_t ngrp = w.cols >> 5;
     const auto* p0_base = reinterpret_cast<const Q6ScreenBlock1024Pod*>(w.blocks);
     const auto* p1_base = reinterpret_cast<const Q6Lo2Block1024Pod*>(
         w.blocks + static_cast<size_t>(total_rows) * nblk * sizeof(Q6ScreenBlock1024Pod));
-    const uint32_t compact_ctas = ((w.rows + 255u) / 256u < 520u) ? ((w.rows + 255u) / 256u) : 520u;
+    const uint32_t compact_ctas = std::min((w.rows + 255u) / 256u, large_blackwell_decode() ? 680u : 520u);
 
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
@@ -2351,7 +2351,27 @@ bool launch_lmhead_topk_persistent(bool use_pdl_v2, const char* name, std::strin
     kernel<<<num_ctas, 128u, 0, cs>>>(args...);
     return true;
 }
+
+constexpr uint64_t topk_x_bytes(uint32_t cols, uint32_t batch) {
+    return (static_cast<uint64_t>(batch) * cols * sizeof(uint16_t) + 255ull) & ~255ull;
+}
+
+// Keep the Qwen4 verify workspace within d_b_tmp8192_ (1 MiB).
+constexpr uint32_t topk_ctas(bool large, uint32_t batch, uint32_t top_k) {
+    return large ? (batch * top_k <= 256u ? 336u : 240u) : 104u;
+}
+
+constexpr uint64_t topk_bytes(bool large, uint32_t cols, uint32_t batch, uint32_t top_k) {
+    return topk_x_bytes(cols, batch) + sizeof(uint64_t) * topk_ctas(large, batch, top_k) * batch * top_k;
+}
+
+static_assert(topk_bytes(true, 2048, 8, 32) <= (1u << 20));
+static_assert(topk_bytes(true, 2048, 8, 64) <= (1u << 20));
 }  // namespace
+
+uint64_t gemv_q6_lmhead_topk_scratch_bytes(uint32_t cols, uint32_t batch, uint32_t top_k) {
+    return topk_bytes(large_blackwell_decode(), cols, batch, top_k);
+}
 
 bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                const float* x_dev,
@@ -2373,11 +2393,11 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
     }
     auto cs = static_cast<cudaStream_t>(stream);
     auto* x_f16 = static_cast<uint16_t*>(scratch_dev);
-    const size_t x_f16_bytes = (static_cast<size_t>(batch) * w.cols * sizeof(uint16_t) + 255ull) & ~255ull;
+    const size_t x_f16_bytes = topk_x_bytes(w.cols, batch);
     auto* cta_topk = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch_dev) + x_f16_bytes);
 
     const uint32_t max_tiles = (w.rows + 15u) / 16u;
-    const uint32_t num_ctas = (max_tiles < 104u) ? max_tiles : 104u;
+    const uint32_t num_ctas = std::min(max_tiles, topk_ctas(large_blackwell_decode(), batch, top_k));
     uint32_t total_rows = 0u;
     if (detail::sm61_device()) {
         if (!detail::gemv_q6_lmhead_topk_persistent_sm61(w, x_dev, cta_topk, batch, top_k, num_ctas, cs, err)) {

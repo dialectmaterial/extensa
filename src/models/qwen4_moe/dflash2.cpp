@@ -1487,8 +1487,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 (target_w.lm_head.bf16_ref == nullptr) && !target_w.lm_head.is_nvfp4() &&
                 ((target_w.lm_head.cols & 1023u) == 0u) &&
                 (dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK) >=
-                 // 16 uint64 keys plus the FP32 maximum and sum per row and CTA.
-                 static_cast<uint64_t>(D1) * ops::draft_lmhead_ctas() * 34ull);
+                 ops::draft_lmhead_scratch_floats(D1));
 
             // Zero-VRAM FP16 activation aliases reusing unused d_up_ / d_gate_ and in-place FP16 intermediates!
             uint16_t* d_xn_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_up_) : nullptr;
