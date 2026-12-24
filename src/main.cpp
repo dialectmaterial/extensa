@@ -1008,6 +1008,8 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     return 0;
 }
 
+static bool g_lazy_start = false;
+
 int cmd_serve_qwen4(const std::string& model_dir,
                     const std::string& lora_dir,
                     float lora_scale,
@@ -1320,7 +1322,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         return true;
     };
 
-    if (!wake_up(err)) {
+    if (!g_lazy_start && !wake_up(err)) {
         std::fprintf(stderr, "startup load error: %s\n", err.c_str());
         return 1;
     }
@@ -1566,6 +1568,8 @@ int main(int argc, char** argv) {
             api_key_file = argv[++i];
         } else if (a == "--cors-origin" && i + 1 < argc) {
             cors_origin = argv[++i];
+        } else if (a == "--lazy-start") {
+            g_lazy_start = true;
         } else if (a == "--idle-sleep" && i + 1 < argc) {
             if (!parse_u32_cli(argv[++i], idle_sleep_sec, 0u, UINT32_MAX)) {
                 std::fprintf(stderr, "invalid --idle-sleep (expected unsigned integer seconds)\n");
