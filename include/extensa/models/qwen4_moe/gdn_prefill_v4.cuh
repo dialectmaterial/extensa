@@ -16,7 +16,8 @@
 //      - Solves 64x64 T = (I + L)^-1 via 4-warp parallel Block-2x2 Schur complement:
 //        warps 0..3 solve all four 32x32 diagonal blocks (gh=0/1 T00 & T11) concurrently in pure FP32,
 //        then all 8 warps compute off-diagonal T10 = -T11 @ (A10 @ T00) via FP16 TC MMA (FP32 acc)!
-//   3. Pass 2 (`gdn_wy_scan_v4_kernel`, Grid (4, h_v), Block 256, 44.0 KiB SMEM -> 2 CTAs/SM = 16 warps/SM):
+//   3. Pass 2 (`gdn_wy_scan_v4_kernel`): 32-value tiles on smaller GPUs;
+//      16-value tiles on devices with at least 128 SMs.
 //      - EXACT 5 barriers per 64 tokens (HALF of Chunk-32 V3's 10 barriers/64 tokens!).
 //      - HALF of V3's S FP32->FP16 SMEM staging and state decays; S[4][4] = only 16 FP32 regs/thread!
 //      - 128-reg budget -> ZERO register spills; 100% coalesced LDG.64 for Q, K, and prefetched T, P!
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <atomic>
 #include <string>
 
 namespace extensa::models::qwen4_moe::kernels::gdn_v4 {
@@ -873,8 +875,9 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_prep_v4_kernel(
 }
 
 // =================================================================================================
-// Pass 2: Chunk-64 5-Barrier Zero-Spill WY Scan (Grid (4, h_v), Block 256, 44.0 KiB -> 2 CTAs/SM).
+// Pass 2: Chunk-64 WY scan, with 32- or 16-value tiles.
 // =================================================================================================
+template <int kTile>
 union GdnWyScanV4Smem {
     struct MainView {
         alignas(16) __half s_k[64][128];   // 16,384 B (offset 0, live whole chunk!)
@@ -886,21 +889,21 @@ union GdnWyScanV4Smem {
             } tp;
         } u_q;  // 16,384 B (offset 16,384)
         union {
-            alignas(16) __half s_s[32][128];  // 8,192 B (live Phase A+B)
+            alignas(16) __half s_s[kTile][128];
             struct {
-                alignas(16) __half d_t[32][64];   // 4,096 B (live Phase D)
-                alignas(16) __half ds_t[32][64];  // 4,096 B (live Phase E)
+                alignas(16) __half d_t[kTile][64];
+                alignas(16) __half ds_t[kTile][64];
             } dt;
-        } u_s;  // 8,192 B (offset 32,768)
-        alignas(16) __half s_rhs_t[32][64];  // 4,096 B (offset 40,960: live Phase C)
-    } m;  // EXACT 45,056 B (44.0 KiB -> 2 CTAs/SM = 16 warps/SM, 128 regs/thread = 0 spills!)
+        } u_s;
+        alignas(16) __half s_rhs_t[kTile][64];
+    } m;
     struct TransF32View {
-        alignas(16) float s_trans[128][33];  // 16,896 B
+        alignas(16) float s_trans[128][kTile + 1];
     } tr;
 };
-static_assert(sizeof(GdnWyScanV4Smem) == 45056u, "GdnWyScanV4Smem must be exact 45,056 B");
+static_assert(sizeof(GdnWyScanV4Smem<32>) == 45056u, "GdnWyScanV4Smem must be exact 45,056 B");
 
-template <bool kFp16TransposedState, bool kF16Qkv, bool kF16Out>
+template <bool kFp16TransposedState, bool kF16Qkv, bool kF16Out, int kTile>
 __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
     const void* __restrict__ qkv,
     GdnWyV4Buffers ws,
@@ -915,13 +918,16 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
     uint32_t ratio_v_per_k,
     bool write_state
 ) {
-    __shared__ GdnWyScanV4Smem sm;
+    static_assert(kTile == 16 || kTile == 32, "unsupported value tile");
+    constexpr int kThreads = kTile == 16 ? 128 : 256;
+    constexpr int kWarps = kThreads / 32;
+    __shared__ GdnWyScanV4Smem<kTile> sm;
     if (n_chunks == 0u) return;
 
-    const int v_tile = static_cast<int>(blockIdx.x);  // 0..3 (varies fastest -> 4 CTAs/head share L2!)
+    const int v_tile = static_cast<int>(blockIdx.x);
     const uint32_t vh = blockIdx.y;
     const uint32_t kh = vh / ratio_v_per_k;
-    const int v_base = v_tile * 32;
+    const int v_base = v_tile * kTile;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
@@ -935,9 +941,9 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
     const int v_lo_s = wv * 16 + grp;
     const int v_hi_s = v_lo_s + 8;
 
-    // Token/V phases (64x32): 4 T-warps (16 tokens) x 2 V-warps (16 V-dims).
-    const int wt = wid >> 1;
-    const int wvp = wid & 1;
+    // Token/V phases: 4 token warps per 16-value tile.
+    const int wt = kTile == 16 ? wid : wid >> 1;
+    const int wvp = kTile == 16 ? 0 : wid & 1;
     const int r0 = wt * 16;
     const int r_lo = r0 + grp;
     const int r_hi = r_lo + 8;
@@ -948,10 +954,10 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
     const int vcol3 = vcol2 + 1;
 
     // Precompute folded tri4 (544 uint2) and complement upper-tri zero (480 uint2) SMEM offsets ONCE!
-    int lo_off[3];
+    int lo_off[(544 + kThreads - 1) / kThreads];
 #pragma unroll
-    for (int k = 0; k < 3; ++k) {
-        const int idx = tid + k * 256;
+    for (int k = 0; k < (544 + kThreads - 1) / kThreads; ++k) {
+        const int idx = tid + k * kThreads;
         if (idx < 544) {
             const int p = idx / 17;
             const int q = idx - p * 17;
@@ -963,10 +969,10 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
             lo_off[k] = -1;
         }
     }
-    int hi_off[2];
+    int hi_off[(480 + kThreads - 1) / kThreads];
 #pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        const int u = tid + k * 256;
+    for (int k = 0; k < (480 + kThreads - 1) / kThreads; ++k) {
+        const int u = tid + k * kThreads;
         if (u < 480) {
             const int p = u / 15;
             const int q = u - p * 15;
@@ -987,7 +993,7 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
         const uint16_t* st_f16 = static_cast<const uint16_t*>(state_void)
                                + (static_cast<size_t>(vh) * 128u + static_cast<size_t>(v_base)) * 128u;
 #pragma unroll
-        for (int r = wid; r < 32; r += 8) {
+        for (int r = wid; r < kTile; r += kWarps) {
             const uint2 raw = reinterpret_cast<const uint2*>(st_f16 + static_cast<size_t>(r) * 128u)[lane];
             *reinterpret_cast<uint2*>(&sm.m.u_s.s_s[r][swiz128(r, lane * 4)]) = raw;
         }
@@ -1006,8 +1012,8 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
         const float* st_f32 = static_cast<const float*>(state_void)
                             + static_cast<size_t>(vh) * 128u * 128u + v_base;
 #pragma unroll
-        for (int k = wid; k < 128; k += 8) {
-            sm.tr.s_trans[k][lane] = st_f32[static_cast<size_t>(k) * 128u + lane];
+        for (int k = wid; k < 128; k += kWarps) {
+            if (lane < kTile) sm.tr.s_trans[k][lane] = st_f32[static_cast<size_t>(k) * 128u + lane];
         }
         __syncthreads();
 #pragma unroll
@@ -1043,7 +1049,7 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
                 pack_f32x2_f16x2_u32(S[kt][2], S[kt][3]);
         }
 #pragma unroll
-        for (int t = wid; t < 64; t += 8) {
+        for (int t = wid; t < 64; t += kWarps) {
             const int col = lane * 4;
             const int sw = swiz128(t, col);
             if (t < nb) {
@@ -1101,14 +1107,15 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
         }
         const uint2* t_src = reinterpret_cast<const uint2*>(rec->t_tri4);
         const uint2* p_src = reinterpret_cast<const uint2*>(rec->p_tri4);
-        uint2 t_reg[3], p_reg[3];
-        t_reg[0] = ld_global_nc_u2(t_src + tid);
-        t_reg[1] = ld_global_nc_u2(t_src + tid + 256);
-        t_reg[2] = (tid < 32) ? ld_global_nc_u2(t_src + tid + 512) : make_uint2(0u, 0u);
-        if (out_void != nullptr) {
-            p_reg[0] = ld_global_nc_u2(p_src + tid);
-            p_reg[1] = ld_global_nc_u2(p_src + tid + 256);
-            p_reg[2] = (tid < 32) ? ld_global_nc_u2(p_src + tid + 512) : make_uint2(0u, 0u);
+        uint2 t_reg[(544 + kThreads - 1) / kThreads];
+        uint2 p_reg[(544 + kThreads - 1) / kThreads];
+#pragma unroll
+        for (int k = 0; k < (544 + kThreads - 1) / kThreads; ++k) {
+            const int idx = tid + k * kThreads;
+            if (idx < 544) {
+                t_reg[k] = ld_global_nc_u2(t_src + idx);
+                if (out_void != nullptr) p_reg[k] = ld_global_nc_u2(p_src + idx);
+            }
         }
 
         // Phase A+B FUSED: KS0 = K @ S^T and QS0 = Q @ S^T sharing s_s loads!
@@ -1154,17 +1161,19 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
         // Stage T, P -> u_q.tp (using precomputed SMEM offsets!) AND RHS^T -> s_rhs_t in parallel!
         __half* st_flat = &sm.m.u_q.tp.s_t[0][0];
         __half* sp_flat = &sm.m.u_q.tp.s_p[0][0];
-        *reinterpret_cast<uint2*>(st_flat + lo_off[0]) = t_reg[0];
-        *reinterpret_cast<uint2*>(st_flat + lo_off[1]) = t_reg[1];
-        if (tid < 32) *reinterpret_cast<uint2*>(st_flat + lo_off[2]) = t_reg[2];
-        *reinterpret_cast<uint2*>(st_flat + hi_off[0]) = make_uint2(0u, 0u);
-        if (tid < 224) *reinterpret_cast<uint2*>(st_flat + hi_off[1]) = make_uint2(0u, 0u);
-        if (out_void != nullptr) {
-            *reinterpret_cast<uint2*>(sp_flat + lo_off[0]) = p_reg[0];
-            *reinterpret_cast<uint2*>(sp_flat + lo_off[1]) = p_reg[1];
-            if (tid < 32) *reinterpret_cast<uint2*>(sp_flat + lo_off[2]) = p_reg[2];
-            *reinterpret_cast<uint2*>(sp_flat + hi_off[0]) = make_uint2(0u, 0u);
-            if (tid < 224) *reinterpret_cast<uint2*>(sp_flat + hi_off[1]) = make_uint2(0u, 0u);
+#pragma unroll
+        for (int k = 0; k < (544 + kThreads - 1) / kThreads; ++k) {
+            if (lo_off[k] >= 0) {
+                *reinterpret_cast<uint2*>(st_flat + lo_off[k]) = t_reg[k];
+                if (out_void != nullptr) *reinterpret_cast<uint2*>(sp_flat + lo_off[k]) = p_reg[k];
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < (480 + kThreads - 1) / kThreads; ++k) {
+            if (hi_off[k] >= 0) {
+                *reinterpret_cast<uint2*>(st_flat + hi_off[k]) = make_uint2(0u, 0u);
+                if (out_void != nullptr) *reinterpret_cast<uint2*>(sp_flat + hi_off[k]) = make_uint2(0u, 0u);
+            }
         }
         sm.m.s_rhs_t[vcol0][swiz64(vcol0, r_lo)] = __float2half(rhs0_0);
         sm.m.s_rhs_t[vcol1][swiz64(vcol1, r_lo)] = __float2half(rhs0_1);
@@ -1297,7 +1306,7 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
             }
             __syncthreads();
 #pragma unroll
-            for (int r = wid; r < 32; r += 8) {
+            for (int r = wid; r < kTile; r += kWarps) {
                 reinterpret_cast<uint2*>(st_f16 + static_cast<size_t>(r) * 128u)[lane] =
                     *reinterpret_cast<const uint2*>(&sm.m.u_s.s_s[r][swiz128(r, lane * 4)]);
             }
@@ -1315,8 +1324,8 @@ __global__ __launch_bounds__(256, 2) void gdn_wy_scan_v4_kernel(
             }
             __syncthreads();
 #pragma unroll
-            for (int k = wid; k < 128; k += 8) {
-                st_f32[static_cast<size_t>(k) * 128u + lane] = sm.tr.s_trans[k][lane];
+            for (int k = wid; k < 128; k += kWarps) {
+                if (lane < kTile) st_f32[static_cast<size_t>(k) * 128u + lane] = sm.tr.s_trans[k][lane];
             }
         }
     }
@@ -1329,6 +1338,17 @@ inline bool check_launch_v4(const char* name, std::string& err) {
         return false;
     }
     return true;
+}
+
+// Device ordinal may change between calls; cache attributes by ordinal, not globally.
+inline int device_sm_count(int dev) {
+    static std::atomic<int> counts[64]{};
+    int count = counts[dev].load(std::memory_order_relaxed);
+    if (count == 0) {
+        if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 0;
+        counts[dev].store(count, std::memory_order_relaxed);
+    }
+    return count;
 }
 
 inline int device_sm() {
@@ -1385,18 +1405,28 @@ inline bool gdn_wy_v4_prefill_impl(void* state_dev,
     const auto L = GdnWyV4ScratchLayout::compute(batch, h_k, h_v);
     const GdnWyV4Buffers ws = L.bind(scratch_dev);
 
-    static bool carveout_set = false;
-    if (!carveout_set) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        err = "gdn_wy_v4_prefill: invalid CUDA device";
+        return false;
+    }
+    const uint64_t bit = 1ull << dev;
+    static std::atomic<uint64_t> configured{0};
+    if (!(configured.load(std::memory_order_acquire) & bit)) {
         (void) cudaFuncSetAttribute(detail::gdn_wy_prep_v4_kernel<kF16Qkv>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out>,
+        (void) cudaFuncSetAttribute(detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out, 32>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared);
-        carveout_set = true;
+        (void) cudaFuncSetAttribute(detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out, 16>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        configured.fetch_or(bit, std::memory_order_release);
     }
 
     const uint32_t ratio = h_v / h_k;
+    const bool narrow_scan = detail::device_sm_count(dev) >= 128;
     for (uint32_t off = 0u; off < batch; off += kMaxTokensPerStripe) {
         const uint32_t st_tok = std::min<uint32_t>(kMaxTokensPerStripe, batch - off);
         const uint32_t n_ch = (st_tok + kChunk - 1u) / kChunk;
@@ -1406,10 +1436,17 @@ inline bool gdn_wy_v4_prefill_impl(void* state_dev,
             ws, off, st_tok, n_ch, qkv_stride, key_dim, h_k, h_v, ratio, eps);
         if (!detail::check_launch_v4("gdn_wy_prep_v4", err)) return false;
 
-        detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out><<<dim3(4u, h_v), 256u, 0, cs>>>(
-            qkv_dev, ws, state_dev, out_dev,
-            off, st_tok, n_ch, qkv_stride, key_dim, h_v, ratio,
-            write_state || !is_last);
+        if (narrow_scan) {
+            detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out, 16><<<dim3(8u, h_v), 128u, 0, cs>>>(
+                qkv_dev, ws, state_dev, out_dev,
+                off, st_tok, n_ch, qkv_stride, key_dim, h_v, ratio,
+                write_state || !is_last);
+        } else {
+            detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out, 32><<<dim3(4u, h_v), 256u, 0, cs>>>(
+                qkv_dev, ws, state_dev, out_dev,
+                off, st_tok, n_ch, qkv_stride, key_dim, h_v, ratio,
+                write_state || !is_last);
+        }
         if (!detail::check_launch_v4("gdn_wy_scan_v4", err)) return false;
     }
     return true;

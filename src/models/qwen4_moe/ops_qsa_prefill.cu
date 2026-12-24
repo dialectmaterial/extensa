@@ -163,17 +163,18 @@ qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
     const uint32_t t4 = lane & 3u;
     const uint32_t half_rot = n_rot >> 1;
 
-    for (uint32_t i = tid; i < 16u * 4u * 32u; i += 256u) {
-        reinterpret_cast<uint32_t*>(&sm.s_q[0][0][0])[i] = 0u;
-    }
-    if (tid < 64u) {
-        (&sm.s_qsc[0][0])[tid] = 0.0f;
+    // Only missing heads need zero fragments; active heads are written by Q prep.
+    for (uint32_t i = tid; i < 16u * (4u - idx_heads) * 32u; i += 256u) {
+        const uint32_t word = i & 31u;
+        const uint32_t row = i >> 5;
+        const uint32_t step = row / (4u - idx_heads);
+        const uint32_t h = idx_heads + row % (4u - idx_heads);
+        reinterpret_cast<uint32_t*>(&sm.s_q[step][h][0])[word] = 0u;
     }
     const float qln0 = q_ln[lane];
     const float qln1 = q_ln[lane + 32u];
     const float qln2 = q_ln[lane + 64u];
     const float qln3 = q_ln[lane + 96u];
-    __syncthreads();
 
     // 1. 8-warp-parallel in-register RMSNorm + RoPE + FP8-E4M3 Q-prep for 16 tokens x 4 heads.
     const uint32_t total_qh = local_batch * idx_heads;
@@ -2153,7 +2154,7 @@ qsa_prefill_sparse_i4_tc_4q_bn64_kernel(const void* __restrict__ q_in,
             int32_t s_min_tblk;                     //      4 B
             uint32_t s_has_q_mask;                  //      4 B
         } kv;                                       // 48,976 B <= 49,152 B (48 KiB static SMEM!)
-        alignas(16) float s_out[16][256];           // 16,384 B (epilogue, 2 sequential 16-row passes)
+        alignas(16) float s_out[32][264];           // Both query pairs fit after PV; offset banks by 8 words/row.
     };
     static_assert(sizeof(QsaSparse4QBn64Smem) <= 49152u, "QsaSparse4QBn64Smem must fit <= 48 KiB static SMEM");
     __shared__ QsaSparse4QBn64Smem sm;
@@ -2879,55 +2880,33 @@ qsa_prefill_sparse_i4_tc_4q_bn64_kernel(const void* __restrict__ q_in,
         }
     }
 
-    // 2. Direct fused normalization + sigmoid output gate (2 passes of 16 rows reusing s_out[16][256]).
+    // All eight warps retire their accumulators together, then read contiguous rows.
     const float inv_l0 = (l_cur0 > 0.0f) ? (1.0f / l_cur0) : 0.0f;
     const float inv_l1 = (l_cur1 > 0.0f) ? (1.0f / l_cur1) : 0.0f;
-
+    const uint32_t row = qp * 16u + grp;
 #pragma unroll
-    for (uint32_t qg = 0u; qg < 2u; ++qg) {
-        const uint32_t qg_step0 = step_base + qg * 2u;
-        if (qg_step0 >= batch) break;
-        const bool qg_has1 = (qg_step0 + 1u < batch);
-        if (qp == qg) {
+    for (uint32_t dt = 0u; dt < 8u; ++dt) {
+        const uint32_t d = nw * 64u + dt * 8u + t4 * 2u;
+        *reinterpret_cast<float2*>(&sm.s_out[row][d]) = make_float2(o0[dt][0] * inv_l0, o0[dt][1] * inv_l0);
+        *reinterpret_cast<float2*>(&sm.s_out[row + 8u][d]) = make_float2(o1[dt][0] * inv_l1, o1[dt][1] * inv_l1);
+    }
+    __syncthreads();
+    for (uint32_t st = step_base; st <= last_step; ++st) {
+        const uint32_t r = (st - step_base) * 8u + wid;
+        const size_t head = static_cast<size_t>(st) * h_q + kvh * 8u + wid;
 #pragma unroll
-            for (uint32_t dt = 0u; dt < 8u; ++dt) {
-                const uint32_t d0 = nw * 64u + dt * 8u + t4 * 2u;
-                sm.s_out[grp][d0 + 0u] = o0[dt][0] * inv_l0;
-                sm.s_out[grp][d0 + 1u] = o0[dt][1] * inv_l0;
-                if (qg_has1) {
-                    sm.s_out[8u + grp][d0 + 0u] = o1[dt][0] * inv_l1;
-                    sm.s_out[8u + grp][d0 + 1u] = o1[dt][1] * inv_l1;
-                }
-            }
-        }
-        __syncthreads();
-        const uint32_t n_rows = qg_has1 ? 16u : 8u;
-        for (uint32_t r = wid; r < n_rows; r += 8u) {
-            const uint32_t q_slot = r >> 3;
-            const uint32_t h_loc = r & 7u;
-            const uint32_t st = qg_step0 + q_slot;
-            const uint32_t h_abs = kvh * 8u + h_loc;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t d = j * 32u + lane;
+            const size_t gate = head * 512u + 256u + d;
+            const size_t dst = head * 256u + d;
             if constexpr (Bf16GateOut) {
-                const uint16_t* gate_ptr = static_cast<const uint16_t*>(q_full_in) +
-                                           (static_cast<size_t>(st) * h_q + h_abs) * 512u + 256u;
-                uint16_t* dst = static_cast<uint16_t*>(out_in) + (static_cast<size_t>(st) * h_q + h_abs) * 256u;
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    const uint32_t d = j * 32u + lane;
-                    dst[d] = qsa_f32_to_bf16(sm.s_out[r][d] * qsa_fast_sigmoidf(bf16_to_f32(gate_ptr[d])));
-                }
+                const float g = bf16_to_f32(static_cast<const uint16_t*>(q_full_in)[gate]);
+                static_cast<uint16_t*>(out_in)[dst] = qsa_f32_to_bf16(sm.s_out[r][d] * qsa_fast_sigmoidf(g));
             } else {
-                const float* gate_ptr = static_cast<const float*>(q_full_in) +
-                                        (static_cast<size_t>(st) * h_q + h_abs) * 512u + 256u;
-                float* dst = static_cast<float*>(out_in) + (static_cast<size_t>(st) * h_q + h_abs) * 256u;
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    const uint32_t d = j * 32u + lane;
-                    dst[d] = sm.s_out[r][d] * qsa_fast_sigmoidf(gate_ptr[d]);
-                }
+                const float g = static_cast<const float*>(q_full_in)[gate];
+                static_cast<float*>(out_in)[dst] = sm.s_out[r][d] * qsa_fast_sigmoidf(g);
             }
         }
-        if (qg == 0u) __syncthreads();
     }
 }
 
@@ -2960,6 +2939,7 @@ __device__ __forceinline__ uint4 qsa_i8x8_to_f16x8(uint2 w) {
 }
 #endif  // __CUDA_ARCH__ >= 800
 
+template <bool CompactBlocks>
 __global__ void __launch_bounds__(128, 3)
 qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
                                    const int8_t* __restrict__ k_cache,
@@ -2997,6 +2977,7 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
             int32_t s_i1;
             int32_t s_tail_pending;
         } kv;                                       // ~26.6 KiB
+        alignas(16) float s_out[16][256];
     };
     // Static smem budget includes s_qsc + s_inv_l (2 x 16 floats = 128 B) below.
     static_assert(sizeof(QsaI8Prefill2QSmem) + 2u * 16u * sizeof(float) <= 28672u,
@@ -3026,7 +3007,7 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
 
     const bool use_sp0 = (selected_batch != nullptr && budget > 0 && seq_len0 > budget);
     const bool use_sp1 = (has_q1 && selected_batch != nullptr && budget > 0 && seq_len1 > budget);
-    const size_t sel_stride = static_cast<size_t>(static_cast<uint32_t>(budget));  // cells layout [batch][budget]
+    const size_t sel_stride = static_cast<size_t>(static_cast<uint32_t>(budget)) >> (CompactBlocks ? 2u : 0u);
     const int32_t* sel0 = use_sp0 ? (selected_batch + static_cast<size_t>(step0) * sel_stride) : nullptr;
     const int32_t* sel1 = use_sp1 ? (selected_batch + static_cast<size_t>(step1) * sel_stride) : nullptr;
 
@@ -3251,12 +3232,12 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
     if (tid < 64u) {
         const int32_t idx = static_cast<int32_t>(tid);
         if (idx < n_blk0) {
-            sm.kv.s_sel0[tid] = sel0 ? sel0[idx * 4] : (idx * 4);
+            sm.kv.s_sel0[tid] = sel0 ? sel0[CompactBlocks ? idx : idx * 4] : (idx * 4);
         }
     } else {
         const int32_t idx = static_cast<int32_t>(tid - 64u);
         if (idx < n_blk1) {
-            sm.kv.s_sel1[tid - 64u] = sel1 ? sel1[idx * 4] : (idx * 4);
+            sm.kv.s_sel1[tid - 64u] = sel1 ? sel1[CompactBlocks ? idx : idx * 4] : (idx * 4);
         }
     }
     if (tid == 0u) {
@@ -3286,24 +3267,33 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
 
         // Step 1: QK^T (V tile in flight in kv_reg) -> per-warp group-64 partial scores.
 #pragma unroll
-        for (uint32_t nb = 0u; nb < 4u; ++nb) {
-            const uint32_t kr = nb * 8u + grp;
-            float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        for (uint32_t nb = 0u; nb < 4u; nb += 2u) {
+            float t[2][4] = {};
 #pragma unroll
             for (uint32_t ki = 0u; ki < 4u; ++ki) {
                 const uint32_t ko = d_grp * 64u + ki * 16u;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.kv.kv_tile.s_k[kr][ko + t4 * 2u]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.kv.kv_tile.s_k[kr][ko + 8u + t4 * 2u]);
-                mma_m16n8k16_f16(t0, t1, t2, t3, qa16[ki][0], qa16[ki][1], qa16[ki][2], qa16[ki][3], b0, b1);
+                const uint16_t* kp = &sm.kv.kv_tile.s_k[nb * 8u + (lane & 15u)]
+                                                            [ko + (lane >> 4) * 8u];
+                const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(kp));
+                uint32_t b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+                mma_m16n8k16_f16(t[0][0], t[0][1], t[0][2], t[0][3],
+                                 qa16[ki][0], qa16[ki][1], qa16[ki][2], qa16[ki][3], b0, b2);
+                mma_m16n8k16_f16(t[1][0], t[1][1], t[1][2], t[1][3],
+                                 qa16[ki][0], qa16[ki][1], qa16[ki][2], qa16[ki][3], b1, b3);
             }
-            const uint32_t c0 = nb * 8u + t4 * 2u;
-            const uint32_t c1 = c0 + 1u;
-            const float ksc0 = f16_to_f32(sm.kv.s_ksc[c0][d_grp]);
-            const float ksc1 = f16_to_f32(sm.kv.s_ksc[c1][d_grp]);
-            sm.kv.s_sp[d_grp][grp][c0] = t0 * ksc0;
-            sm.kv.s_sp[d_grp][grp][c1] = t1 * ksc1;
-            sm.kv.s_sp[d_grp][8u + grp][c0] = t2 * ksc0;
-            sm.kv.s_sp[d_grp][8u + grp][c1] = t3 * ksc1;
+#pragma unroll
+            for (uint32_t n = 0u; n < 2u; ++n) {
+                const uint32_t c0 = (nb + n) * 8u + t4 * 2u;
+                const uint32_t c1 = c0 + 1u;
+                const float ksc0 = f16_to_f32(sm.kv.s_ksc[c0][d_grp]);
+                const float ksc1 = f16_to_f32(sm.kv.s_ksc[c1][d_grp]);
+                sm.kv.s_sp[d_grp][grp][c0] = t[n][0] * ksc0;
+                sm.kv.s_sp[d_grp][grp][c1] = t[n][1] * ksc1;
+                sm.kv.s_sp[d_grp][8u + grp][c0] = t[n][2] * ksc0;
+                sm.kv.s_sp[d_grp][8u + grp][c1] = t[n][3] * ksc1;
+            }
         }
         // Coalesced refill of s_sel0 / s_sel1 (CTA-uniform base registers).
         const int32_t cur_i0 = sm.kv.s_i0;
@@ -3312,7 +3302,7 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
             if (tid < 64u) {
                 const int32_t idx = cur_i0 + static_cast<int32_t>(tid);
                 if (idx < n_blk0) {
-                    sm.kv.s_sel0[tid] = sel0 ? sel0[idx * 4] : (idx * 4);
+                    sm.kv.s_sel0[tid] = sel0 ? sel0[CompactBlocks ? idx : idx * 4] : (idx * 4);
                 }
             }
             base0 = cur_i0;
@@ -3321,7 +3311,7 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
             if (tid >= 64u) {
                 const int32_t idx = cur_i1 + static_cast<int32_t>(tid - 64u);
                 if (idx < n_blk1) {
-                    sm.kv.s_sel1[tid - 64u] = sel1 ? sel1[idx * 4] : (idx * 4);
+                    sm.kv.s_sel1[tid - 64u] = sel1 ? sel1[CompactBlocks ? idx : idx * 4] : (idx * 4);
                 }
             }
             base1 = cur_i1;
@@ -3472,21 +3462,28 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
         s_inv_l[sm_row] = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
     }
     __syncthreads();
-    const uint32_t h_abs = kvh * 8u + grp;
+    const float inv_l0 = s_inv_l[grp];
+    const float inv_l1 = s_inv_l[8u + grp];
 #pragma unroll
-    for (uint32_t q_slot = 0u; q_slot < 2u; ++q_slot) {
-        if (q_slot == 1u && !has_q1) break;
-        const uint32_t st = step0 + q_slot;
-        const float inv_l = s_inv_l[q_slot * 8u + grp];
+    for (uint32_t dt = 0u; dt < 8u; ++dt) {
+        // Each 16-lane float2 transaction spans four heads; XOR their 8-word
+        // segments to cover all 32 banks without changing global lane order.
+        const uint32_t d = (d_grp * 64u + dt * 8u + t4 * 2u) ^ ((grp & 3u) << 3);
+        *reinterpret_cast<float2*>(&sm.s_out[grp][d]) = make_float2(o0[dt][0] * inv_l0, o0[dt][1] * inv_l0);
+        if (has_q1)
+            *reinterpret_cast<float2*>(&sm.s_out[8u + grp][d]) = make_float2(o1[dt][0] * inv_l1, o1[dt][1] * inv_l1);
+    }
+    __syncthreads();
+    const uint32_t n_rows = has_q1 ? 16u : 8u;
+    for (uint32_t r = d_grp; r < n_rows; r += 4u) {
+        const uint32_t st = step0 + (r >> 3);
+        const uint32_t h_abs = kvh * 8u + (r & 7u);
         const float* gate = q_full_all + (static_cast<size_t>(st) * h_q + h_abs) * 512u + 256u;
         float* dst = out_all + (static_cast<size_t>(st) * h_q + h_abs) * 256u;
 #pragma unroll
-        for (uint32_t dt = 0u; dt < 8u; ++dt) {
-            const uint32_t d = d_grp * 64u + dt * 8u + t4 * 2u;
-            const float2 g = *reinterpret_cast<const float2*>(gate + d);
-            const float a = (q_slot == 0u) ? o0[dt][0] : o1[dt][0];
-            const float b = (q_slot == 0u) ? o0[dt][1] : o1[dt][1];
-            *reinterpret_cast<float2*>(dst + d) = make_float2(a * inv_l * sigmoidf(g.x), b * inv_l * sigmoidf(g.y));
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t d = j * 32u + lane;
+            dst[d] = sm.s_out[r][d ^ ((r & 3u) << 3)] * sigmoidf(gate[d]);
         }
     }
 #endif
@@ -3553,6 +3550,21 @@ bool launch_indexer_score_fp8tc_prefill(bool qmma_sf, uint32_t n_splits, uint32_
                                         uint32_t n_rot, float eps, float theta_scale, QsaKvView kv,
                                         int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev,
                                         cudaStream_t cs, std::string& err) {
+    // Each split writes disjoint 64-block score tiles (no cross-CTA reduction).
+    // The small-device grid typically has just 64 CTAs. Aim for two per SM
+    // without duplicating Q prep for fewer than four K tiles per split.
+    static std::atomic<int> sm_counts[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        int sms = sm_counts[dev].load(std::memory_order_relaxed);
+        if (sms == 0 && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess)
+            sm_counts[dev].store(sms, std::memory_order_relaxed);
+        if (sms >= 128) {
+            const uint32_t target = (2u * static_cast<uint32_t>(sms) + n_groups - 1u) / n_groups;
+            const uint32_t tiles = ((static_cast<uint32_t>(base_pos) + batch) / 4u + 63u) / 64u;
+            n_splits = std::max(n_splits, std::min(target, tiles / 4u));
+        }
+    }
     if (qmma_sf) {
         qsa_indexer_score_fp8tc_prefill_kernel<true><<<dim3(n_splits, n_groups), 256u, 0, cs>>>(
             idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
@@ -3708,7 +3720,8 @@ bool qsa_prefill_i8_tc_window_supported(uint32_t h_q, uint32_t h_kv, uint32_t he
     return !kv.q4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u && qsa_device_sm() >= 80;
 }
 
-bool qsa_prefill_i8_tc_window(const float* q_dev,
+namespace qsa_internal {
+static bool qsa_prefill_i8_tc_window_impl(const float* q_dev,
                               const int8_t* k_cache_i8_dev,
                               const uint16_t* k_scales_f16_dev,
                               const int8_t* v_cache_i8_dev,
@@ -3724,10 +3737,10 @@ bool qsa_prefill_i8_tc_window(const float* q_dev,
                               std::string& err,
                               const int32_t* selected_cells_batch,
                               int32_t budget,
-                              QsaKvView kv) {
+                              QsaKvView kv, bool compact_blocks) {
     if (batch == 0u) return true;
     EXTENSA_ASSERT(qsa_prefill_i8_tc_window_supported(h_q, h_kv, head_dim, kv));
-    // Sparse selections are 4-token blocks in the cells layout; the kernel reads every 4th cell.
+    // Sparse selections are block bases, either compact or in every fourth cell.
     EXTENSA_ASSERT(selected_cells_batch == nullptr || budget <= 0 || (budget & 3) == 0);
     // cudaFuncSetAttribute is per device: track configured devices in a bitmask (multi-GPU safe).
     static std::atomic<uint64_t> smem_configured_devices{0ull};
@@ -3739,14 +3752,41 @@ bool qsa_prefill_i8_tc_window(const float* q_dev,
     EXTENSA_ASSERT(dev >= 0 && dev < 64);
     const uint64_t dev_bit = 1ull << static_cast<uint32_t>(dev);
     if ((smem_configured_devices.load(std::memory_order_acquire) & dev_bit) == 0ull) {
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i8_tc_2q_kernel));
+        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i8_tc_2q_kernel<false>));
+        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i8_tc_2q_kernel<true>));
         smem_configured_devices.fetch_or(dev_bit, std::memory_order_acq_rel);
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    qsa_prefill_sparse_i8_tc_2q_kernel<<<dim3(h_kv, (batch + 1u) >> 1), 128u, 0, cs>>>(
-        q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        q_full_dev, out_dev, base_pos, batch, h_q, h_kv, selected_cells_batch, budget, kv);
+    if (compact_blocks) {
+        qsa_prefill_sparse_i8_tc_2q_kernel<true><<<dim3(h_kv, (batch + 1u) >> 1), 128u, 0, cs>>>(
+            q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+            q_full_dev, out_dev, base_pos, batch, h_q, h_kv, selected_cells_batch, budget, kv);
+    } else {
+        qsa_prefill_sparse_i8_tc_2q_kernel<false><<<dim3(h_kv, (batch + 1u) >> 1), 128u, 0, cs>>>(
+            q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+            q_full_dev, out_dev, base_pos, batch, h_q, h_kv, selected_cells_batch, budget, kv);
+    }
     return check_launch("qsa_prefill_sparse_i8_tc_2q", err);
+}
+
+bool qsa_prefill_i8_tc_compact_window(const float* q, const int8_t* k, const uint16_t* ks,
+                                      const int8_t* v, const uint16_t* vs, const float* q_full,
+                                      float* out, int32_t base_pos, uint32_t batch, uint32_t h_q,
+                                      uint32_t h_kv, uint32_t head_dim, void* stream, std::string& err,
+                                      const int32_t* selected, int32_t budget, QsaKvView kv) {
+    return qsa_prefill_i8_tc_window_impl(q, k, ks, v, vs, q_full, out, base_pos, batch, h_q,
+                                         h_kv, head_dim, stream, err, selected, budget, kv, true);
+}
+}  // namespace qsa_internal
+
+bool qsa_prefill_i8_tc_window(const float* q, const int8_t* k, const uint16_t* ks,
+                              const int8_t* v, const uint16_t* vs, const float* q_full,
+                              float* out, int32_t base_pos, uint32_t batch, uint32_t h_q,
+                              uint32_t h_kv, uint32_t head_dim, void* stream, std::string& err,
+                              const int32_t* selected, int32_t budget, QsaKvView kv) {
+    return qsa_internal::qsa_prefill_i8_tc_window_impl(q, k, ks, v, vs, q_full, out, base_pos, batch,
+                                                        h_q, h_kv, head_dim, stream, err, selected,
+                                                        budget, kv, false);
 }
 
 }  // namespace extensa::models::qwen4_moe::kernels

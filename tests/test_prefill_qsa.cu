@@ -5,6 +5,11 @@
 
 #include <cuda_fp8.h>
 #include <limits>
+#include <type_traits>
+
+namespace extensa::models::qwen4_moe::kernels::qsa_internal {
+decltype(qsa_prefill_i8_tc_window) qsa_prefill_i8_tc_compact_window;
+}
 
 namespace {
 
@@ -626,6 +631,41 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
         kv.idx_fp8 = true;
         kv.q4_kv = true;
 
+        // Compare the 16-query split grid with the independent 8-query scorer.
+        // Leave the final query group and the final K tile partially filled.
+        constexpr uint32_t rows = 33u, pitch = 8224u;
+        constexpr int32_t base = 32769;
+        float *queries = nullptr, *scores16 = nullptr, *scores8 = nullptr;
+        constexpr size_t bytes = rows * pitch * sizeof(float);
+        EXTENSA_ASSERT(cudaMalloc(&queries, rows * kIdxStride * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&scores16, bytes) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&scores8, bytes) == cudaSuccess);
+        h_qk.resize(rows * kIdxStride);
+        for (auto& x : h_qk) x = rng.uniform(-1.5f, 1.5f);
+        EXTENSA_ASSERT(cudaMemcpy(queries, h_qk.data(), h_qk.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        for (uint32_t heads : {3u, 4u}) {
+            EXTENSA_ASSERT_MSG(K::qsa_indexer_score_fp8_prefill(
+                queries, kIdxStride, d_q_ln, scores16, pitch, base, rows, kBudget,
+                heads, kIdxDim, 64u, 1e-6f, 1e7, stream, err, kv, 0, nullptr), err.c_str());
+            for (uint32_t off = 0; off < rows; off += kBatch) {
+                EXTENSA_ASSERT_MSG(K::qsa_indexer_score_fp8_prefill(
+                    queries + off * kIdxStride, kIdxStride, d_q_ln, scores8 + off * pitch, pitch,
+                    base + static_cast<int32_t>(off), std::min(kBatch, rows - off), kBudget,
+                    heads, kIdxDim, 64u, 1e-6f, 1e7, stream, err, kv, 0, nullptr), err.c_str());
+            }
+            EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+            std::vector<float> a(rows * pitch), b(rows * pitch);
+            EXTENSA_ASSERT(cudaMemcpy(a.data(), scores16, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(b.data(), scores8, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+            for (uint32_t r = 0; r < rows; ++r) {
+                const uint32_t valid = (base + r + 1u) / 4u;
+                EXTENSA_ASSERT(std::memcmp(a.data() + r * pitch, b.data() + r * pitch, valid * sizeof(float)) == 0);
+            }
+        }
+        (void) cudaFree(queries);
+        (void) cudaFree(scores16);
+        (void) cudaFree(scores8);
+
         for (int32_t ctx_pos : {65528, 134000}) {
             const uint32_t sc_stride = (static_cast<uint32_t>(ctx_pos) + kBatch) / 4u + 16u;
             EXTENSA_ASSERT_MSG(K::qsa_indexer_select_window(d_idx_qk, kIdxStride, d_q_ln, nullptr,
@@ -681,6 +721,166 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
     (void) cudaFree(d_scratch);
 }
 
+template <class T>
+static T* upload_prefill(extensa::VramArena& arena, const std::vector<T>& data) {
+    const size_t bytes = data.size() * sizeof(T);
+    auto* dst = static_cast<T*>(arena.alloc(bytes));
+    EXTENSA_ASSERT(cudaMemcpy(dst, data.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+    return dst;
+}
+
+static void test_i8_compact_prefill(cudaStream_t stream) {
+    using KV = K::QsaKvView;
+    if (!K::qsa_prefill_i8_tc_window_supported(16u, 2u, 256u, {})) return;
+    constexpr uint32_t heads = 16, dim = 256, batch = 512, budget = 2048, base = 2047, pitch = 640;
+    constexpr size_t elems = batch * heads * dim;
+    std::string err;
+    extensa::VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());
+    Rng rng(0x17175e21ull);
+    KV kv{};
+    kv.idx_fp8 = true;
+    std::vector<uint8_t*> pages;
+    std::vector<int8_t> k(3 * KV::kPageTokens * 2 * dim), v(k.size());
+    for (size_t i = 0; i < k.size(); ++i) {
+        k[i] = static_cast<int8_t>(static_cast<int>(rng.next_u32() % 255) - 127);
+        v[i] = static_cast<int8_t>(static_cast<int>(rng.next_u32() % 255) - 127);
+    }
+    for (uint32_t p = 0; p < 3; ++p) {
+        std::vector<uint8_t> page(kv.layer_stride());
+        constexpr size_t plane = KV::kPageTokens * 2 * dim;
+        std::memcpy(page.data() + KV::kKDataOff, k.data() + p * plane, plane);
+        std::memcpy(page.data() + KV::kVDataOff, v.data() + p * plane, plane);
+        for (size_t j = 0; j < plane / 64; ++j) {
+            const uint16_t scale = f32_to_f16_host(1.0f / 128);
+            std::memcpy(page.data() + KV::kKScaleOff + 2 * j, &scale, 2);
+            std::memcpy(page.data() + KV::kVScaleOff + 2 * j, &scale, 2);
+        }
+        pages.push_back(upload_prefill(arena, page));
+    }
+    kv.pages = upload_prefill(arena, pages);
+    std::vector<float> q(elems), gates(2 * elems), scores(batch * pitch);
+    for (auto& x : q) x = (static_cast<int>(rng.next_u32() % 33) - 16) / 16.0f;
+    for (size_t i = 0; i < elems; i += dim) q[i] = 1.0f;
+    for (auto& x : gates) x = rng.uniform(-2.0f, 2.0f);
+    for (uint32_t r = 0; r < batch; ++r)
+        for (uint32_t b = 0; b < pitch; ++b) scores[r * pitch + b] = float((b * 373 + r * 71) % 1024);
+    auto* dq = upload_prefill(arena, q);
+    auto* dg = upload_prefill(arena, gates);
+    auto* ds = upload_prefill(arena, scores);
+    auto* cells = static_cast<int32_t*>(arena.alloc(batch * budget * sizeof(int32_t)));
+    auto* blocks = static_cast<int32_t*>(arena.alloc(batch * (budget / 4) * sizeof(int32_t)));
+    auto* out = static_cast<float*>(arena.alloc(elems * sizeof(float)));
+    std::vector<float> ref(elems), got(elems);
+    for (uint32_t n : {17u, batch}) {
+        const size_t bytes = n * heads * dim * sizeof(float);
+        for (bool compact : {false, true}) {
+            auto* selection = compact ? blocks : cells;
+            EXTENSA_ASSERT_MSG(K::qsa_indexer_topk_prefill(ds, pitch, selection, base, n, budget,
+                                                           compact, stream, err, nullptr), err.c_str());
+            auto launch = compact ? K::qsa_internal::qsa_prefill_i8_tc_compact_window : K::qsa_prefill_i8_tc_window;
+            EXTENSA_ASSERT(cudaMemsetAsync(out, 0xff, bytes, stream) == cudaSuccess);
+            EXTENSA_ASSERT_MSG(launch(dq, nullptr, nullptr, nullptr, nullptr, dg, out, base, n, heads, 2u, dim,
+                                      stream, err, selection, budget, kv), err.c_str());
+            EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(compact ? got.data() : ref.data(), out, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+            if (compact) EXTENSA_ASSERT(std::memcmp(ref.data(), got.data(), bytes) == 0);
+        }
+    }
+    // Independent FP64 oracle across the mixed dense/sparse CTA and all tail lengths.
+    for (uint32_t r : {0u, 1u, 2u, 3u, 16u, batch - 1u}) {
+        const uint32_t len = base + r + 1u;
+        std::vector<uint32_t> ids(len / 4);
+        for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = i;
+        std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
+            return scores[r * pitch + a] > scores[r * pitch + b];
+        });
+        ids.resize((budget - len % 4) / 4);
+        for (uint32_t h = 0; h < heads; ++h) {
+            const size_t row = r * heads + h;
+            double sum = 0, acc[dim]{};
+            auto add = [&](uint32_t t) {
+                const size_t off = (t * 2 + h / 8) * dim;
+                double dot = 0;
+                for (uint32_t d = 0; d < dim; ++d) dot += double(q[row * dim + d]) * k[off + d];
+                const double w = std::exp(dot / (128.0 * 16));
+                sum += w;
+                for (uint32_t d = 0; d < dim; ++d) acc[d] += w * v[off + d];
+            };
+            for (auto id : ids) for (uint32_t j = 0; j < 4; ++j) add(4 * id + j);
+            for (uint32_t t = len - len % 4; t < len; ++t) add(t);
+            for (uint32_t d = 0; d < dim; ++d) {
+                const double gate = gates[(2 * row + 1) * dim + d];
+                const double y = acc[d] / (128 * sum * (1 + std::exp(-gate)));
+                EXTENSA_ASSERT(std::abs(y - got[row * dim + d]) < 5e-5);
+            }
+        }
+    }
+    std::printf("[PASS] INT8 compact prefill vs cells and FP64\n");
+}
+
+template <bool HalfState>
+static void test_gdn_scan_tiles(cudaStream_t stream) {
+    namespace V4 = K::gdn_v4;
+    using State = std::conditional_t<HalfState, uint16_t, float>;
+    constexpr uint32_t hv = 32, hk = 16, key = hk * 128, stride = 2 * key + hv * 128;
+    constexpr uint32_t batch = 129, chunks = (batch + 63) / 64;
+    std::string err;
+    extensa::VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(16ull << 20, err), err.c_str());
+    Rng rng(0xf421561ull);
+    std::vector<uint16_t> qkv(batch * stride);
+    std::vector<State> initial(hv * 128 * 128);
+    std::vector<float> alpha(batch * hv), beta(batch * hv), bias(hv), decay(hv);
+    for (auto& x : qkv) x = f32_to_f16_host(rng.uniform(-1, 1));
+    for (auto& x : initial) {
+        const float v = rng.uniform(-0.15f, 0.15f);
+        if constexpr (HalfState) x = f32_to_f16_host(v);
+        else x = v;
+    }
+    for (auto& x : alpha) x = rng.uniform(-1, 1);
+    for (auto& x : beta) x = rng.uniform(-2, 2);
+    for (auto& x : bias) x = rng.uniform(-1, 1);
+    for (auto& x : decay) x = rng.uniform(-0.4f, -0.05f);
+    auto* dq = upload_prefill(arena, qkv);
+    auto* da = upload_prefill(arena, alpha);
+    auto* db = upload_prefill(arena, beta);
+    auto* dt = upload_prefill(arena, bias);
+    auto* dn = upload_prefill(arena, decay);
+    auto* state = upload_prefill(arena, initial);
+    const auto layout = V4::GdnWyV4ScratchLayout::compute(batch, hk, hv);
+    const auto ws = layout.bind(arena.alloc(layout.total_bytes));
+    V4::detail::gdn_wy_prep_v4_kernel<true><<<dim3(chunks, hk), 256, 0, stream>>>(
+        dq, da, db, dt, dn, ws, 0, batch, chunks, stride, key, hk, hv, 2, 1e-6f);
+    EXTENSA_ASSERT(cudaGetLastError() == cudaSuccess);
+    const size_t state_bytes = initial.size() * sizeof(State);
+    const size_t out_bytes = batch * hv * 128 * sizeof(uint16_t);
+    auto* out = arena.alloc(out_bytes);
+    std::vector<State> final_state(initial.size()), reference(initial.size());
+    std::vector<uint16_t> y(batch * hv * 128), expected(y.size());
+    for (bool narrow : {false, true}) {
+        EXTENSA_ASSERT(cudaMemcpyAsync(state, initial.data(), state_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemsetAsync(out, narrow ? 0xff : 0, out_bytes, stream) == cudaSuccess);
+        if (narrow) {
+            V4::detail::gdn_wy_scan_v4_kernel<HalfState, true, true, 16><<<dim3(8, hv), 128, 0, stream>>>(
+                dq, ws, state, out, 0, batch, chunks, stride, key, hv, 2, true);
+        } else {
+            V4::detail::gdn_wy_scan_v4_kernel<HalfState, true, true, 32><<<dim3(4, hv), 256, 0, stream>>>(
+                dq, ws, state, out, 0, batch, chunks, stride, key, hv, 2, true);
+        }
+        EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(final_state.data(), state, state_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(y.data(), out, out_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+        if (!narrow) {
+            expected = y;
+            reference = final_state;
+        } else {
+            EXTENSA_ASSERT(y == expected && final_state == reference && final_state != initial);
+        }
+    }
+    std::printf("[PASS] GDN V4 256 vs 128 CTAs (%s state)\n", HalfState ? "FP16" : "FP32");
+}
+
 static void run_w1_qsa_gdn_suite() {
     cudaStream_t stream = nullptr;
     EXTENSA_ASSERT(cudaStreamCreate(&stream) == cudaSuccess);
@@ -688,6 +888,9 @@ static void run_w1_qsa_gdn_suite() {
     test_w1_dense_2tok_and_orescale(stream);
     test_w1_gdn_norm_v2(stream);
     test_w1_gvr_topk_and_52cta_indexer(stream);
+    test_i8_compact_prefill(stream);
+    test_gdn_scan_tiles<true>(stream);
+    test_gdn_scan_tiles<false>(stream);
     (void) cudaStreamDestroy(stream);
     std::printf("ALL W1 QSA/GDN SHATTERHORIZON KERNEL TESTS PASSED!\n");
 }
