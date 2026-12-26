@@ -160,7 +160,7 @@ Determinism applies specifically to `dump-logits` all-VRAM batched prefill. Hybr
 | `--lora <dir>` / `--lora-scale <F>` | none / `1.0` | Merge a PEFT LoRA adapter on-load (no persistent extra VRAM or decode overhead after merge; transient staging is freed during load) |
 | `--lora-allow-unapplied` | off | Skip unsupported routed-expert tensors and validate all remaining LoRA targets |
 | `--ctx <N>` | `16384` | Maximum context length (elastic demand-paged KV + host/NVMe spill up to `1M`) |
-| `--kv-mode auto\|int8\|int4` | `auto` | Auto-selects `int4` on `<= 10 GiB` VRAM at `--ctx >= 32768`, else `int8` |
+| `--kv-mode auto\|int8\|int4\|nvfp4` | `auto` | Auto-selects `int4` on `<= 10 GiB` VRAM at `--ctx >= 32768`, else `int8`. `nvfp4` is opt-in (E2M1 codes + E4M3 group-16 scales; reuses the INT4 page geometry) |
 | `--spec-window <N>` / `--spec-relaxed <TAU[/H]>` | `8` / off | Max DFlash2 verify window (suffix cache widens to `16`); opt-in non-exact relaxed accept |
 | `--effort <level>` | `low` | Reasoning effort: `off\|none\|disabled`, `minimal\|low`, `medium\|high`, `xhigh\|max`, or `[0,1]` (Qwen4 folds to 4 levels) |
 | `--expert-profile <PATH>` | XDG cache | Override warm expert profile path (default `$XDG_CACHE_HOME/extensa/warm-cache/<model>[_<lora>]-<hash>.bin`, legacy read fallback `<model_dir>/.extensa-warm-cache.bin`) |

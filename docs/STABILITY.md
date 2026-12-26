@@ -12,7 +12,7 @@ These verbs, and the flags listed in the table below, keep their names and meani
 
 | Verb | Frozen flags |
 |---|---|
-| `inspect <model_dir>` | `--ctx`, `--kv-mode auto\|int8\|int4` |
+| `inspect <model_dir>` | `--ctx`, `--kv-mode auto\|int8\|int4\|nvfp4` |
 | `tokenize <model_dir>` | `--prompt`, `--prompt-file`, `--effort` |
 | `load-test <model_dir>` | `--lora`, `--lora-scale`, `--lora-allow-unapplied`, `--ctx`, `--kv-mode`, `--buffered-ple`, `--direct-ple` |
 | `generate <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--image`, `--lora`, `--lora-scale`, `--lora-allow-unapplied`, `--dflash`, `--spec-window`, `--max-tokens`, `--temp`, `--top-p`, `--top-k`, `--rep-penalty`, `--seed`, `--effort`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--buffered-ple`, `--direct-ple`, `--raw`, `--profile`, `--prefix-cache-dir`, `--prefix-cache-disk-mib`, `--json-object`, `--json-schema`, `--expert-profile` |
