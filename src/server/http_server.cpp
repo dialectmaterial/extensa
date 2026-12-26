@@ -1309,18 +1309,23 @@ void run_generation(socket_t fd,
         return;
     }
 
+    auto finish_prompt = [&] {
+        if (params.images.empty()) res.finish_prompt(engine, prompt_ids, g_stop.load(), res.err);
+    };
     if (cancel_check.is_cancelled()) {
         if (shutting_down()) return;
         res.client_alive = false;
         res.stop_reason = StopReasonKind::Cancelled;
         std::fprintf(stderr, "[extensa-srv] req=%s prompt=%u/%uc cancelled after prefill\n",
                      params.req_id.c_str(), res.prompt_tokens, res.cached_tokens);
+        finish_prompt();
         return;
     }
 
     if (cb.on_prefill_done && !cb.on_prefill_done(res.prompt_tokens, res.cached_tokens)) {
         res.client_alive = false;
         res.stop_reason = StopReasonKind::Cancelled;
+        finish_prompt();
         return;
     }
 
@@ -1600,6 +1605,7 @@ void run_generation(socket_t fd,
         }
     }
 
+    finish_prompt();
     res.completion_tokens = static_cast<uint32_t>(generated.size());
     res.decode_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     res.spec_rounds = engine.stats().spec_rounds - spec_rounds_before;

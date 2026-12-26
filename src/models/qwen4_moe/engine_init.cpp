@@ -417,6 +417,7 @@ void Qwen4Engine::release() {
     d_idx_scores_static_cap_blocks_ = 0;
     d_idx_scores_cap_blocks_ = 0;
     d_idx_scores_borrowed_slots_ = 0;
+    prompt_undo_.reset();
     radix_cache_.clear();
     disk_cache_.close();
     in_place_round_promos_.clear();
@@ -2502,6 +2503,7 @@ bool Qwen4Engine::salvage_decode_abort(const std::vector<int32_t>& prompt, const
 }
 
 bool Qwen4Engine::reset(std::string& err) {
+    prompt_undo_.reset();
     last_req_aborted_ = false;
     if (!sync_commit_stream(err)) return false;
     if (!flush_deferred_borrowed_slots(err)) return false;

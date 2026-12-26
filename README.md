@@ -190,6 +190,8 @@ Qwen4 automatically uses buffered PLE reads with RAM-backed experts when the hos
 - `GET /metrics` — Live JSON telemetry (VRAM slots, hit rates, speculation stats, prefix-cache dedup, `capabilities`).
 - `GET /health` · `GET /` — Non-blocking liveness and sleep-state probe.
 
+Qwen4 checks for disconnects between GPU prefill layers and can reuse a completed text prompt on an exact retry after an interrupted decode. See the [disconnect probe](tools/check_disconnect_retry.py) for requirements and gateway checks.
+
 ### Key Environment Overrides & Experimental Backends
 
 - Runtime tuning: `EXTENSA_CPU_THREADS`, `EXTENSA_DENSE_BF16=1` (gold KLD reference), `EXTENSA_VRAM_HEADROOM_MIB`, `EXTENSA_MAX_VRAM_SLOTS`, `EXTENSA_KV_NVME_SPILL`, `EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager`, `EXTENSA_IOURING_WORKERS`.

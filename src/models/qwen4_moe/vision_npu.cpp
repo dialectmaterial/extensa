@@ -48,11 +48,6 @@ struct ov_version_t {
     const char* description;
 };
 
-struct ov_available_devices_t {
-    char** devices;
-    size_t size;
-};
-
 struct ov_shape_t {
     int64_t rank;
     int64_t* dims;
@@ -78,8 +73,6 @@ struct OvCApi {
     void(EXTENSA_OV_CALL* version_free)(ov_version_t*){nullptr};
     ov_status_e(EXTENSA_OV_CALL* core_create)(ov_core**){nullptr};
     void(EXTENSA_OV_CALL* core_free)(ov_core*){nullptr};
-    ov_status_e(EXTENSA_OV_CALL* core_get_available_devices)(const ov_core*, ov_available_devices_t*){nullptr};
-    void(EXTENSA_OV_CALL* available_devices_free)(ov_available_devices_t*){nullptr};
     ov_status_e(EXTENSA_OV_CALL* core_get_property)(const ov_core*, const char*, const char*, char**){nullptr};
     void(EXTENSA_OV_CALL* ov_free)(const char*){nullptr};
     ov_status_e(EXTENSA_OV_CALL* core_read_model_from_memory_buffer)(const ov_core*,
@@ -183,8 +176,8 @@ private:
 
         if (!load_req(core_create, "ov_core_create") ||
             !load_req(core_free, "ov_core_free") ||
-            !load_req(core_get_available_devices, "ov_core_get_available_devices") ||
-            !load_req(available_devices_free, "ov_available_devices_free") ||
+            !load_req(core_get_property, "ov_core_get_property") ||
+            !load_req(ov_free, "ov_free") ||
             !load_req(core_read_model_from_memory_buffer, "ov_core_read_model_from_memory_buffer") ||
             !load_req(model_free, "ov_model_free") ||
             !load_req(core_compile_model, "ov_core_compile_model") ||
@@ -204,8 +197,6 @@ private:
         }
         load_opt(get_openvino_version, "ov_get_openvino_version");
         load_opt(version_free, "ov_version_free");
-        load_opt(core_get_property, "ov_core_get_property");
-        load_opt(ov_free, "ov_free");
         load_opt(core_compile_model_props, "ov_core_compile_model_props");
         load_opt(get_last_err_msg, "ov_get_last_err_msg");
         loaded = true;
@@ -1278,25 +1269,18 @@ bool Qwen4NpuVisionBackend::init(const std::string& model_dir, const VisionConfi
         return false;
     }
 
-    ov_available_devices_t devs{};
-    if (ov.core_get_available_devices(impl_->core, &devs) != kOvOk) {
-        err = "ov_core_get_available_devices failed: " + ov.last_error("unknown");
+    // Enumerating all devices can initialize unrelated GPU/OpenCL drivers
+    // inside the CUDA process. Only the NPU plugin is needed here.
+    char* name = nullptr;
+    const auto status = ov.core_get_property(impl_->core, "NPU", "FULL_DEVICE_NAME", &name);
+    if (status != kOvOk || !name || !*name) {
+        err = "OpenVINO NPU probe failed: " + ov.last_error("no device name");
+        if (name) ov.ov_free(name);
         impl_->release_locked();
         return false;
     }
-    bool has_npu = false;
-    for (size_t i = 0; i < devs.size; ++i) {
-        if (devs.devices[i] != nullptr && std::strcmp(devs.devices[i], "NPU") == 0) {
-            has_npu = true;
-            break;
-        }
-    }
-    ov.available_devices_free(&devs);
-    if (!has_npu) {
-        err = "no Intel NPU device reported by OpenVINO";
-        impl_->release_locked();
-        return false;
-    }
+    impl_->device_name = name;
+    ov.ov_free(name);
 
     impl_->ov_version.clear();
     if (ov.get_openvino_version && ov.version_free) {
@@ -1304,15 +1288,6 @@ bool Qwen4NpuVisionBackend::init(const std::string& model_dir, const VisionConfi
         if (ov.get_openvino_version(&ver) == kOvOk) {
             if (ver.buildNumber) impl_->ov_version = ver.buildNumber;
             ov.version_free(&ver);
-        }
-    }
-
-    impl_->device_name = "Intel NPU";
-    if (ov.core_get_property && ov.ov_free) {
-        char* dname = nullptr;
-        if (ov.core_get_property(impl_->core, "NPU", "FULL_DEVICE_NAME", &dname) == kOvOk && dname != nullptr) {
-            impl_->device_name = dname;
-            ov.ov_free(dname);
         }
     }
 

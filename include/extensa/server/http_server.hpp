@@ -43,6 +43,14 @@ struct GenerationStatus {
     bool prefill_cancelled{false};
     bool decode_salvaged{false};
 
+    void finish_prompt(ServeEngine& engine, const std::vector<int32_t>& prompt, bool stopping, std::string& err) {
+        if (!engine.finish_undo_fn) return;
+        const bool cancelled = !stopping && !client_alive && stop_reason == StopReasonKind::Cancelled &&
+                               !prefill_failed && !prefill_cancelled && engine.is_cuda_healthy();
+        auto restored = engine.finish_undo_fn(engine.ctx, prompt, cancelled, err);
+        if (cancelled && restored.has_value()) decode_salvaged = *restored;
+    }
+
     void cancel_decode(ServeEngine& engine, bool complete_round, const std::vector<int32_t>& prompt,
                        const std::vector<int32_t>& generated, std::string& err) {
         client_alive = false;

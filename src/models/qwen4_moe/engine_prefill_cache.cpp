@@ -175,6 +175,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                                  const std::vector<uint32_t>& extra_ckpt_hints,
                                  CancelCheck cancel,
                                  bool* out_cancelled) {
+    prompt_undo_.reset();
     out_cached_tokens = 0;
     if (out_cancelled) *out_cancelled = false;
     if (prompt_ids.empty()) {
@@ -685,6 +686,7 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
                                             uint32_t sys_prefix_hint,
                                             CancelCheck cancel,
                                             bool* out_cancelled) {
+    prompt_undo_.reset();
     out_cached_tokens = 0;
     if (out_cancelled) *out_cancelled = false;
     if (images.empty()) {

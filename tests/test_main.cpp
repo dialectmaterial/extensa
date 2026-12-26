@@ -60,6 +60,38 @@ static void test_lora_partial_cpu() {
     std::printf("[PASS] strict and partial routed-expert LoRA loading and shared-expert CPU merge\n");
 }
 
+static void test_prompt_undo_guards() {
+    using namespace extensa::models::qwen4_moe;
+    constexpr int32_t page = kernels::QsaKvView::kPageTokens;
+    struct Page { int32_t nvme_slot{-1}; };
+    std::vector<Page> pages(5);
+    pages[0].nvme_slot = 7;  // Completed earlier pages can stay on disk.
+    pages[4].nvme_slot = 2;  // Ignore metadata outside the allocated range.
+    EXTENSA_ASSERT(kv_rewind_safe(pages, 4, page + 1));
+    pages[1].nvme_slot = 0;
+    EXTENSA_ASSERT(!kv_rewind_safe(pages, 4, page + 1));
+    EXTENSA_ASSERT(kv_rewind_safe(pages, 4, 2 * page));
+    pages[2].nvme_slot = 3;
+    EXTENSA_ASSERT(!kv_rewind_safe(pages, 4, 2 * page));
+    pages[2].nvme_slot = -1;
+    pages[3].nvme_slot = 4;
+    EXTENSA_ASSERT(!kv_rewind_safe(pages, 4, 2 * page + 1));
+    EXTENSA_ASSERT(kv_rewind_safe(pages, 4, 4 * page));
+    EXTENSA_ASSERT(!kv_rewind_safe(pages, 4, 4 * page + 1));
+    EXTENSA_ASSERT(!kv_rewind_safe(pages, 6, page));
+
+    PrefixLogitCache logits(2);
+    const float value = 1.0f;
+    logits.store({1}, &value, 1);
+    logits.store({2}, &value, 1);
+    EXTENSA_ASSERT(logits.contains_exact({1}) && !logits.contains_exact({3}));
+    EXTENSA_ASSERT(logits.hits() == 0 && logits.misses() == 0);
+    logits.store({3}, &value, 1);
+    EXTENSA_ASSERT(!logits.contains_exact({1}));  // Probes leave LRU order intact.
+    EXTENSA_ASSERT(logits.find_exact({2}) && !logits.find_exact({1}));
+    EXTENSA_ASSERT(logits.hits() == 1 && logits.misses() == 1);
+}
+
 static void test_decode_abort_and_restore() {
     using namespace extensa::models::qwen4_moe;
     using namespace extensa::server;
@@ -81,6 +113,29 @@ static void test_decode_abort_and_restore() {
 
     result.cancel_decode(engine, false, prompt, generated, err);
     EXTENSA_ASSERT(is_result_dirty(result));
+    // Failed SSE sends can interrupt a partially emitted speculative step.
+    // A successful prompt undo does not require the last generated token.
+    engine.finish_undo_fn = [](void* ctx, const auto& ids, bool cancel, std::string&) -> std::optional<bool> {
+        if (!cancel) return std::nullopt;
+        auto& history = *static_cast<std::vector<int32_t>*>(ctx);
+        if (ids.size() > history.size() || !std::equal(ids.begin(), ids.end(), history.begin())) return false;
+        history.resize(ids.size());
+        return true;
+    };
+    result.finish_prompt(engine, prompt, true, err);
+    EXTENSA_ASSERT(is_result_dirty(result) && live.size() > prompt.size());
+    result.finish_prompt(engine, prompt, false, err);
+    EXTENSA_ASSERT(!is_result_dirty(result) && live == prompt);
+    auto mismatch = prompt;
+    mismatch[0]++;
+    result.finish_prompt(engine, mismatch, false, err);
+    EXTENSA_ASSERT(is_result_dirty(result));
+    live.insert(live.end(), generated.begin(), generated.end() - 1);
+    result.prefill_cancelled = true;
+    result.finish_prompt(engine, prompt, false, err);
+    EXTENSA_ASSERT(is_result_dirty(result) && live.size() > prompt.size());
+    result = {};
+    engine.finish_undo_fn = nullptr;
     live.back() = 9;
     result.cancel_decode(engine, true, prompt, generated, err);
     EXTENSA_ASSERT(is_result_dirty(result));
@@ -1646,6 +1701,7 @@ int main(int argc, char** argv) {
     test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_lora_partial_cpu();
+    test_prompt_undo_guards();
     test_decode_abort_and_restore();
     test_sleeping_weights();
     test_p1_ple_cache_layout();

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <numeric>
 
 namespace extensa::models::qwen4_moe {
@@ -111,6 +112,14 @@ void PrefixLogitCache::store(const std::vector<int32_t>& tokens, const float* lo
     ne.logits.assign(logits, logits + vocab_size);
     ne.last_used_seq = ++lru_seq_;
     entries_.push_back(std::move(ne));
+}
+
+bool PrefixLogitCache::contains_exact(const std::vector<int32_t>& tokens) const {
+    if (tokens.empty()) return false;
+    const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
+    return std::any_of(entries_.begin(), entries_.end(), [&](const Entry& e) {
+        return e.token_hash == h && e.tokens == tokens;
+    });
 }
 
 const std::vector<float>* PrefixLogitCache::find_exact(const std::vector<int32_t>& tokens) {
@@ -425,6 +434,18 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
         (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
     auto stream_live = [&]() -> bool {
         if (skip_disk_save) return true;
+        if (prompt && !disk_cache_.enabled() && prefix_logit_cache_enabled()) {
+            // Optional recovery must not overwrite a successful prefill's status.
+            prompt_undo_.reset();
+            try {
+                std::string capture_err;
+                if (!capture_prompt_undo(capture_err)) {
+                    std::fprintf(stderr, "[extensa] prompt undo unavailable: capture failed\n");
+                }
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "[extensa] prompt undo unavailable: allocation failed\n");
+            }
+        }
         if (role != RadixPrefixCache::Role::Optional)
             std::fprintf(stderr, "[extensa] prefix-cache: no RAM admission for checkpoint at %d\n", pos_);
         // Phase 13A + v3: Stream large checkpoints (> 1.5 GiB RAM cap, e.g. 256K-1M!) directly from live
@@ -861,19 +882,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
     return true;
 }
 
-bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err) {
-    if (cp.state_bytes.size() != state_zero_bytes_ || cp.kv_page_data.size() != cp.kv_pages) {
-        err = "invalid checkpoint entry";
-        return false;
-    }
-    if (!sync_commit_stream(err)) return false;
-    if (!flush_deferred_borrowed_slots(err)) return false;
-    if (!release_kv_pages(err, /*reclaim_host_pool=*/false)) return false;
-    if (cp.pos > 0) {
-        if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err, /*allow_spill_unwritten=*/true)) return false;
-    }
-    // Phase 13A: Immediately return any excess pinned host KV pages left over from a longer previous run!
-    trim_host_kv_pool(0u);
+bool Qwen4Engine::restore_checkpoint_state(PrefixCheckpoint& cp, std::string& err) {
     history_tokens_ = cp.tokens;
     ngram_rebuild();
     pos_ = cp.pos;
@@ -895,6 +904,83 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     round_decode_hits_ = 0;
     round_decode_misses_ = 0;
     decode_miss_ema_ = 0.25f;
+    return true;
+}
+
+// A full checkpoint was refused. Preserve only the mutable part of a completed
+// text prompt. Never use this as a standalone checkpoint or across a reset.
+bool Qwen4Engine::capture_prompt_undo(std::string& err) {
+    constexpr uint32_t page = kernels::QsaKvView::kPageTokens;
+    if (pos_ < 16 || static_cast<size_t>(pos_) != history_tokens_.size() ||
+        !prefix_logit_cache_.contains_exact(history_tokens_)) return true;
+    const uint64_t bytes = state_zero_bytes_ + (pos_ % page ? kv_page_bytes() : 0) +
+                           (drafter_ ? drafter_->ring_checkpoint_bytes() : 0) +
+                           history_tokens_.size() * sizeof(int32_t);
+    const auto mem = query_host_mem_info();
+    if (bytes > RadixPrefixCache::kLowMemoryCap || mem.available_bytes < bytes + (512ull << 20)) return true;
+
+    auto undo = std::make_unique<PromptUndo>();
+    auto& cp = undo->boundary;
+    cp.tokens = history_tokens_;
+    cp.pos = pos_;
+    cp.prev_tok1 = prev_tok1_;
+    cp.prev_tok2 = prev_tok2_;
+    cp.rope_delta = rope_delta_;
+    cp.kv_pages = (pos_ + page - 1) / page;
+    if (pos_ % page) {
+        undo->tail.resize(kv_page_bytes());
+        if (!read_live_kv_page(cp.kv_pages - 1, undo->tail.data(), err)) return false;
+    }
+    if (drafter_ && (!drafter_->flush_pending_commit(stream_, err) ||
+                     !drafter_->save_ring_checkpoint(cp.dflash_ring_bytes, stream_, err))) return false;
+    cp.state_bytes.resize(state_zero_bytes_);
+    if (!cuda_copy_d2h_async(cp.state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err) ||
+        !cuda_stream_sync(stream_, err)) return false;
+    prompt_undo_ = std::move(undo);
+    return true;
+}
+
+std::optional<bool> Qwen4Engine::finish_prompt_undo(const std::vector<int32_t>& prompt, bool cancelled,
+                                                    std::string& err) {
+    auto undo = std::move(prompt_undo_);
+    if (!undo || !cancelled) return std::nullopt;
+    if (has_multimodal_history_ || !cuda_is_healthy()) return false;
+    auto& cp = undo->boundary;
+    if (!kv_rewind_safe(kv_pages_, allocated_kv_pages_, cp.pos)) return false;
+    if (prompt != cp.tokens || history_tokens_.size() < prompt.size() ||
+        !std::equal(prompt.begin(), prompt.end(), history_tokens_.begin()) ||
+        pos_ < cp.pos || static_cast<size_t>(pos_) != history_tokens_.size() ||
+        cp.kv_pages > allocated_kv_pages_ || cp.kv_pages > kv_pages_.size() ||
+        cp.state_bytes.size() != state_zero_bytes_) return false;
+    for (uint32_t p = 0; p < cp.kv_pages; ++p) {
+        const auto& slot = kv_pages_[p];
+        if (!slot.dev_ptr && !slot.host_ptr && slot.nvme_slot < 0) return false;
+    }
+    if (!sync_commit_stream(err) || !flush_deferred_borrowed_slots(err) ||
+        (drafter_ && !drafter_->flush_pending_commit(stream_, err)) ||
+        !drain_round_promotions(true, err) || !cuda_stream_sync(copy_stream_, err) ||
+        !cuda_stream_sync(stream_, err)) return false;
+    if (!undo->tail.empty() && !write_live_kv_page(cp.kv_pages - 1, undo->tail.data(), err)) return false;
+    if (!restore_checkpoint_state(cp, err) || !cuda_stream_sync(stream_, err) || !cuda_is_healthy()) return false;
+    last_req_aborted_ = true;
+    std::fprintf(stderr, "[extensa] prefix-cache: restored %d prompt tokens after disconnect\n", pos_);
+    return true;
+}
+
+bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err) {
+    if (cp.state_bytes.size() != state_zero_bytes_ || cp.kv_page_data.size() != cp.kv_pages) {
+        err = "invalid checkpoint entry";
+        return false;
+    }
+    if (!sync_commit_stream(err)) return false;
+    if (!flush_deferred_borrowed_slots(err)) return false;
+    if (!release_kv_pages(err, /*reclaim_host_pool=*/false)) return false;
+    if (cp.pos > 0) {
+        if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err, /*allow_spill_unwritten=*/true)) return false;
+    }
+    // Phase 13A: Immediately return any excess pinned host KV pages left over from a longer previous run!
+    trim_host_kv_pool(0u);
+    if (!restore_checkpoint_state(cp, err)) return false;
     const uint64_t page_bytes = kv_page_bytes();
     const uint64_t layer_stride = kv_layer_stride();
     const uint64_t idx_pool_off = kv_idx_pool_off();
