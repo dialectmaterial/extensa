@@ -35,4 +35,4 @@
 - Unit tests: `./build/extensa-test` (`--cpu-only` for GPU-less CI)
 - CI: Linux CUDA 12.8 `sm_89`, CUDA 13.1 `sm_120a`, ASan/UBSan, and Vulkan iGPU compile coverage; 3 Windows MSVC configs. No GPU CI runner.
 - Benchmarks & KLD: `tools/bench_suite.py`, `tools/bench_ab.py`, `tools/eval_kld.py`, `tools/lora_eval_gate.py`, `tools/suites/chat_6prompt.json`
-- Docs: `README.md`, `AGENTS.md`, `docs/STABILITY.md`, `docs/ENV.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` (Apache-2.0)
+- Docs: `README.md`, `AGENTS.md`, `docs/STABILITY.md`, `docs/WINDOWS.md`, `docs/ENV.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` (Apache-2.0)

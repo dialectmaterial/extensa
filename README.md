@@ -27,7 +27,7 @@
 
 ### 1. Install Extensa & download model weights
 
-Grab a prebuilt Linux binary from [Releases](https://github.com/dialectmaterial/extensa/releases/latest) (unpacked as `./extensa`; ships `sm_89` for RTX 40 / Ada with CUDA 12.8 + driver 570+ and `sm_120a` for RTX 50 / consumer Blackwell with CUDA 13.1 + driver 580+, requiring glibc 2.39+ / Ubuntu 24.04+, `liburing`, PCRE2, and an installed CUDA runtime with cuBLAS — RTX 30 and older must build from source), or build from source in three lines (produces `./build/extensa`):
+Grab a prebuilt Linux binary from [Releases](https://github.com/dialectmaterial/extensa/releases/latest) (unpacked as `./extensa`; ships `sm_89` for RTX 40 / Ada with CUDA 12.8 + driver 570+ and `sm_120a` for RTX 50 / consumer Blackwell with CUDA 13.1 + driver 580+, requiring glibc 2.39+ / Ubuntu 24.04+, `liburing`, PCRE2, and an installed CUDA runtime with cuBLAS — RTX 30 and older must build from source), or build from source in three lines (produces `./build/extensa`; **Windows users:** see the native [Windows guide](docs/WINDOWS.md) — avoid WSL2 for full speed):
 
 ```bash
 git clone https://github.com/dialectmaterial/extensa.git && cd extensa
@@ -54,12 +54,12 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/extensa/df
   - Arch / Omarchy: `sudo pacman -S ninja liburing pcre2`
   - Ubuntu / Debian: `sudo apt install ninja-build liburing-dev libpcre2-dev`
   - Fedora: `sudo dnf install ninja-build liburing-devel pcre2-devel`
-- **Windows (native MSVC + Ninja + IOCP):** Open an x64 Native Tools Command Prompt for VS 2022/2026:
+- **Windows (native MSVC + Ninja + IOCP — full walkthrough in [`docs/WINDOWS.md`](docs/WINDOWS.md)):** Open an x64 Native Tools Command Prompt for VS 2022:
   ```bat
   vcpkg install pcre2:x64-windows-static
   python configure.py --models=qwen4_moe --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
   ninja
-  build\extensa-test.exe
+  build\extensa-test.exe --cpu-only
   ```
   For a dynamic `/MD` build, install `pcre2:x64-windows` and omit `--static`.
 
@@ -202,6 +202,7 @@ Qwen4 automatically uses buffered PLE reads with RAM-backed experts when the hos
 ## Documentation & License
 
 - [`docs/STABILITY.md`](docs/STABILITY.md) — frozen `v1.0.0` CLI, HTTP API, metrics, and fidelity contract
+- [`docs/WINDOWS.md`](docs/WINDOWS.md) — native Windows (MSVC + Ninja + IOCP) build, run, and tuning guide
 - [`docs/ENV.md`](docs/ENV.md) — full `EXTENSA_*` environment variable reference
 - [`SECURITY.md`](SECURITY.md) — trust model, network exposure, and vulnerability reporting
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — build, test, and verification receipt requirements
