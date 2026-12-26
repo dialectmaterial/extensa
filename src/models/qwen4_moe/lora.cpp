@@ -67,9 +67,16 @@ inline float f16_bits_to_f32(uint16_t h) {
 }
 
 inline float load_host_as_f32(const void* ptr, size_t idx, DType dt) {
-    if (dt == DType::F32) return static_cast<const float*>(ptr)[idx];
-    if (dt == DType::BF16) return bf16_bits_to_f32(static_cast<const uint16_t*>(ptr)[idx]);
-    return f16_bits_to_f32(static_cast<const uint16_t*>(ptr)[idx]);
+    const auto* bytes = static_cast<const uint8_t*>(ptr);
+    if (dt == DType::F32) {
+        float v = 0.0f;
+        std::memcpy(&v, bytes + idx * sizeof(float), sizeof(float));
+        return v;
+    }
+    uint16_t bits = 0;
+    std::memcpy(&bits, bytes + idx * sizeof(uint16_t), sizeof(uint16_t));
+    if (dt == DType::BF16) return bf16_bits_to_f32(bits);
+    return f16_bits_to_f32(bits);
 }
 
 bool has_regex_meta(std::string_view s) {
