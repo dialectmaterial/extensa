@@ -20,6 +20,7 @@
 #include "test_w2_lmhead.hpp"
 #include "test_w2_prefill.hpp"
 #include "test_w5c_unified_spec.hpp"
+#include "../src/models/qwen4_moe/vision_npu_probe.hpp"
 #endif
 
 #include <cstring>
@@ -108,6 +109,52 @@ static void test_decode_abort_and_restore() {
     sam.sync_tokens(prompt.data(), generated.size(), [](int32_t) { return std::string("x"); });
     EXTENSA_ASSERT(sam.raw_bytes() == generated.size());
     std::puts("Decode abort and ShadowViewSam restore tests passed");
+}
+
+static void test_npu_probe_cpu() {
+    using extensa::models::qwen4_moe::detail::probe_npu_name;
+    struct FakeCore {
+        const char* name;
+        const char* ids;
+        mutable int calls = 0;
+        int name_status = 0;
+        int ids_status = 0;
+    };
+    static int releases;
+    auto get = +[](const FakeCore* core, const char* device, const char* key, char** out) {
+        EXTENSA_ASSERT(std::strcmp(device, "NPU") == 0);
+        const bool first = core->calls++ == 0;
+        EXTENSA_ASSERT(std::strcmp(key, first ? "FULL_DEVICE_NAME" : "AVAILABLE_DEVICES") == 0);
+        if (const char* text = first ? core->name : core->ids) {
+            const auto size = std::strlen(text) + 1;
+            *out = new char[size];
+            std::memcpy(*out, text, size);
+        }
+        return first ? core->name_status : core->ids_status;
+    };
+    auto release = +[](const char* text) {
+        delete[] text;
+        ++releases;
+    };
+    auto check = [&](FakeCore core, const char* expected, int calls, int frees) {
+        releases = 0;
+        EXTENSA_ASSERT(probe_npu_name(&core, get, release) == expected);
+        EXTENSA_ASSERT(core.calls == calls && releases == frees);
+    };
+    check({"Example NPU", nullptr}, "Example NPU", 1, 1);
+    check({nullptr, "0"}, "Intel NPU", 2, 1);
+    check({"", "0"}, "Intel NPU", 2, 2);
+    check({"ignored", "0", 0, -1}, "Intel NPU", 2, 2);
+    check({nullptr, nullptr}, "", 2, 0);
+    check({" ", "[]"}, "", 2, 2);
+    check({nullptr, "", 0, -1}, "", 2, 1);
+    check({nullptr, "0 1", 0, -1}, "Intel NPU", 2, 1);
+    check({nullptr, "ignored", 0, -1, -1}, "", 2, 1);
+    FakeCore core{"unused", "unused"};
+    EXTENSA_ASSERT(probe_npu_name(&core, decltype(get){}, release).empty());
+    EXTENSA_ASSERT(probe_npu_name(&core, get, decltype(release){}).empty());
+    EXTENSA_ASSERT(core.calls == 0);
+    std::printf("[PASS] NPU-only probe, optional symbols and CUDA fallback selection\n");
 }
 
 static void test_sleeping_weights() {
@@ -1659,6 +1706,7 @@ int main(int argc, char** argv) {
     test_track_a_security_and_protocols();
     EXTENSA_ASSERT(extensa::tests::test_fp16_scalar_rounding());
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+    test_npu_probe_cpu();
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();
     extensa::tests::test_w5c_unified_spec_cpu();
