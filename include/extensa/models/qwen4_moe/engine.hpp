@@ -601,8 +601,13 @@ public:
                              bool compact_blocks,
                              uint32_t max_token_pos,
                              std::string& err);
-    bool ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool allow_spill_unwritten = false);
+    bool ensure_kv_pages(uint32_t needed_tokens,
+                         std::string& err,
+                         bool allow_spill_unwritten = false,
+                         bool for_full_restore = false);
     bool release_kv_pages(std::string& err, bool reclaim_host_pool = true);
+    bool read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err);
+    bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
     kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
         return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_, q4_kv_, /*idx_fp8=*/true};
     }
@@ -767,8 +772,6 @@ private:
     bool alloc_nvme_stage_chunk(std::string& err);
     void release_nvme_stage_chunks();
     void trim_host_kv_pool(uint32_t keep_pages = 0u);
-    bool read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err);
-    bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
 
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err, bool force_streaming_flush = false, bool* out_stream_saved = nullptr,
