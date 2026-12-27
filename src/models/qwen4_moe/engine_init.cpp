@@ -1794,6 +1794,14 @@ bool Qwen4Engine::write_live_kv_page(uint32_t page_idx, const uint8_t* src, std:
     if (pm.host_ptr != nullptr) {
         std::memcpy(pm.host_ptr, src, static_cast<size_t>(page_bytes));
     } else if (pm.nvme_slot >= 0) {
+        if (!nvme_spill_dir_.empty()) {
+            uint64_t avail_disk = 0;
+            if (query_free_disk_bytes_for_path(nvme_spill_dir_, avail_disk) &&
+                avail_disk < kNvmeKvSpillMinFreeDiskBytes + page_bytes) {
+                err = "insufficient free disk space for NVMe cold-KV write (< 4 GiB headroom in " + nvme_spill_dir_ + ")";
+                return false;
+            }
+        }
         if (!write_nvme_spill_bytes(static_cast<uint64_t>(pm.nvme_slot) * page_bytes, src, page_bytes, err)) {
             return false;
         }
@@ -1854,13 +1862,16 @@ uint32_t Qwen4Engine::estimate_active_slots_after_kv(uint32_t needed_tokens) con
     return active;
 }
 
-bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool allow_spill_unwritten) {
-
-    // When allow_spill_unwritten=true (checkpoint restore only), every allocated KV page and its indexer
-    // slices are overwritten immediately afterwards by write_live_kv_page before any decode/prefill reads them.
-    // Skipping the throwaway writes of previous/VRAM contents (and their intermediate stream syncs) preserves
-    // the EXACT same page metadata, slot assignment and expert-slot accounting while removing GBs of dead I/O.
-    const bool fast_ensure = allow_spill_unwritten;
+bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens,
+                                  std::string& err,
+                                  bool allow_spill_unwritten,
+                                  bool for_full_restore) {
+    // Full-restore fast path: ONLY valid when starting from an empty page table right after release_kv_pages,
+    // when the restore caller immediately overwrites every allocated page 0..needed_pages-1 and its indexer
+    // slices before any kernel reads them. Incremental callers (including tests with allow_spill_unwritten=true)
+    // keep full eviction copies so existing page contents are never discarded.
+    EXTENSA_ASSERT(!for_full_restore || allocated_kv_pages_ == 0u);
+    const bool fast_ensure = for_full_restore && allow_spill_unwritten && (allocated_kv_pages_ == 0u);
     using S = Qwen4A3BShape;
     using KV = kernels::QsaKvView;
     const uint32_t needed_pages = std::max<uint32_t>(1u, (needed_tokens + KV::kPageTokens - 1u) / KV::kPageTokens);
@@ -1997,11 +2008,12 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
         return chunk_base;
     };
 
+    uint64_t deferred_nvme_bytes = 0ull;
     auto check_nvme_disk_headroom = [&]() -> bool {
         if (nvme_spill_dir_.empty()) return true;
         uint64_t avail_disk = 0;
-        if (query_free_disk_bytes_for_path(nvme_spill_dir_, avail_disk) &&
-            avail_disk < kNvmeKvSpillMinFreeDiskBytes + page_bytes) {
+        const uint64_t need_bytes = kNvmeKvSpillMinFreeDiskBytes + page_bytes + deferred_nvme_bytes;
+        if (query_free_disk_bytes_for_path(nvme_spill_dir_, avail_disk) && avail_disk < need_bytes) {
             err = "insufficient free disk space for NVMe cold-KV spill (< 4 GiB headroom in " + nvme_spill_dir_ + ")";
             return false;
         }
@@ -2126,11 +2138,15 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
                         h_idx_page_ptrs_[host_victim] = static_cast<uint8_t*>(idx_dp);
                     }
                     const uint32_t slot = nvme_next_slot_;
-                    // fast_ensure: slot bytes are unwritten placeholder content and write_live_kv_page will
-                    // overwrite this exact slot with real snapshot data right after -> skip garbage write.
-                    if (!fast_ensure &&
-                        !write_nvme_spill_bytes(static_cast<uint64_t>(slot) * page_bytes, vm.host_ptr, page_bytes, err)) {
-                        return false;
+                    // fast_ensure: slot bytes are unwritten placeholder content and restore will overwrite
+                    // this exact slot with real snapshot data right after -> skip garbage write, but account
+                    // for the deferred disk footprint in headroom checks.
+                    if (!fast_ensure) {
+                        if (!write_nvme_spill_bytes(static_cast<uint64_t>(slot) * page_bytes, vm.host_ptr, page_bytes, err)) {
+                            return false;
+                        }
+                    } else {
+                        deferred_nvme_bytes += page_bytes;
                     }
                     ++nvme_next_slot_;
                     host_p = vm.host_ptr;
@@ -2146,7 +2162,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
                     ++stats_.nvme_kv_page_spills;
                 } else if (cold >= 0 && static_cast<uint32_t>(cold) < spill_limit) {
                     // Direct VRAM -> NVMe spill (e.g. EXTENSA_KV_HOST_CAP_PAGES=0): keep 0 resident host pages!
-                    if (!cuda_stream_sync(stream_, err)) return false;
+                    if (!fast_ensure && !cuda_stream_sync(stream_, err)) return false;
                     if (!open_nvme_spill_file(err)) return false;
                     if ((nvme_next_slot_ & 15u) == 0u && !check_nvme_disk_headroom()) return false;
                     uint8_t* idx_vp = alloc_vram_idx_page();
@@ -2157,40 +2173,50 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
                         if (idx_hp != nullptr) cuda_free_pinned_small(idx_hp);
                     };
                     if (idx_vp != nullptr) {
-                        for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
-                            const uint8_t* src_idx = kv_pages_[cold].dev_ptr +
-                                                     static_cast<size_t>(ql) * layer_stride + idx_pool_off;
-                            uint8_t* dst_idx = idx_vp + static_cast<size_t>(ql) * idx_layer_stride;
-                            if (!cuda_copy_d2d_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) {
-                                rollback_idx_vp();
-                                return false;
+                        if (!fast_ensure) {
+                            for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
+                                const uint8_t* src_idx = kv_pages_[cold].dev_ptr +
+                                                         static_cast<size_t>(ql) * layer_stride + idx_pool_off;
+                                uint8_t* dst_idx = idx_vp + static_cast<size_t>(ql) * idx_layer_stride;
+                                if (!cuda_copy_d2d_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) {
+                                    rollback_idx_vp();
+                                    return false;
+                                }
                             }
                         }
                     } else {
                         void* idx_dp = nullptr;
                         if (!cuda_alloc_pinned_mapped(idx_hp, idx_dp, idx_page_bytes, err)) return false;
                         idx_dev_p = static_cast<uint8_t*>(idx_dp);
-                        for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
-                            const uint8_t* src_idx = kv_pages_[cold].dev_ptr +
-                                                     static_cast<size_t>(ql) * layer_stride + idx_pool_off;
-                            uint8_t* dst_idx = static_cast<uint8_t*>(idx_hp) + static_cast<size_t>(ql) * idx_layer_stride;
-                            if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) {
-                                rollback_idx_vp();
-                                return false;
+                        if (!fast_ensure) {
+                            for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
+                                const uint8_t* src_idx = kv_pages_[cold].dev_ptr +
+                                                         static_cast<size_t>(ql) * layer_stride + idx_pool_off;
+                                uint8_t* dst_idx = static_cast<uint8_t*>(idx_hp) + static_cast<size_t>(ql) * idx_layer_stride;
+                                if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) {
+                                    rollback_idx_vp();
+                                    return false;
+                                }
                             }
                         }
                     }
-                    if (h_nvme_spill_bounce_.size() < page_bytes) h_nvme_spill_bounce_.resize(static_cast<size_t>(page_bytes));
-                    if (!cuda_copy_d2h_async(h_nvme_spill_bounce_.data(), kv_pages_[cold].dev_ptr, page_bytes, stream_, err) ||
-                        !cuda_stream_sync(stream_, err)) {
-                        rollback_idx_vp();
-                        return false;
-                    }
                     const uint32_t slot = nvme_next_slot_;
-                    if (!write_nvme_spill_bytes(static_cast<uint64_t>(slot) * page_bytes,
-                                                h_nvme_spill_bounce_.data(), page_bytes, err)) {
-                        rollback_idx_vp();
-                        return false;
+                    if (!fast_ensure) {
+                        if (h_nvme_spill_bounce_.size() < page_bytes) {
+                            h_nvme_spill_bounce_.resize(static_cast<size_t>(page_bytes));
+                        }
+                        if (!cuda_copy_d2h_async(h_nvme_spill_bounce_.data(), kv_pages_[cold].dev_ptr, page_bytes, stream_, err) ||
+                            !cuda_stream_sync(stream_, err)) {
+                            rollback_idx_vp();
+                            return false;
+                        }
+                        if (!write_nvme_spill_bytes(static_cast<uint64_t>(slot) * page_bytes,
+                                                    h_nvme_spill_bounce_.data(), page_bytes, err)) {
+                            rollback_idx_vp();
+                            return false;
+                        }
+                    } else {
+                        deferred_nvme_bytes += page_bytes;
                     }
                     ++nvme_next_slot_;
                     uint8_t* reused_vram = kv_pages_[cold].dev_ptr;

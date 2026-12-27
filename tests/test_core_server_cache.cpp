@@ -2477,6 +2477,37 @@ void test_phase11_auto_config() {
                 EXTENSA_ASSERT(eng.host_kv_pages() == 0u);
                 EXTENSA_ASSERT(eng.free_host_kv_pool_pages() == 0u);
                 EXTENSA_ASSERT(eng.nvme_spilled_pages() == 0u);
+
+                // Full-restore fast path (for_full_restore=true): allocate all 10 pages up front (4 VRAM + 2 host + 4 NVMe),
+                // overwrite every page via write_live_kv_page, and verify bit-exact readback across all tiers & QSA layers.
+                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(kPagesToWrite * KV::kPageTokens, err,
+                                                       /*allow_spill_unwritten=*/true, /*for_full_restore=*/true),
+                                   err.c_str());
+                EXTENSA_ASSERT(eng.allocated_kv_pages() == kPagesToWrite);
+                EXTENSA_ASSERT(eng.vram_kv_pages() == 4u);
+                EXTENSA_ASSERT(eng.host_kv_pages() == 2u);
+                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 4u);
+                for (uint32_t p = 0u; p < kPagesToWrite; ++p) {
+                    std::vector<uint8_t> layer_buf;
+                    for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
+                        fill_pattern(p + 100u, ql, layer_buf, static_cast<size_t>(layer_stride));
+                        std::memcpy(page_pat.data() + static_cast<size_t>(ql) * layer_stride,
+                                    layer_buf.data(), static_cast<size_t>(layer_stride));
+                    }
+                    EXTENSA_ASSERT_MSG(eng.write_live_kv_page(p, page_pat.data(), err), err.c_str());
+                }
+                std::vector<uint8_t> read_back(static_cast<size_t>(page_bytes));
+                for (uint32_t p = 0u; p < kPagesToWrite; ++p) {
+                    EXTENSA_ASSERT_MSG(eng.read_live_kv_page(p, read_back.data(), err), err.c_str());
+                    std::vector<uint8_t> layer_buf;
+                    for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
+                        fill_pattern(p + 100u, ql, layer_buf, static_cast<size_t>(layer_stride));
+                        std::memcpy(page_pat.data() + static_cast<size_t>(ql) * layer_stride,
+                                    layer_buf.data(), static_cast<size_t>(layer_stride));
+                    }
+                    EXTENSA_ASSERT(read_back == page_pat);
+                }
+                EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
                 EXTENSA_ASSERT(eng.nvme_stage_slot_count() == 0u);
                 EXTENSA_ASSERT(eng.idx_scores_cap_blocks() == cap_1m);
                 EXTENSA_ASSERT(eng.active_expert_slots() == kTestSlots);

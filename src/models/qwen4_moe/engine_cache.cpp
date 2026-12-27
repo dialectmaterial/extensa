@@ -749,6 +749,9 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         bool touched_live = false;
         double prep_ms = 0.0, cons_total_ms = 0.0, cons_vram_ms = 0.0, cons_host_ms = 0.0, cons_nvme_ms = 0.0;
         uint32_t n_vram = 0u, n_host = 0u, n_nvme = 0u;
+        uint32_t expected_stream_pages = 0u;
+        uint32_t written_stream_pages = 0u;
+        std::vector<uint8_t> stream_page_seen;
         const auto t_load0 = std::chrono::steady_clock::now();
         const bool ok = disk_cache_.load_longest_prefix_streaming(
             prompt, allow_exact,
@@ -765,10 +768,18 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                         out += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b).count();
                     }
                 } pg{tp_start, prep_ms};
-                if (hdr_info.tokens.size() <= min_len_exclusive || hdr_info.state_bytes.size() != state_zero_bytes_) {
+                const uint32_t need_pages =
+                    hdr_info.pos > 0 ? ((static_cast<uint32_t>(hdr_info.pos) + KV::kPageTokens - 1u) / KV::kPageTokens)
+                                     : 0u;
+                if (hdr_info.tokens.size() <= min_len_exclusive || hdr_info.pos <= 0 ||
+                    hdr_info.state_bytes.size() != state_zero_bytes_ || hdr_info.kv_pages != need_pages ||
+                    (need_pages > 0u && hdr_info.kv_page_bytes != kv_page_bytes())) {
                     perr = "invalid streaming checkpoint metadata";
                     return false;
                 }
+                expected_stream_pages = need_pages;
+                written_stream_pages = 0u;
+                stream_page_seen.assign(need_pages, 0u);
                 touched_live = true;
                 if (!sync_commit_stream(perr)) return false;
                 if (!flush_deferred_borrowed_slots(perr)) return false;
@@ -776,7 +787,8 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 if (!release_kv_pages(perr, /*reclaim_host_pool=*/false)) return false;
                 const auto t2 = now_tp();
                 if (hdr_info.pos > 0) {
-                    if (!ensure_kv_pages(static_cast<uint32_t>(hdr_info.pos), perr, /*allow_spill_unwritten=*/true)) {
+                    if (!ensure_kv_pages(static_cast<uint32_t>(hdr_info.pos), perr,
+                                         /*allow_spill_unwritten=*/true, /*for_full_restore=*/true)) {
                         return false;
                     }
                 }
@@ -800,9 +812,16 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 }
                 return true;
             },
-            [&](uint32_t p, const uint8_t* src, uint64_t /*pbytes*/, std::string& cerr) -> bool {
+            [&](uint32_t p, const uint8_t* src, uint64_t pbytes, std::string& cerr) -> bool {
+                if (p >= expected_stream_pages || pbytes != kv_page_bytes() || stream_page_seen[p] != 0u) {
+                    cerr = "streaming checkpoint page index or size mismatch";
+                    return false;
+                }
                 if (!profile_) {
-                    return write_live_kv_page(p, src, cerr);
+                    if (!write_live_kv_page(p, src, cerr)) return false;
+                    stream_page_seen[p] = 1u;
+                    ++written_stream_pages;
+                    return true;
                 }
                 const auto tcb = std::chrono::steady_clock::now();
                 int kind = 1;  // 0=vram, 1=host, 2=nvme
@@ -816,21 +835,28 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 if (kind == 0) { cons_vram_ms += c_ms; ++n_vram; }
                 else if (kind == 2) { cons_nvme_ms += c_ms; ++n_nvme; }
                 else { cons_host_ms += c_ms; ++n_host; }
+                if (wok) {
+                    stream_page_seen[p] = 1u;
+                    ++written_stream_pages;
+                }
                 return wok;
             },
             info, derr, &file_bytes);
         const double load_call_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
 
-        if (!ok || info.tokens.size() <= min_len_exclusive) {
+        if (!ok || info.tokens.size() <= min_len_exclusive || written_stream_pages != expected_stream_pages) {
+            if (ok && written_stream_pages != expected_stream_pages) {
+                derr = "incomplete streaming checkpoint restore";
+            }
             if (!derr.empty()) {
                 std::fprintf(stderr, "[extensa] disk restore streaming failed: %s\n", derr.c_str());
             } else if (!err.empty()) {
                 std::fprintf(stderr, "[extensa] disk restore consumer failed: %s\n", err.c_str());
             }
             if (touched_live) {
-                std::string ignore_err;
-                (void) reset(ignore_err);
+                std::string reset_err;
+                if (!reset(reset_err) && err.empty()) err = reset_err;
             }
             return false;
         }
@@ -927,52 +953,61 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
 }
 
 bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err) {
-    if (cp.state_bytes.size() != state_zero_bytes_ || cp.kv_page_data.size() != cp.kv_pages) {
+    using KV = kernels::QsaKvView;
+    const uint64_t page_bytes = kv_page_bytes();
+    const uint32_t expected_pages =
+        cp.pos > 0 ? ((static_cast<uint32_t>(cp.pos) + KV::kPageTokens - 1u) / KV::kPageTokens) : 0u;
+    if (cp.pos < 0 || cp.state_bytes.size() != state_zero_bytes_ || cp.kv_pages != expected_pages ||
+        cp.kv_page_data.size() != cp.kv_pages) {
         err = "invalid checkpoint entry";
         return false;
     }
-    if (!sync_commit_stream(err)) return false;
-    if (!flush_deferred_borrowed_slots(err)) return false;
-    if (!release_kv_pages(err, /*reclaim_host_pool=*/false)) return false;
-    if (cp.pos > 0) {
-        if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err, /*allow_spill_unwritten=*/true)) return false;
-    }
-    // Phase 13A: Immediately return any excess pinned host KV pages left over from a longer previous run!
-    trim_host_kv_pool(0u);
-    history_tokens_ = cp.tokens;
-    ngram_rebuild();
-    pos_ = cp.pos;
-    rope_delta_ = cp.rope_delta;
-    has_multimodal_history_ = !cp.image_spans.empty();
-    history_image_spans_ = cp.image_spans;
-    prev_tok1_ = cp.prev_tok1;
-    prev_tok2_ = cp.prev_tok2;
-    cp.last_used_seq = radix_cache_.next_lru();
-
-    if (!cuda_copy_h2d_async(d_state_base_, cp.state_bytes.data(), state_zero_bytes_, stream_, err)) return false;
-    if (drafter_) {
-        if (!drafter_->restore_ring_checkpoint(cp.dflash_ring_bytes, stream_, err)) return false;
-        drafter_->reset_supplement();
-        drafter_->add_supplement_tokens(history_tokens_.data(), static_cast<uint32_t>(history_tokens_.size()));
-    }
-    draft_oov_rej_ = 0;
-    draft_oov_rounds_ = 0;
-    round_decode_hits_ = 0;
-    round_decode_misses_ = 0;
-    decode_miss_ema_ = 0.25f;
-    const uint64_t page_bytes = kv_page_bytes();
-    const uint64_t layer_stride = kv_layer_stride();
-    const uint64_t idx_pool_off = kv_idx_pool_off();
-    const uint64_t idx_layer_stride = kv_idx_layer_stride();
     for (uint32_t p = 0; p < cp.kv_pages; ++p) {
         if (!cp.kv_page_data[p] || cp.kv_page_data[p]->size() != page_bytes) {
             err = "corrupted checkpoint KV page";
             return false;
         }
+    }
+    if (!sync_commit_stream(err)) return false;
+    if (!flush_deferred_borrowed_slots(err)) return false;
+
+    auto fail_and_reset = [&]() -> bool {
+        std::string reset_err;
+        if (!reset(reset_err) && !reset_err.empty()) {
+            err += "; reset failed: " + reset_err;
+        }
+        return false;
+    };
+
+    if (!release_kv_pages(err, /*reclaim_host_pool=*/false)) return fail_and_reset();
+    if (cp.pos > 0) {
+        if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err,
+                             /*allow_spill_unwritten=*/true, /*for_full_restore=*/true)) {
+            return fail_and_reset();
+        }
+        if (allocated_kv_pages_ < cp.kv_pages) {
+            err = "checkpoint restore allocated fewer KV pages than expected";
+            return fail_and_reset();
+        }
+    }
+    // Phase 13A: Immediately return any excess pinned host KV pages left over from a longer previous run!
+    trim_host_kv_pool(0u);
+
+    if (!cuda_copy_h2d_async(d_state_base_, cp.state_bytes.data(), state_zero_bytes_, stream_, err)) {
+        return fail_and_reset();
+    }
+    if (drafter_) {
+        if (!drafter_->restore_ring_checkpoint(cp.dflash_ring_bytes, stream_, err)) return fail_and_reset();
+    }
+    const uint64_t layer_stride = kv_layer_stride();
+    const uint64_t idx_pool_off = kv_idx_pool_off();
+    const uint64_t idx_layer_stride = kv_idx_layer_stride();
+    for (uint32_t p = 0; p < cp.kv_pages; ++p) {
         const uint8_t* page_src = cp.kv_page_data[p]->data();
         if (kv_pages_[p].in_vram) {
-            if (!cuda_copy_h2d_async(kv_pages_[p].dev_ptr, page_src, page_bytes, stream_, err))
-                return false;
+            if (!cuda_copy_h2d_async(kv_pages_[p].dev_ptr, page_src, page_bytes, stream_, err)) {
+                return fail_and_reset();
+            }
         } else if (kv_pages_[p].host_ptr) {
             std::memcpy(kv_pages_[p].host_ptr, page_src, page_bytes);
             if (kv_pages_[p].idx_vram_ptr != nullptr) {
@@ -980,7 +1015,9 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
                     const uint8_t* src_idx = page_src +
                                              static_cast<size_t>(ql) * layer_stride + idx_pool_off;
                     uint8_t* dst_idx = kv_pages_[p].idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
-                    if (!cuda_copy_h2d_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) return false;
+                    if (!cuda_copy_h2d_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) {
+                        return fail_and_reset();
+                    }
                 }
             } else if (kv_pages_[p].idx_host_ptr != nullptr) {
                 auto* idx_dst = static_cast<uint8_t*>(kv_pages_[p].idx_host_ptr);
@@ -991,10 +1028,34 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
                 }
             }
         } else if (kv_pages_[p].nvme_slot >= 0) {
-            if (!write_live_kv_page(p, page_src, err)) return false;
+            if (!write_live_kv_page(p, page_src, err)) return fail_and_reset();
+        } else {
+            err = "live KV page has no backing storage during checkpoint restore";
+            return fail_and_reset();
         }
     }
-    return cuda_stream_sync(stream_, err);
+    if (!cuda_stream_sync(stream_, err)) return fail_and_reset();
+
+    // Commit live logical history ONLY after all state, KV pages, and indexer slices are fully restored.
+    history_tokens_ = cp.tokens;
+    ngram_rebuild();
+    pos_ = cp.pos;
+    rope_delta_ = cp.rope_delta;
+    has_multimodal_history_ = !cp.image_spans.empty();
+    history_image_spans_ = cp.image_spans;
+    prev_tok1_ = cp.prev_tok1;
+    prev_tok2_ = cp.prev_tok2;
+    cp.last_used_seq = radix_cache_.next_lru();
+    if (drafter_) {
+        drafter_->reset_supplement();
+        drafter_->add_supplement_tokens(history_tokens_.data(), static_cast<uint32_t>(history_tokens_.size()));
+    }
+    draft_oov_rej_ = 0;
+    draft_oov_rounds_ = 0;
+    round_decode_hits_ = 0;
+    round_decode_misses_ = 0;
+    decode_miss_ema_ = 0.25f;
+    return true;
 }
 
 bool Qwen4Engine::save_checkpoint(std::string& err) {
