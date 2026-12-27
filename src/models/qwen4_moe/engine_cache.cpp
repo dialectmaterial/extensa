@@ -725,8 +725,10 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
     if (!disk_cache_.enabled() || prompt.empty()) return false;
     const size_t longest_disk_n = disk_cache_.find_longest_prefix_len(prompt, allow_exact);
     if (longest_disk_n <= min_len_exclusive) {
-        std::fprintf(stderr, "[extensa] disk restore skip: longest manifest prefix=%zu (min_excl=%u, prompt=%zu)\n",
-                     longest_disk_n, min_len_exclusive, prompt.size());
+        if (profile_) {
+            std::fprintf(stderr, "[extensa] disk restore skip: longest manifest prefix=%zu (min_excl=%u, prompt=%zu)\n",
+                         longest_disk_n, min_len_exclusive, prompt.size());
+        }
         return false;
     }
 
@@ -747,13 +749,10 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         bool touched_live = false;
         double prep_ms = 0.0, cons_total_ms = 0.0, cons_vram_ms = 0.0, cons_host_ms = 0.0, cons_nvme_ms = 0.0;
         uint32_t n_vram = 0u, n_host = 0u, n_nvme = 0u;
-        const auto t_prep0 = std::chrono::steady_clock::now();
-        (void) t_prep0;
         const auto t_load0 = std::chrono::steady_clock::now();
         const bool ok = disk_cache_.load_longest_prefix_streaming(
             prompt, allow_exact,
             [&](const DiskCheckpointHeaderInfo& hdr_info, std::string& perr) -> bool {
-                double t_sync_borrow = 0.0, t_release = 0.0, t_ensure = 0.0, t_trim = 0.0, t_state_draft = 0.0;
                 auto now_tp = []() { return std::chrono::steady_clock::now(); };
                 auto elapsed_ms = [](auto b, auto e) {
                     return std::chrono::duration<double, std::milli>(e - b).count();
@@ -791,19 +790,20 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                     if (!drafter_->restore_ring_checkpoint(hdr_info.dflash_ring_bytes, stream_, perr)) return false;
                 }
                 if (!cuda_stream_sync(stream_, perr)) return false;
-                const auto t5 = now_tp();
-                t_sync_borrow = elapsed_ms(tp_start, t1);
-                t_release = elapsed_ms(t1, t2);
-                t_ensure = elapsed_ms(t2, t3);
-                t_trim = elapsed_ms(t3, t4);
-                t_state_draft = elapsed_ms(t4, t5);
-                std::fprintf(stderr,
-                             "[extensa] prepare breakdown: sync_borrow=%.1f release_kv=%.1f ensure_kv=%.1f "
-                             "trim_host_pool=%.1f state+draft=%.1f ms\n",
-                             t_sync_borrow, t_release, t_ensure, t_trim, t_state_draft);
+                if (profile_) {
+                    const auto t5 = now_tp();
+                    std::fprintf(stderr,
+                                 "[extensa] prepare breakdown: sync_borrow=%.1f release_kv=%.1f ensure_kv=%.1f "
+                                 "trim_host_pool=%.1f state+draft=%.1f ms\n",
+                                 elapsed_ms(tp_start, t1), elapsed_ms(t1, t2), elapsed_ms(t2, t3),
+                                 elapsed_ms(t3, t4), elapsed_ms(t4, t5));
+                }
                 return true;
             },
             [&](uint32_t p, const uint8_t* src, uint64_t /*pbytes*/, std::string& cerr) -> bool {
+                if (!profile_) {
+                    return write_live_kv_page(p, src, cerr);
+                }
                 const auto tcb = std::chrono::steady_clock::now();
                 int kind = 1;  // 0=vram, 1=host, 2=nvme
                 if (p < kv_pages_.size()) {
@@ -859,12 +859,14 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "[extensa] prefix-cache: streamed %u tokens from disk (%.1f MiB in %.1f ms)\n",
                      out_restored_tokens, static_cast<double>(file_bytes) / (1024.0 * 1024.0), restore_ms);
-        std::fprintf(stderr,
-                     "[extensa] restore breakdown: prepare=%.1f ms, consumer_write=%.1f ms "
-                     "(vram %u pages=%.1f ms, host %u pages=%.1f ms, nvme %u pages=%.1f ms), "
-                     "load_call=%.1f ms, prefetch_wait_overhead=%.1f ms\n",
-                     prep_ms, cons_total_ms, n_vram, cons_vram_ms, n_host, cons_host_ms, n_nvme, cons_nvme_ms,
-                     load_call_ms, load_call_ms - prep_ms - cons_total_ms);
+        if (profile_) {
+            std::fprintf(stderr,
+                         "[extensa] restore breakdown: prepare=%.1f ms, consumer_write=%.1f ms "
+                         "(vram %u pages=%.1f ms, host %u pages=%.1f ms, nvme %u pages=%.1f ms), "
+                         "load_call=%.1f ms, prefetch_wait_overhead=%.1f ms\n",
+                         prep_ms, cons_total_ms, n_vram, cons_vram_ms, n_host, cons_host_ms, n_nvme, cons_nvme_ms,
+                         load_call_ms, load_call_ms - prep_ms - cons_total_ms);
+        }
         return true;
     }
 
