@@ -1447,12 +1447,16 @@ bool Qwen4Engine::open_nvme_spill_file(std::string& err) {
     const std::string path = (std::filesystem::path(dir) / fname).string();
 
 #ifdef _WIN32
+    // True asynchronous handle (previous code passed OVERLAPPED on a synchronous handle, serializing I/O).
+    // Keep OS buffering + RANDOM_ACCESS (avoids sequential readahead bloating page cache) rather than
+    // NO_BUFFERING because layer_stride and stage slot addresses are not 4 KiB aligned.
     HANDLE h = ::CreateFileA(path.c_str(),
                              GENERIC_READ | GENERIC_WRITE,
                              0,
                              nullptr,
                              CREATE_NEW,
-                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE |
+                                 FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
                              nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         err = "cannot create NVMe KV spill file '" + path + "': " + compat::win32_error_string(::GetLastError());
@@ -1497,19 +1501,37 @@ bool Qwen4Engine::write_nvme_spill_bytes(uint64_t offset, const void* src, uint6
         return false;
     }
     HANDLE h = static_cast<HANDLE>(nvme_spill_handle_);
+    HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (ev == nullptr) {
+        err = "NVMe KV spill CreateEvent failed: " + compat::win32_error_string(::GetLastError());
+        return false;
+    }
+    bool ok = true;
     while (done < nbytes) {
         const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(nbytes - done, 1ull << 30));
         OVERLAPPED ov{};
+        ov.hEvent = ev;
         const uint64_t cur_off = offset + done;
         ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFull);
         ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+        ::ResetEvent(ev);
         DWORD written = 0;
-        if (!::WriteFile(h, p + done, chunk, &written, &ov) || written == 0) {
+        const BOOL started = ::WriteFile(h, p + done, chunk, &written, &ov);
+        if (!started && ::GetLastError() != ERROR_IO_PENDING) {
             err = "NVMe KV spill WriteFile failed: " + compat::win32_error_string(::GetLastError());
-            return false;
+            ok = false;
+            break;
         }
-        done += written;
+        DWORD transferred = 0;
+        if (!::GetOverlappedResult(h, &ov, &transferred, TRUE) || transferred == 0) {
+            err = "NVMe KV spill WriteFile wait failed: " + compat::win32_error_string(::GetLastError());
+            ok = false;
+            break;
+        }
+        done += transferred;
     }
+    ::CloseHandle(ev);
+    if (!ok) return false;
 #else
     if (nvme_spill_fd_ < 0) {
         err = "NVMe KV spill file not open";
@@ -1538,19 +1560,37 @@ bool Qwen4Engine::read_nvme_spill_bytes(uint64_t offset, void* dst, uint64_t nby
         return false;
     }
     HANDLE h = static_cast<HANDLE>(nvme_spill_handle_);
+    HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (ev == nullptr) {
+        err = "NVMe KV spill CreateEvent failed: " + compat::win32_error_string(::GetLastError());
+        return false;
+    }
+    bool ok = true;
     while (done < nbytes) {
         const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(nbytes - done, 1ull << 30));
         OVERLAPPED ov{};
+        ov.hEvent = ev;
         const uint64_t cur_off = offset + done;
         ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFull);
         ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+        ::ResetEvent(ev);
         DWORD rd = 0;
-        if (!::ReadFile(h, p + done, chunk, &rd, &ov) || rd == 0) {
+        const BOOL started = ::ReadFile(h, p + done, chunk, &rd, &ov);
+        if (!started && ::GetLastError() != ERROR_IO_PENDING) {
             err = "NVMe KV spill ReadFile failed: " + compat::win32_error_string(::GetLastError());
-            return false;
+            ok = false;
+            break;
         }
-        done += rd;
+        DWORD transferred = 0;
+        if (!::GetOverlappedResult(h, &ov, &transferred, TRUE) || transferred == 0) {
+            err = "NVMe KV spill ReadFile wait failed: " + compat::win32_error_string(::GetLastError());
+            ok = false;
+            break;
+        }
+        done += transferred;
     }
+    ::CloseHandle(ev);
+    if (!ok) return false;
 #else
     if (nvme_spill_fd_ < 0) {
         err = "NVMe KV spill file not open";
@@ -1692,6 +1732,105 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
         if (!alloc_nvme_stage_chunk(err)) return false;
     }
 
+#if defined(_WIN32)
+    // Phase A: assign victim stage slots & metadata only. Victims are pairwise distinct because each
+    // assigned slot gets pinned_gen = current gen and page_id >= 0. Phase B submits overlapped disk
+    // reads in batches of up to 32 so NVMe serves them concurrently instead of one blocking read at a time.
+    uint64_t miss_file_off[kMaxKvPages];
+    void* miss_dst_ptr[kMaxKvPages];
+    uint32_t n_read_miss = 0u;
+    for (uint32_t m = 0u; m < n_miss; ++m) {
+        const uint32_t pid = miss_pages[m];
+        int32_t victim_idx = -1;
+        uint64_t best_tick = UINT64_MAX;
+        for (size_t s = 0u; s < nvme_stage_slots_.size(); ++s) {
+            const auto& sl = nvme_stage_slots_[s];
+            if (sl.page_id < 0) {
+                victim_idx = static_cast<int32_t>(s);
+                break;
+            }
+            if (sl.pinned_gen != nvme_stage_gen_ && sl.last_used < best_tick) {
+                best_tick = sl.last_used;
+                victim_idx = static_cast<int32_t>(s);
+            }
+        }
+        EXTENSA_ASSERT(victim_idx >= 0);
+        auto& sl = nvme_stage_slots_[static_cast<size_t>(victim_idx)];
+        if (sl.page_id >= 0) {
+            const size_t old_key =
+                static_cast<size_t>(sl.page_id) * S::kNumQsaLayers + static_cast<size_t>(sl.qsa_layer);
+            nvme_page_layer_to_slot_[old_key] = -1;
+            if (sl.qsa_layer == static_cast<int32_t>(qsa_layer) &&
+                static_cast<uint32_t>(sl.page_id) < allocated_kv_pages_ &&
+                kv_pages_[static_cast<size_t>(sl.page_id)].nvme_slot >= 0) {
+                h_kv_page_ptrs_[sl.page_id] = nullptr;
+            }
+        }
+        const int32_t nvme_slot = kv_pages_[pid].nvme_slot;
+        EXTENSA_ASSERT(nvme_slot >= 0);
+        miss_file_off[n_read_miss] =
+            static_cast<uint64_t>(nvme_slot) * page_bytes + static_cast<uint64_t>(qsa_layer) * layer_stride;
+        miss_dst_ptr[n_read_miss] = sl.host_ptr;
+        ++n_read_miss;
+        sl.page_id = static_cast<int32_t>(pid);
+        sl.qsa_layer = static_cast<int32_t>(qsa_layer);
+        sl.pinned_gen = nvme_stage_gen_;
+        sl.last_used = ++nvme_lru_tick_;
+        nvme_page_layer_to_slot_[static_cast<size_t>(pid) * S::kNumQsaLayers + qsa_layer] = victim_idx;
+        h_kv_page_ptrs_[pid] =
+            sl.chunk_dev_base + static_cast<size_t>(kPadLayers + sl.local_idx - qsa_layer) * layer_stride;
+        ++stats_.nvme_kv_page_reads;
+    }
+    if (n_read_miss > 0u) {
+        HANDLE hfile = static_cast<HANDLE>(nvme_spill_handle_);
+        constexpr uint32_t kBatch = 32u;
+        for (uint32_t base = 0u; base < n_read_miss; base += kBatch) {
+            const uint32_t cnt = std::min<uint32_t>(kBatch, n_read_miss - base);
+            OVERLAPPED ovs[kBatch]{};
+            HANDLE evs[kBatch]{};
+            uint32_t ev_created = 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                evs[i] = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (evs[i] == nullptr) break;
+                ovs[i].hEvent = evs[i];
+                ++ev_created;
+            }
+            bool io_ok = (ev_created == cnt);
+            DWORD io_err = io_ok ? ERROR_SUCCESS : static_cast<DWORD>(::GetLastError());
+            uint32_t started_cnt = 0u;
+            if (io_ok) {
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const uint64_t off = miss_file_off[base + i];
+                    ovs[i].Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
+                    ovs[i].OffsetHigh = static_cast<DWORD>(off >> 32);
+                    DWORD rd_now = 0;
+                    const BOOL started = ::ReadFile(hfile, miss_dst_ptr[base + i],
+                                                   static_cast<DWORD>(layer_stride), &rd_now, &ovs[i]);
+                    if (!started && ::GetLastError() != ERROR_IO_PENDING) {
+                        io_ok = false;
+                        io_err = ::GetLastError();
+                        break;
+                    }
+                    ++started_cnt;
+                }
+            }
+            // Always drain every submitted request BEFORE closing its event handle or returning.
+            for (uint32_t i = 0u; i < started_cnt; ++i) {
+                DWORD transferred = 0;
+                if (!::GetOverlappedResult(hfile, &ovs[i], &transferred, TRUE) ||
+                    transferred != static_cast<DWORD>(layer_stride)) {
+                    io_ok = false;
+                    if (io_err == ERROR_SUCCESS) io_err = ::GetLastError();
+                }
+            }
+            for (uint32_t i = 0u; i < ev_created; ++i) ::CloseHandle(evs[i]);
+            if (!io_ok) {
+                err = "NVMe KV spill batch ReadFile failed: " + compat::win32_error_string(io_err);
+                return false;
+            }
+        }
+    }
+#else
     for (uint32_t m = 0u; m < n_miss; ++m) {
         const uint32_t pid = miss_pages[m];
         int32_t victim_idx = -1;
@@ -1733,6 +1872,7 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
             sl.chunk_dev_base + static_cast<size_t>(kPadLayers + sl.local_idx - qsa_layer) * layer_stride;
         ++stats_.nvme_kv_page_reads;
     }
+#endif
 
     return cuda_copy_h2d_async(d_kv_page_ptrs_, h_kv_page_ptrs_,
                                static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err);
@@ -2070,7 +2210,8 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
             uint8_t* host_dev_p = nullptr;
             bool spilled_direct_to_nvme = false;
 
-            if (want_nvme_spill) {
+            auto run_nvme_spill = [&](bool do_spill) -> bool {
+            if (do_spill) {
                 // Defense-in-depth: NEVER spill any page >= write_start_page (max(pos_, 0) / 1024) to NVMe during
                 // live prefill/decode, because upcoming qsa_prep_qkv_rope_* kernels will write directly into
                 // d_kv_page_ptrs_[write_start_page .. needed_pages - 1]!
@@ -2197,6 +2338,10 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
                     spilled_direct_to_nvme = true;
                 }
             }
+            return true;
+            };
+
+            if (!run_nvme_spill(want_nvme_spill)) return false;
 
             if (!spilled_direct_to_nvme) {
                 if (host_p == nullptr) {
@@ -2206,8 +2351,23 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
                         free_host_kv_pool_.pop_back();
                     } else {
                         void* dp = nullptr;
-                        if (!cuda_alloc_pinned_mapped(host_p, dp, page_bytes, err)) return false;
-                        host_dev_p = static_cast<uint8_t*>(dp);
+                        if (!cuda_alloc_pinned_mapped(host_p, dp, page_bytes, err)) {
+                            // Last-resort fallback: spill an already-written cold VRAM page (< write_start_page)
+                            // to NVMe and give page p its VRAM slab. Never touches unwritten pages.
+                            host_p = nullptr;
+                            host_dev_p = nullptr;
+                            err.clear();
+                            spilled_direct_to_nvme = false;
+                            if (!run_nvme_spill(true) ||
+                                (!spilled_direct_to_nvme && host_p == nullptr)) {
+                                if (err.empty()) {
+                                    err = "KV host pinned allocation failed and no written cold page available for NVMe spill";
+                                }
+                                return false;
+                            }
+                        } else {
+                            host_dev_p = static_cast<uint8_t*>(dp);
+                        }
                     }
                 }
 
