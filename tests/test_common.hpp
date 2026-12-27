@@ -64,6 +64,9 @@ void test_stop_sequence_filter_and_host_mem();
 void test_stage1_fixes();
 void test_top3_radix_prefix_cache();
 void test_phase6_disk_prefix_cache();
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+void test_adaptive_pin_budget_and_elastic_eviction_cpu();
+#endif
 void test_phase11_auto_config();
 void test_top3_json_schema_grammar();
 void test_tool_calling();

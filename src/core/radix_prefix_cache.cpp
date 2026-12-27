@@ -2,6 +2,9 @@
 #include "cache_paths.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -323,13 +326,15 @@ void hash_dir_files(FastHash64& fh, const std::string& tag, const std::string& d
 
 std::string errno_str() { return std::strerror(errno); }
 
-bool pread_full(int fd, void* dst, uint64_t n, uint64_t off) {
+bool pread_full(int fd, void* dst, uint64_t n, uint64_t off, bool* out_eof = nullptr) {
+    if (out_eof) *out_eof = false;
     auto* out = static_cast<uint8_t*>(dst);
     uint64_t done = 0;
     while (done < n) {
         const ssize_t r = ::pread(fd, out + done, n - done, static_cast<off_t>(off + done));
         if (r < 0 && errno == EINTR) continue;
         if (r == 0) {
+            if (out_eof) *out_eof = true;
             errno = EIO;
             return false;
         }
@@ -364,13 +369,27 @@ void touch_file_mtime(const std::string& path) {
     (void) ::utimensat(AT_FDCWD, path.c_str(), ts, 0);
 }
 
-bool get_file_stat(const std::string& path, uint64_t& out_size, int64_t& out_mtime_ns) {
+enum class FileStatResult : uint8_t {
+    Ok = 0,
+    Missing,
+    NotRegular,
+    TransientError,
+};
+
+FileStatResult stat_regular_file(const std::string& path, uint64_t& out_size, int64_t& out_mtime_ns) {
     struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) return false;
-    if (!S_ISREG(st.st_mode)) return false;
+    if (::stat(path.c_str(), &st) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return FileStatResult::Missing;
+        return FileStatResult::TransientError;
+    }
+    if (!S_ISREG(st.st_mode)) return FileStatResult::NotRegular;
     out_size = static_cast<uint64_t>(st.st_size);
     out_mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000ll + static_cast<int64_t>(st.st_mtim.tv_nsec);
-    return true;
+    return FileStatResult::Ok;
+}
+
+bool get_file_stat(const std::string& path, uint64_t& out_size, int64_t& out_mtime_ns) {
+    return stat_regular_file(path, out_size, out_mtime_ns) == FileStatResult::Ok;
 }
 
 bool default_query_free_space(const std::string& dir, uint64_t& out_avail_bytes) {
@@ -421,13 +440,39 @@ void touch_file_mtime(const std::string& path) {
     std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
 }
 
-bool get_file_stat(const std::string& path, uint64_t& out_size, int64_t& out_mtime_ns) {
+enum class FileStatResult : uint8_t {
+    Ok = 0,
+    Missing,
+    NotRegular,
+    TransientError,
+};
+
+FileStatResult stat_regular_file(const std::string& path, uint64_t& out_size, int64_t& out_mtime_ns) {
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec)) return false;
+    const auto st = std::filesystem::status(path, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory) {
+            return FileStatResult::Missing;
+        }
+        return FileStatResult::TransientError;
+    }
+    if (st.type() == std::filesystem::file_type::not_found) return FileStatResult::Missing;
+    if (!std::filesystem::is_regular_file(st)) return FileStatResult::NotRegular;
     out_size = std::filesystem::file_size(path, ec);
-    if (ec) return false;
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) return FileStatResult::Missing;
+        return FileStatResult::TransientError;
+    }
     out_mtime_ns = static_cast<int64_t>(std::filesystem::last_write_time(path, ec).time_since_epoch().count());
-    return !ec;
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) return FileStatResult::Missing;
+        return FileStatResult::TransientError;
+    }
+    return FileStatResult::Ok;
+}
+
+bool get_file_stat(const std::string& path, uint64_t& out_size, int64_t& out_mtime_ns) {
+    return stat_regular_file(path, out_size, out_mtime_ns) == FileStatResult::Ok;
 }
 
 bool default_query_free_space(const std::string& dir, uint64_t& out_avail_bytes) {
@@ -501,58 +546,84 @@ std::string format_kvpg_path(const std::string& pdir, uint64_t hash, uint64_t by
     return (std::filesystem::path(pdir) / name).string();
 }
 
-bool read_and_verify_kvpg_file(const std::string& page_path,
-                               uint8_t* dst,
-                               uint64_t expected_bytes,
-                               uint64_t expected_hash,
-                               std::string& why,
-                               bool& out_file_corrupt) {
-    out_file_corrupt = false;
+enum class KvpgReadStatus : uint8_t {
+    Ok = 0,
+    Missing,
+    Corrupt,
+    TransientIo,
+};
+
+KvpgReadStatus read_and_verify_kvpg_file(const std::string& page_path,
+                                         uint8_t* dst,
+                                         uint64_t expected_bytes,
+                                         uint64_t expected_hash,
+                                         std::string& why) {
     uint64_t fsz = 0;
     int64_t mtime_ns = 0;
-    if (!get_file_stat(page_path, fsz, mtime_ns)) {
+    const FileStatResult sr = stat_regular_file(page_path, fsz, mtime_ns);
+    if (sr == FileStatResult::Missing) {
         why = "missing kvpg page";
-        return false;
+        return KvpgReadStatus::Missing;
     }
-    if (fsz != expected_bytes) {
+    if (sr == FileStatResult::TransientError) {
+        why = "cannot stat kvpg page";
+        return KvpgReadStatus::TransientIo;
+    }
+    if (sr == FileStatResult::NotRegular || fsz != expected_bytes) {
         why = "truncated or mismatched kvpg page size";
-        out_file_corrupt = true;
-        return false;
+        return KvpgReadStatus::Corrupt;
     }
 #ifndef _WIN32
     const int fd = ::open(page_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
+        const int saved_errno = errno;
         why = "cannot open kvpg page: " + errno_str();
-        return false;
+        if (saved_errno == ENOENT || saved_errno == ENOTDIR) return KvpgReadStatus::Missing;
+        return KvpgReadStatus::TransientIo;
     }
-    const bool ok = pread_full(fd, dst, expected_bytes, 0);
+    bool hit_eof = false;
+    const bool ok = pread_full(fd, dst, expected_bytes, 0, &hit_eof);
+    const int saved_errno = errno;
     ::close(fd);
     if (!ok) {
-        why = "kvpg page read failed";
-        out_file_corrupt = true;
-        return false;
+        if (hit_eof) {
+            why = "truncated kvpg page read";
+            return KvpgReadStatus::Corrupt;
+        }
+        errno = saved_errno;
+        why = "kvpg page read failed: " + errno_str();
+        return KvpgReadStatus::TransientIo;
     }
 #else
     std::ifstream ifs(page_path, std::ios::binary);
     if (!ifs.is_open()) {
+        uint64_t tmp_sz = 0;
+        int64_t tmp_mt = 0;
+        if (stat_regular_file(page_path, tmp_sz, tmp_mt) == FileStatResult::Missing) {
+            why = "missing kvpg page";
+            return KvpgReadStatus::Missing;
+        }
         why = "cannot open kvpg page";
-        return false;
+        return KvpgReadStatus::TransientIo;
     }
     ifs.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(expected_bytes));
+    const bool hit_eof = ifs.eof();
     const bool ok = static_cast<bool>(ifs);
     ifs.close();
     if (!ok) {
+        if (hit_eof) {
+            why = "truncated kvpg page read";
+            return KvpgReadStatus::Corrupt;
+        }
         why = "kvpg page read failed";
-        out_file_corrupt = true;
-        return false;
+        return KvpgReadStatus::TransientIo;
     }
 #endif
     if (hash_kv_page(dst, expected_bytes) != expected_hash) {
         why = "kvpg page checksum mismatch";
-        out_file_corrupt = true;
-        return false;
+        return KvpgReadStatus::Corrupt;
     }
-    return true;
+    return KvpgReadStatus::Ok;
 }
 
 bool is_strict_token_prefix(const std::vector<int32_t>& shorter, const std::vector<int32_t>& longer) {
@@ -2190,11 +2261,19 @@ uint64_t DiskPrefixCache::find_longest_prefix_file_bytes(const std::vector<int32
 bool DiskPrefixCache::load_file(const std::string& path,
                                 std::unique_ptr<PrefixCheckpoint>& out_cp,
                                 std::string& err,
-                                bool delete_if_corrupt) {
+                                bool delete_if_corrupt,
+                                bool* out_transient_error) {
     out_cp.reset();
+    if (out_transient_error) *out_transient_error = false;
     uint64_t fsz = 0;
     int64_t mtime_ns = 0;
-    if (!get_file_stat(path, fsz, mtime_ns)) {
+    const FileStatResult sr = stat_regular_file(path, fsz, mtime_ns);
+    if (sr == FileStatResult::TransientError) {
+        if (out_transient_error) *out_transient_error = true;
+        err = "cannot stat checkpoint file: " + path;
+        return false;
+    }
+    if (sr != FileStatResult::Ok) {
         err = "checkpoint file not found: " + path;
         return false;
     }
@@ -2221,6 +2300,10 @@ bool DiskPrefixCache::load_file(const std::string& path,
 #ifndef _WIN32
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
+        const int saved_errno = errno;
+        if (out_transient_error && saved_errno != ENOENT && saved_errno != ENOTDIR) {
+            *out_transient_error = true;
+        }
         err = "cannot open " + path + ": " + errno_str();
         return false;
     }
@@ -2292,6 +2375,11 @@ bool DiskPrefixCache::load_file(const std::string& path,
 #else
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) {
+        uint64_t tmp_sz = 0;
+        int64_t tmp_mt = 0;
+        if (out_transient_error && stat_regular_file(path, tmp_sz, tmp_mt) != FileStatResult::Missing) {
+            *out_transient_error = true;
+        }
         err = "cannot open " + path;
         return false;
     }
@@ -2400,9 +2488,14 @@ bool DiskPrefixCache::load_file(const std::string& path,
         auto pg = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(h.kv_page_bytes));
         const std::string pg_path = format_kvpg_path(pdir, expected_hash, h.kv_page_bytes);
         std::string pwhy;
-        bool pg_corrupt = false;
-        if (!read_and_verify_kvpg_file(pg_path, pg->data(), h.kv_page_bytes, expected_hash, pwhy, pg_corrupt)) {
-            if (delete_if_corrupt && pg_corrupt) {
+        const KvpgReadStatus st = read_and_verify_kvpg_file(pg_path, pg->data(), h.kv_page_bytes, expected_hash, pwhy);
+        if (st != KvpgReadStatus::Ok) {
+            if (st == KvpgReadStatus::TransientIo) {
+                if (out_transient_error) *out_transient_error = true;
+                err = pwhy.empty() ? "external kvpg page read failed" : pwhy;
+                return false;
+            }
+            if (delete_if_corrupt && st == KvpgReadStatus::Corrupt) {
                 std::error_code rec;
                 std::filesystem::remove(pg_path, rec);
             }
@@ -2416,16 +2509,239 @@ bool DiskPrefixCache::load_file(const std::string& path,
     return true;
 }
 
+namespace {
+
+struct ExternalPrefetchResult {
+    bool ok{false};
+    bool consumer_failed{false};
+    KvpgReadStatus status{KvpgReadStatus::Ok};
+    uint32_t failed_page{0};
+    std::string why;
+};
+
+template <typename ConsumerFnT>
+ExternalPrefetchResult stream_external_pages_serial(const std::string& pdir,
+                                                    uint64_t page_bytes,
+                                                    const std::vector<uint64_t>& ext_hashes,
+                                                    std::vector<uint8_t>& buf,
+                                                    const ConsumerFnT& consumer_fn,
+                                                    std::string& err) {
+    ExternalPrefetchResult res{};
+    if (buf.size() < static_cast<size_t>(page_bytes)) {
+        try {
+            buf.resize(static_cast<size_t>(page_bytes));
+        } catch (const std::exception& ex) {
+            res.status = KvpgReadStatus::TransientIo;
+            res.why = std::string("page buffer allocation failed: ") + ex.what();
+            return res;
+        }
+    }
+    const uint32_t total = static_cast<uint32_t>(ext_hashes.size());
+    for (uint32_t p = 0u; p < total; ++p) {
+        const std::string pg_path = format_kvpg_path(pdir, ext_hashes[p], page_bytes);
+        std::string pwhy;
+        const KvpgReadStatus st = read_and_verify_kvpg_file(pg_path, buf.data(), page_bytes, ext_hashes[p], pwhy);
+        if (st != KvpgReadStatus::Ok) {
+            res.status = st;
+            res.failed_page = p;
+            res.why = std::move(pwhy);
+            return res;
+        }
+        if (consumer_fn && !consumer_fn(p, buf.data(), page_bytes, err)) {
+            res.consumer_failed = true;
+            res.failed_page = p;
+            return res;
+        }
+    }
+    res.ok = true;
+    return res;
+}
+
+// Parallel read-ahead with an ordered ring of reusable page buffers (bounded RAM: slots * page_bytes).
+// Worker threads overlap disk open/read/hash-verify latency across pages; the consumer is called strictly
+// in page order 0..N-1 on the caller thread (CUDA stream ownership and pointer tables stay single-threaded).
+// Each ring slot uses an explicit Free -> Loading -> Ready -> Free state machine and exact page_idx check
+// so wraparound can never deliver a stale slot or race with workers. All worker threads are joined on EVERY
+// exit path before local buffers go out of scope, and allocation/thread-spawn failures fall back cleanly to serial.
+template <typename ConsumerFnT>
+ExternalPrefetchResult stream_external_pages_prefetch(const std::string& pdir,
+                                                      uint64_t page_bytes,
+                                                      const std::vector<uint64_t>& ext_hashes,
+                                                      uint32_t worker_count,
+                                                      std::vector<uint8_t>& fallback_buf,
+                                                      const ConsumerFnT& consumer_fn,
+                                                      std::string& err) {
+    ExternalPrefetchResult res{};
+    const uint32_t total = static_cast<uint32_t>(ext_hashes.size());
+    if (total == 0u || page_bytes == 0) {
+        res.ok = true;
+        return res;
+    }
+    const uint32_t workers = std::clamp<uint32_t>(worker_count, 1u, 4u);
+    if (total <= 1u || workers <= 1u) {
+        return stream_external_pages_serial(pdir, page_bytes, ext_hashes, fallback_buf, consumer_fn, err);
+    }
+    const uint32_t ring_n = std::min<uint32_t>(total, std::max<uint32_t>(workers * 2u, 4u));
+
+    enum class SlotState : uint8_t { Free = 0, Loading = 1, Ready = 2 };
+    struct Slot {
+        std::vector<uint8_t> buf;
+        uint32_t page_idx{UINT32_MAX};
+        SlotState state{SlotState::Free};
+        KvpgReadStatus status{KvpgReadStatus::Ok};
+        std::string why;
+    };
+    std::vector<Slot> slots;
+    try {
+        slots.resize(ring_n);
+        for (auto& s : slots) s.buf.resize(static_cast<size_t>(page_bytes));
+    } catch (const std::bad_alloc&) {
+        // Under tight RAM, fall back to the already-allocated single-page serial buffer instead of aborting restore.
+        slots.clear();
+        return stream_external_pages_serial(pdir, page_bytes, ext_hashes, fallback_buf, consumer_fn, err);
+    }
+
+    std::mutex mu;
+    std::condition_variable cv_free, cv_ready;
+    uint32_t next_issue = 0u;
+    bool stop = false;
+
+    auto worker_fn = [&]() {
+        while (true) {
+            uint32_t p = 0u;
+            size_t si = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_free.wait(lk, [&]() {
+                    return stop || next_issue >= total || slots[next_issue % ring_n].state == SlotState::Free;
+                });
+                if (stop || next_issue >= total) return;
+                p = next_issue++;
+                si = p % ring_n;
+                slots[si].state = SlotState::Loading;
+                slots[si].page_idx = p;
+                slots[si].status = KvpgReadStatus::Ok;
+                slots[si].why.clear();
+            }
+            std::string why;
+            KvpgReadStatus st = KvpgReadStatus::TransientIo;
+            try {
+                const std::string pg_path = format_kvpg_path(pdir, ext_hashes[p], page_bytes);
+                st = read_and_verify_kvpg_file(pg_path, slots[si].buf.data(), page_bytes, ext_hashes[p], why);
+            } catch (const std::exception& ex) {
+                st = KvpgReadStatus::TransientIo;
+                why = std::string("prefetch worker exception: ") + ex.what();
+            } catch (...) {
+                st = KvpgReadStatus::TransientIo;
+                why = "prefetch worker unknown exception";
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                slots[si].status = st;
+                slots[si].why = std::move(why);
+                slots[si].state = SlotState::Ready;
+            }
+            cv_ready.notify_all();
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    try {
+        for (uint32_t w = 0u; w < workers; ++w) threads.emplace_back(worker_fn);
+    } catch (...) {
+        if (threads.empty()) {
+            // Failed to spawn even one worker thread: fall back cleanly to serial I/O on caller thread.
+            return stream_external_pages_serial(pdir, page_bytes, ext_hashes, fallback_buf, consumer_fn, err);
+        }
+        // At least one worker started; proceed cleanly with the workers that did spawn.
+    }
+
+    struct JoinGuard {
+        std::vector<std::thread>& th;
+        std::mutex& mtx;
+        std::condition_variable& cvf;
+        bool& stop_flag;
+        ~JoinGuard() {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                stop_flag = true;
+            }
+            cvf.notify_all();
+            for (auto& t : th) {
+                if (t.joinable()) t.join();
+            }
+        }
+    } join_guard{threads, mu, cv_free, stop};
+
+    for (uint32_t p = 0u; p < total; ++p) {
+        Slot* s = &slots[p % ring_n];
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_ready.wait(lk, [&]() { return (s->state == SlotState::Ready && s->page_idx == p) || stop; });
+            if (stop || s->state != SlotState::Ready || s->page_idx != p) {
+                stop = true;
+                lk.unlock();
+                cv_free.notify_all();
+                res.ok = false;
+                res.status = KvpgReadStatus::TransientIo;
+                res.failed_page = p;
+                res.why = "prefetch interrupted before page became ready";
+                return res;
+            }
+            if (s->status != KvpgReadStatus::Ok) {
+                res.ok = false;
+                res.status = s->status;
+                res.failed_page = p;
+                res.why = std::move(s->why);
+                s->state = SlotState::Free;
+                s->page_idx = UINT32_MAX;
+                stop = true;
+                lk.unlock();
+                cv_free.notify_all();
+                return res;
+            }
+        }
+        // Exclusive consumer ownership: state stays Ready so no worker can reclaim s until we set Free.
+        const bool c_ok = !consumer_fn || consumer_fn(p, s->buf.data(), page_bytes, err);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            s->state = SlotState::Free;
+            s->page_idx = UINT32_MAX;
+            if (!c_ok) stop = true;
+        }
+        cv_free.notify_all();
+        if (!c_ok) {
+            res.ok = false;
+            res.consumer_failed = true;
+            res.failed_page = p;
+            return res;
+        }
+    }
+    res.ok = true;
+    return res;
+}
+
+}  // namespace
+
 bool DiskPrefixCache::load_file_streaming(const std::string& path,
                                           const PreparePagesFn& prepare_fn,
                                           const PageConsumerFn& consumer_fn,
                                           DiskCheckpointHeaderInfo& out_info,
                                           std::string& err,
-                                          bool delete_if_corrupt) {
+                                          bool delete_if_corrupt,
+                                          bool* out_transient_error) {
     out_info = DiskCheckpointHeaderInfo{};
+    if (out_transient_error) *out_transient_error = false;
     uint64_t fsz = 0;
     int64_t mtime_ns = 0;
-    if (!get_file_stat(path, fsz, mtime_ns)) {
+    const FileStatResult sr = stat_regular_file(path, fsz, mtime_ns);
+    if (sr == FileStatResult::TransientError) {
+        if (out_transient_error) *out_transient_error = true;
+        err = "cannot stat checkpoint file: " + path;
+        return false;
+    }
+    if (sr != FileStatResult::Ok) {
         err = "checkpoint file not found: " + path;
         return false;
     }
@@ -2453,30 +2769,39 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
                                  ? pages_dir()
                                  : (std::filesystem::path(path).parent_path() / "pages").string();
 
-    auto precheck_ext_pages_stat = [&](std::string& pwhy) -> bool {
+    auto precheck_ext_pages_stat = [&](std::string& pwhy) -> KvpgReadStatus {
         for (uint64_t eh : ext_hashes) {
             uint64_t pgsz = 0;
             int64_t pg_mtime = 0;
             const std::string pg_path = format_kvpg_path(pdir, eh, h.kv_page_bytes);
-            if (!get_file_stat(pg_path, pgsz, pg_mtime)) {
+            const FileStatResult psr = stat_regular_file(pg_path, pgsz, pg_mtime);
+            if (psr == FileStatResult::Missing) {
                 pwhy = "missing kvpg page";
-                return false;
+                return KvpgReadStatus::Missing;
             }
-            if (pgsz != h.kv_page_bytes) {
+            if (psr == FileStatResult::TransientError) {
+                pwhy = "cannot stat kvpg page";
+                return KvpgReadStatus::TransientIo;
+            }
+            if (psr == FileStatResult::NotRegular || pgsz != h.kv_page_bytes) {
                 if (delete_if_corrupt) {
                     std::error_code rec;
                     std::filesystem::remove(pg_path, rec);
                 }
                 pwhy = "truncated or mismatched kvpg page size";
-                return false;
+                return KvpgReadStatus::Corrupt;
             }
         }
-        return true;
+        return KvpgReadStatus::Ok;
     };
 
 #ifndef _WIN32
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
+        const int saved_errno = errno;
+        if (out_transient_error && saved_errno != ENOENT && saved_errno != ENOTDIR) {
+            *out_transient_error = true;
+        }
         err = "cannot open " + path + ": " + errno_str();
         return false;
     }
@@ -2571,8 +2896,14 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
     }
     {
         std::string pwhy;
-        if (!precheck_ext_pages_stat(pwhy)) {
+        const KvpgReadStatus pst = precheck_ext_pages_stat(pwhy);
+        if (pst != KvpgReadStatus::Ok) {
             close_fd();
+            if (pst == KvpgReadStatus::TransientIo) {
+                if (out_transient_error) *out_transient_error = true;
+                err = pwhy;
+                return false;
+            }
             return fail_corrupt(pwhy);
         }
     }
@@ -2582,20 +2913,25 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
         return false;
     }
 
-    for (uint32_t p = 0; p < h.external_kv_pages; ++p) {
-        const std::string pg_path = format_kvpg_path(pdir, ext_hashes[p], h.kv_page_bytes);
-        std::string pwhy;
-        bool pg_corrupt = false;
-        if (!read_and_verify_kvpg_file(pg_path, page_buf.data(), h.kv_page_bytes, ext_hashes[p], pwhy, pg_corrupt)) {
+    {
+        const auto pfr =
+            stream_external_pages_prefetch(pdir, h.kv_page_bytes, ext_hashes, 4u, page_buf, consumer_fn, err);
+        if (!pfr.ok) {
             close_fd();
-            if (delete_if_corrupt && pg_corrupt) {
-                std::error_code rec;
-                std::filesystem::remove(pg_path, rec);
+            if (pfr.consumer_failed) return false;
+            if (pfr.status == KvpgReadStatus::Corrupt) {
+                if (delete_if_corrupt) {
+                    std::error_code rec;
+                    std::filesystem::remove(format_kvpg_path(pdir, ext_hashes[pfr.failed_page], h.kv_page_bytes), rec);
+                }
+                return fail_corrupt(pfr.why);
             }
-            return fail_corrupt(pwhy);
-        }
-        if (consumer_fn && !consumer_fn(p, page_buf.data(), h.kv_page_bytes, err)) {
-            close_fd();
+            if (pfr.status == KvpgReadStatus::Missing) {
+                return fail_corrupt(pfr.why);
+            }
+            // Transient open/stat/read failure or internal error: fail this restore, NEVER delete the manifest.
+            if (out_transient_error) *out_transient_error = true;
+            err = pfr.why.empty() ? "external page prefetch read failed" : pfr.why;
             return false;
         }
     }
@@ -2622,6 +2958,11 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
 #else
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) {
+        uint64_t tmp_sz = 0;
+        int64_t tmp_mt = 0;
+        if (out_transient_error && stat_regular_file(path, tmp_sz, tmp_mt) != FileStatResult::Missing) {
+            *out_transient_error = true;
+        }
         err = "cannot open " + path;
         return false;
     }
@@ -2716,8 +3057,14 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
     }
     {
         std::string pwhy;
-        if (!precheck_ext_pages_stat(pwhy)) {
+        const KvpgReadStatus pst = precheck_ext_pages_stat(pwhy);
+        if (pst != KvpgReadStatus::Ok) {
             ifs.close();
+            if (pst == KvpgReadStatus::TransientIo) {
+                if (out_transient_error) *out_transient_error = true;
+                err = pwhy;
+                return false;
+            }
             return fail_corrupt(pwhy);
         }
     }
@@ -2727,20 +3074,25 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
         return false;
     }
 
-    for (uint32_t p = 0; p < h.external_kv_pages; ++p) {
-        const std::string pg_path = format_kvpg_path(pdir, ext_hashes[p], h.kv_page_bytes);
-        std::string pwhy;
-        bool pg_corrupt = false;
-        if (!read_and_verify_kvpg_file(pg_path, page_buf.data(), h.kv_page_bytes, ext_hashes[p], pwhy, pg_corrupt)) {
+    {
+        const auto pfr =
+            stream_external_pages_prefetch(pdir, h.kv_page_bytes, ext_hashes, 4u, page_buf, consumer_fn, err);
+        if (!pfr.ok) {
             ifs.close();
-            if (delete_if_corrupt && pg_corrupt) {
-                std::error_code rec;
-                std::filesystem::remove(pg_path, rec);
+            if (pfr.consumer_failed) return false;
+            if (pfr.status == KvpgReadStatus::Corrupt) {
+                if (delete_if_corrupt) {
+                    std::error_code rec;
+                    std::filesystem::remove(format_kvpg_path(pdir, ext_hashes[pfr.failed_page], h.kv_page_bytes), rec);
+                }
+                return fail_corrupt(pfr.why);
             }
-            return fail_corrupt(pwhy);
-        }
-        if (consumer_fn && !consumer_fn(p, page_buf.data(), h.kv_page_bytes, err)) {
-            ifs.close();
+            if (pfr.status == KvpgReadStatus::Missing) {
+                return fail_corrupt(pfr.why);
+            }
+            // Transient open/stat/read failure or internal error: fail this restore, NEVER delete the manifest.
+            if (out_transient_error) *out_transient_error = true;
+            err = pfr.why.empty() ? "external page prefetch read failed" : pfr.why;
             return false;
         }
     }
@@ -2818,8 +3170,9 @@ bool DiskPrefixCache::load_longest_prefix_streaming(const std::vector<int32_t>& 
             }
             return true;
         };
+        bool transient_err = false;
         if (load_file_streaming(cand_path, wrapped_prepare, wrapped_consumer, out_info, load_err,
-                                /*delete_if_corrupt=*/true)) {
+                                /*delete_if_corrupt=*/true, &transient_err)) {
             if (out_info.tokens == entries_[best_idx].tokens) {
                 entries_[best_idx].lru_seq = ++lru_seq_;
                 touch_file_mtime(cand_path);
@@ -2828,7 +3181,8 @@ bool DiskPrefixCache::load_longest_prefix_streaming(const std::vector<int32_t>& 
                 return true;
             }
             out_info = DiskCheckpointHeaderInfo{};
-        } else if (cb_failed) {
+        } else if (cb_failed || transient_err) {
+            // Consumer failure or transient OS/I/O error: preserve manifest, index entry, and page refs.
             err = load_err;
             return false;
         }
@@ -2870,7 +3224,8 @@ bool DiskPrefixCache::load_longest_prefix(const std::vector<int32_t>& prompt,
         std::string load_err;
         const std::string cand_path = entries_[best_idx].path;
         const uint64_t cand_logical_bytes = entries_[best_idx].logical_bytes;
-        if (load_file(cand_path, out_cp, load_err, /*delete_if_corrupt=*/true)) {
+        bool transient_err = false;
+        if (load_file(cand_path, out_cp, load_err, /*delete_if_corrupt=*/true, &transient_err)) {
             if (out_cp && out_cp->tokens == entries_[best_idx].tokens) {
                 entries_[best_idx].lru_seq = ++lru_seq_;
                 touch_file_mtime(cand_path);
@@ -2879,6 +3234,10 @@ bool DiskPrefixCache::load_longest_prefix(const std::vector<int32_t>& prompt,
                 return true;
             }
             out_cp.reset();
+        } else if (transient_err) {
+            // Transient OS/I/O error: preserve manifest, index entry, and page refs.
+            err = load_err;
+            return false;
         }
 
         // File or referenced .kvpg was corrupted, deleted externally, or mismatched -> drop stale index entry & GC orphans!

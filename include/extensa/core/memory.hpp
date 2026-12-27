@@ -142,12 +142,6 @@ enum class MapAdvice : uint8_t {
 // WDDM shared memory is typically capped at half of physical RAM.
 uint64_t compute_wddm_pin_ceiling(uint64_t total_ram_bytes, uint64_t reserve_bytes = 512ull << 20);
 
-// Optional pressure-relief hook invoked when a pinned allocation fails with
-// cudaErrorMemoryAllocation (e.g. Windows WDDM lock-page quota exhausted). The hook releases
-// host-pinned expert slabs and returns how many bytes it freed (0 = cannot free more).
-using HostPinPressureCallback = uint64_t (*)(uint64_t want_free_bytes, void* ctx);
-void set_host_pin_pressure_callback(HostPinPressureCallback cb, void* ctx);
-
 // Planning result for zero-cliff partial 2 MiB THP pinning.
 struct PartialPinPlan {
     uint64_t total_bytes{0};
@@ -269,6 +263,7 @@ private:
     uint64_t capacity_{0};
     uint64_t pinned_bytes_{0};
     uint64_t slab_bytes_{0};
+    uint64_t initial_slab_bytes_{0};
     uint64_t pre_fault_mem_avail_{0};
     std::vector<RegisteredSlab> registered_slabs_;
     bool pinned_{false};
@@ -303,7 +298,11 @@ void cuda_stream_destroy(void* stream);
 bool cuda_stream_sync(void* stream, std::string& err);
 // Consume allocation OOM so optional staging buffers cannot poison the next launch.
 bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err, bool* out_oom = nullptr);
-bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, std::string& err);
+bool cuda_alloc_pinned_mapped(void*& out_host,
+                              void*& out_dev,
+                              uint64_t bytes,
+                              std::string& err,
+                              bool* out_oom = nullptr);
 void cuda_free_pinned_small(void* host_ptr);
 bool cuda_event_create(void*& out_event, std::string& err);
 bool cuda_event_create_disable_timing(void*& out_event, std::string& err);

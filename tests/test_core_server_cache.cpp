@@ -1612,6 +1612,185 @@ void test_phase6_disk_prefix_cache() {
         EXTENSA_ASSERT(actual_disk_bytes <= opts.disk_budget_bytes);
     }
 
+    // 7b. Streaming longest-prefix restore with parallel prefetch ring (>8 pages wraps ring multiple times),
+    //     strict ordered delivery 0..N-1, inline trailing page, and consumer-failure safety (never deletes manifest).
+    {
+        const fs::path sp_dir = root / "cache-v3-stream-prefetch";
+        constexpr uint64_t kPageBytes = 8192ull;
+        DiskPrefixCacheOptions opts;
+        opts.dir = sp_dir.string();
+        opts.disk_budget_bytes = 64ull << 20;
+        opts.min_free_disk_bytes = 4ull << 30;
+        opts.min_persist_tokens = 2048u;
+
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0x123456789ABCDEF0ull;
+        ctx.kv_mode = 0x100u;
+        ctx.state_bytes = 4096u;
+        ctx.kv_page_bytes = kPageBytes;
+        ctx.dflash_ring_bytes = 1024u;
+        ctx.check_dflash_bytes = true;
+
+        DiskPrefixCache dc;
+        EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> pages;
+        for (uint32_t p = 0; p < 25u; ++p) {
+            auto pg = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(kPageBytes));
+            for (size_t i = 0; i < static_cast<size_t>(kPageBytes); ++i) {
+                (*pg)[i] = static_cast<uint8_t>(((p * 131u) ^ (i * 17u + (i >> 5))) & 0xFFu);
+            }
+            pages.push_back(pg);
+        }
+        std::vector<int32_t> toks(24u * 1024u + 300u);
+        std::iota(toks.begin(), toks.end(), 7000);
+        auto cp = std::make_unique<PrefixCheckpoint>();
+        cp->tokens = toks;
+        cp->pos = static_cast<int32_t>(toks.size());
+        cp->prev_tok1 = toks.back();
+        cp->prev_tok2 = toks[toks.size() - 2u];
+        cp->state_bytes.assign(4096u, 0x63);
+        cp->dflash_ring_bytes.assign(1024u, 0x64);
+        cp->kv_pages = 25u;
+        cp->kv_page_data = pages;
+
+        bool saved = false;
+        EXTENSA_ASSERT_MSG(dc.save(*cp, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved);
+
+        std::vector<int32_t> q_prompt = toks;
+        for (int32_t i = 0; i < 512; ++i) q_prompt.push_back(900000 + i);
+
+        // (a) Successful streaming restore: prepare called once, 25 pages delivered strictly in order 0..24.
+        DiskCheckpointHeaderInfo info;
+        uint64_t file_bytes = 0;
+        bool prep_called = false;
+        uint32_t next_page = 0u;
+        const bool ok_stream = dc.load_longest_prefix_streaming(
+            q_prompt, /*allow_exact=*/false,
+            [&](const DiskCheckpointHeaderInfo& hi, std::string& perr) -> bool {
+                (void) perr;
+                prep_called = true;
+                return hi.tokens == cp->tokens && hi.kv_pages == 25u;
+            },
+            [&](uint32_t page_idx, const uint8_t* src, uint64_t page_bytes, std::string& cerr) -> bool {
+                (void) cerr;
+                if (page_idx != next_page || page_idx >= 25u || page_bytes != kPageBytes) return false;
+                const bool eq = std::memcmp(src, pages[page_idx]->data(), static_cast<size_t>(kPageBytes)) == 0;
+                ++next_page;
+                return eq;
+            },
+            info, err, &file_bytes);
+        EXTENSA_ASSERT_MSG(ok_stream, err.c_str());
+        EXTENSA_ASSERT(prep_called && next_page == 25u);
+        EXTENSA_ASSERT(info.tokens == cp->tokens && info.pos == cp->pos);
+        EXTENSA_ASSERT(info.state_bytes == cp->state_bytes && info.dflash_ring_bytes == cp->dflash_ring_bytes);
+        EXTENSA_ASSERT(file_bytes > 0u);
+
+        // (b) Consumer abort mid-stream must fail cleanly, preserve manifest file and index entry.
+        DiskCheckpointHeaderInfo info2;
+        uint32_t seen_pages = 0u;
+        err.clear();
+        const bool ok_abort = dc.load_longest_prefix_streaming(
+            q_prompt, /*allow_exact=*/false,
+            [](const DiskCheckpointHeaderInfo&, std::string&) -> bool { return true; },
+            [&](uint32_t page_idx, const uint8_t*, uint64_t, std::string& cerr) -> bool {
+                ++seen_pages;
+                if (page_idx == 7u) {
+                    cerr = "simulated consumer abort";
+                    return false;
+                }
+                return true;
+            },
+            info2, err);
+        EXTENSA_ASSERT(!ok_abort);
+        EXTENSA_ASSERT(err == "simulated consumer abort");
+        EXTENSA_ASSERT(seen_pages >= 8u && seen_pages < 25u);
+        size_t manifest_files = 0u;
+        for (const auto& ent : fs::directory_iterator(sp_dir)) {
+            if (ent.is_regular_file() && ent.path().extension() == ".ecpk") ++manifest_files;
+        }
+        EXTENSA_ASSERT(manifest_files == 1u);
+        EXTENSA_ASSERT(dc.matching_checkpoint_count() == 1u);
+
+        // (c) Subsequent restore after consumer abort still succeeds 100% bit-exact (no leaked worker state),
+        //     and repeated rapid wraparound trials never deliver stale ring slots.
+        for (int trial = 0; trial < 20; ++trial) {
+            uint32_t next_after_abort = 0u;
+            err.clear();
+            const bool ok_after = dc.load_longest_prefix_streaming(
+                q_prompt, false,
+                [](const DiskCheckpointHeaderInfo&, std::string&) -> bool { return true; },
+                [&](uint32_t page_idx, const uint8_t* src, uint64_t, std::string&) -> bool {
+                    if (page_idx != next_after_abort) return false;
+                    ++next_after_abort;
+                    return std::memcmp(src, pages[page_idx]->data(), static_cast<size_t>(kPageBytes)) == 0;
+                },
+                info2, err);
+            EXTENSA_ASSERT_MSG(ok_after, err.c_str());
+            EXTENSA_ASSERT(next_after_abort == 25u);
+        }
+
+#ifndef _WIN32
+        // (d) Transient page open failure (EACCES) must NOT delete manifest, drop index entry, or unlink .kvpg files
+        //     on either streaming or non-streaming restore, and retry after recovery must succeed bit-exact.
+        if (::geteuid() != 0) {
+            fs::path locked_pg;
+            size_t kvpg_before = 0u;
+            for (const auto& ent : fs::directory_iterator(sp_dir / "pages")) {
+                if (ent.is_regular_file() && ent.path().extension() == ".kvpg") {
+                    ++kvpg_before;
+                    if (locked_pg.empty()) locked_pg = ent.path();
+                }
+            }
+            EXTENSA_ASSERT(kvpg_before >= 24u && !locked_pg.empty());
+            std::error_code pec;
+            fs::permissions(locked_pg, fs::perms::none, fs::perm_options::replace, pec);
+            EXTENSA_ASSERT(!pec);
+
+            DiskCheckpointHeaderInfo info_t;
+            err.clear();
+            const bool ok_stream_t = dc.load_longest_prefix_streaming(
+                q_prompt, false,
+                [](const DiskCheckpointHeaderInfo&, std::string&) -> bool { return true; },
+                [](uint32_t, const uint8_t*, uint64_t, std::string&) -> bool { return true; },
+                info_t, err);
+            EXTENSA_ASSERT(!ok_stream_t);
+            EXTENSA_ASSERT(dc.matching_checkpoint_count() == 1u);
+
+            std::unique_ptr<PrefixCheckpoint> cp_t;
+            err.clear();
+            const bool ok_load_t = dc.load_longest_prefix(q_prompt, false, cp_t, err);
+            EXTENSA_ASSERT(!ok_load_t);
+            EXTENSA_ASSERT(dc.matching_checkpoint_count() == 1u);
+
+            size_t kvpg_after = 0u;
+            for (const auto& ent : fs::directory_iterator(sp_dir / "pages")) {
+                if (ent.is_regular_file() && ent.path().extension() == ".kvpg") ++kvpg_after;
+            }
+            EXTENSA_ASSERT(kvpg_after == kvpg_before);
+
+            fs::permissions(locked_pg, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, pec);
+            EXTENSA_ASSERT(!pec);
+
+            uint32_t next_recovered = 0u;
+            err.clear();
+            const bool ok_rec = dc.load_longest_prefix_streaming(
+                q_prompt, false,
+                [](const DiskCheckpointHeaderInfo&, std::string&) -> bool { return true; },
+                [&](uint32_t page_idx, const uint8_t* src, uint64_t, std::string&) -> bool {
+                    if (page_idx != next_recovered) return false;
+                    ++next_recovered;
+                    return std::memcmp(src, pages[page_idx]->data(), static_cast<size_t>(kPageBytes)) == 0;
+                },
+                info_t, err);
+            EXTENSA_ASSERT_MSG(ok_rec, err.c_str());
+            EXTENSA_ASSERT(next_recovered == 25u);
+        }
+#endif
+        dc.close();
+    }
+
     // 8. Corrupt/missing .kvpg recovery (graceful miss + cleanup + fallback), legacy v1/v2 auto-purge & orphan .kvpg GC on open()
     {
         const fs::path rec_dir = root / "cache-v3-recovery";
@@ -1743,6 +1922,101 @@ void test_phase6_disk_prefix_cache() {
     std::printf("[PASS] phase6_disk_prefix_cache (v3 dedup, lazy write-back, leaf flush, orphan GC, v1/v2 auto-purge, corrupt .kvpg recovery OK)\n");
 }
 
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+void test_adaptive_pin_budget_and_elastic_eviction_cpu() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using KV = kernels::QsaKvView;
+
+    // 1. Adaptive WDDM pin budget: monotonic sizing, zero oscillation at mid-prefill, and safe floor/ceiling clamping.
+    {
+        constexpr uint64_t kPageBytes = KV::kI8Fp8PageBytes;
+        const uint64_t kWddmCeiling = (32ull << 30) / 2ull - (512ull << 20);
+        const uint64_t kCurPin = 14500ull << 20;
+        const uint64_t kPinFloor = 5ull << 30;
+        const uint64_t kAvail = 11ull << 30;
+
+        const auto b150 = compute_adaptive_pin_budget(
+            150000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
+        const auto b200 = compute_adaptive_pin_budget(
+            200000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
+        const auto b400 = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
+        EXTENSA_ASSERT(b150.max_host_kv_pages < b200.max_host_kv_pages);
+        EXTENSA_ASSERT(b200.max_host_kv_pages < b400.max_host_kv_pages);
+        EXTENSA_ASSERT(b150.target_expert_pin_bytes > b200.target_expert_pin_bytes);
+        EXTENSA_ASSERT(b200.target_expert_pin_bytes > b400.target_expert_pin_bytes);
+        EXTENSA_ASSERT(b400.target_expert_pin_bytes >= kPinFloor);
+        EXTENSA_ASSERT(b400.max_host_kv_pages == 313u);
+
+        // Regression: mid-prefill with 300 resident host pages must NOT double-count lock quota or oscillate!
+        const auto b400_mid = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, 300u, b400.target_expert_pin_bytes, kCurPin, kPinFloor,
+            kWddmCeiling, kAvail - 300ull * kPageBytes);
+        EXTENSA_ASSERT(b400_mid.max_host_kv_pages == b400.max_host_kv_pages);
+        EXTENSA_ASSERT(b400_mid.target_expert_pin_bytes == b400.target_expert_pin_bytes);
+
+        // Tight physical RAM caps host pages and preserves already-pinned pages on mid-prefill calls.
+        const auto bTight = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, 4ull << 30);
+        EXTENSA_ASSERT(bTight.max_host_kv_pages < 120u);
+        const auto bTightMid = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, bTight.max_host_kv_pages, bTight.target_expert_pin_bytes,
+            kCurPin, kPinFloor, kWddmCeiling, 4ull << 30);
+        EXTENSA_ASSERT(bTightMid.max_host_kv_pages >= bTight.max_host_kv_pages);
+
+        // Regression: floor > ceiling_target (e.g. partial pin < 5 GiB) and tiny WDDM ceilings must never UB/clamp-invert.
+        const auto bSmallPin = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, 0u, 2ull << 30, 2ull << 30, kPinFloor, kWddmCeiling, kAvail);
+        EXTENSA_ASSERT(bSmallPin.target_expert_pin_bytes <= (2ull << 30));
+        const auto bTinyCeil = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, 0u, 2ull << 30, 2ull << 30, kPinFloor, 512ull << 20, kAvail);
+        EXTENSA_ASSERT(bTinyCeil.target_expert_pin_bytes <= (512ull << 20));
+        EXTENSA_ASSERT(bTinyCeil.max_host_kv_pages == 0u);
+    }
+
+    // 2. Regression: acquiring shared ancestor pages before reserve() eviction prevents use-after-free
+    //    when an unprotected ancestor is evicted to make room for an oversized descendant.
+    {
+        RadixPrefixCache rc;
+        constexpr uint64_t kPgBytes = 4096ull;
+        auto anc = std::make_unique<PrefixCheckpoint>();
+        anc->tokens = {1, 2, 3, 4};
+        anc->pos = 2048;
+        anc->kv_pages = 2u;
+        anc->state_bytes.assign(64u, 0x11);
+        for (uint32_t i = 0; i < 2u; ++i) {
+            anc->kv_page_data.push_back(std::make_shared<std::vector<uint8_t>>(kPgBytes, static_cast<uint8_t>(0xA0 + i)));
+        }
+        PrefixCheckpoint* anc_ptr = rc.insert(std::move(anc));
+        EXTENSA_ASSERT(anc_ptr != nullptr);
+
+        // Descendant shares 2 ancestor pages and needs 2 new pages; cap only fits the descendant (evicts ancestor).
+        auto desc = std::make_unique<PrefixCheckpoint>();
+        desc->tokens = {1, 2, 3, 4, 5, 6};
+        desc->pos = 4096;
+        desc->kv_pages = 4u;
+        desc->kv_page_data.resize(4u);
+        for (uint32_t i = 0; i < 2u; ++i) desc->kv_page_data[i] = anc_ptr->kv_page_data[i];
+        const uint64_t new_bytes = 64u + 2ull * kPgBytes;
+        const uint64_t cap = desc->metadata_bytes() + 4ull * kPgBytes + 128u;
+        EXTENSA_ASSERT(rc.reserve(*desc, new_bytes, RadixPrefixCache::Role::Prompt, 8u, cap));
+        desc->state_bytes.assign(64u, 0x22);
+        for (uint32_t i = 2; i < 4u; ++i) {
+            desc->kv_page_data[i] = std::make_shared<std::vector<uint8_t>>(kPgBytes, static_cast<uint8_t>(0xB0 + i));
+        }
+        PrefixCheckpoint* stored = rc.insert(std::move(desc));
+        EXTENSA_ASSERT(stored != nullptr && stored->kv_page_data.size() == 4u);
+        EXTENSA_ASSERT((*stored->kv_page_data[0])[0] == 0xA0u);
+        EXTENSA_ASSERT((*stored->kv_page_data[1])[0] == 0xA1u);
+        EXTENSA_ASSERT((*stored->kv_page_data[2])[0] == 0xB2u);
+        EXTENSA_ASSERT((*stored->kv_page_data[3])[0] == 0xB3u);
+    }
+
+    std::printf("[PASS] adaptive_pin_budget_and_elastic_eviction_cpu\n");
+}
+#endif
 
 void test_phase11_auto_config() {
     using namespace extensa;
@@ -2147,37 +2421,6 @@ void test_phase11_auto_config() {
             EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(3u, 4u, 20ull << 30, kQ4Page, true));
             EXTENSA_ASSERT(should_spill_kv_page_to_nvme(4u, 4u, 20ull << 30, kQ4Page, true));
             EXTENSA_ASSERT(should_spill_kv_page_to_nvme(0u, 0u, 20ull << 30, kQ4Page, true));
-            {
-                // Larger prefills (150K < 200K < 400K) must request progressively more lock room for KV
-                // and retain correspondingly less expert pin on a 32 GiB WDDM host.
-                constexpr uint64_t kPageBytes = KV::kI8Fp8PageBytes;
-                const uint64_t kWddmCeiling = (32ull << 30) / 2ull - (512ull << 20);
-                const uint64_t kCurPin = 14500ull << 20;
-                const uint64_t kPinFloor = 5ull << 30;
-                const uint64_t kAvail = 11ull << 30;
-                const auto b150 = compute_adaptive_pin_budget(
-                    150000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
-                const auto b200 = compute_adaptive_pin_budget(
-                    200000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
-                const auto b400 = compute_adaptive_pin_budget(
-                    400000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
-                EXTENSA_ASSERT(b150.max_host_kv_pages < b200.max_host_kv_pages);
-                EXTENSA_ASSERT(b200.max_host_kv_pages < b400.max_host_kv_pages);
-                EXTENSA_ASSERT(b150.target_expert_pin_bytes > b200.target_expert_pin_bytes);
-                EXTENSA_ASSERT(b200.target_expert_pin_bytes > b400.target_expert_pin_bytes);
-                EXTENSA_ASSERT(b400.target_expert_pin_bytes >= kPinFloor);
-                EXTENSA_ASSERT(b400.max_host_kv_pages == 313u);  // all 400K overflow pages fit lock budget
-                const auto bTight = compute_adaptive_pin_budget(
-                    400000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, 4ull << 30);
-                EXTENSA_ASSERT(bTight.max_host_kv_pages < 120u);
-                // Already-pinned host KV pages must not be double-charged in RAM or lock quota:
-                // mid-prefill calls keep at least current_host_kv_pages in the budget and demand
-                // no extra expert-pin release once the target is already reached.
-                const auto bMid = compute_adaptive_pin_budget(
-                    400000u, 1024u, kPageBytes, 78u, bTight.max_host_kv_pages, bTight.target_expert_pin_bytes,
-                    bTight.target_expert_pin_bytes, kPinFloor, kWddmCeiling, 4ull << 30);
-                EXTENSA_ASSERT(bMid.max_host_kv_pages >= bTight.max_host_kv_pages);
-            }
 
             // 2b. Zero static VRAM slot delta: 128K vs 512K vs 1M (exact same runtime_vram_bytes & active_expert_slots!)
             Qwen4Weights synth_w;
@@ -2329,6 +2572,37 @@ void test_phase11_auto_config() {
                 EXTENSA_ASSERT(eng.host_kv_pages() == 0u);
                 EXTENSA_ASSERT(eng.free_host_kv_pool_pages() == 0u);
                 EXTENSA_ASSERT(eng.nvme_spilled_pages() == 0u);
+
+                // Full-restore fast path (for_full_restore=true): allocate all 10 pages up front (4 VRAM + 2 host + 4 NVMe),
+                // overwrite every page via write_live_kv_page, and verify bit-exact readback across all tiers & QSA layers.
+                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(kPagesToWrite * KV::kPageTokens, err,
+                                                       /*allow_spill_unwritten=*/true, /*for_full_restore=*/true),
+                                   err.c_str());
+                EXTENSA_ASSERT(eng.allocated_kv_pages() == kPagesToWrite);
+                EXTENSA_ASSERT(eng.vram_kv_pages() == 4u);
+                EXTENSA_ASSERT(eng.host_kv_pages() == 2u);
+                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 4u);
+                for (uint32_t p = 0u; p < kPagesToWrite; ++p) {
+                    std::vector<uint8_t> layer_buf;
+                    for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
+                        fill_pattern(p + 100u, ql, layer_buf, static_cast<size_t>(layer_stride));
+                        std::memcpy(page_pat.data() + static_cast<size_t>(ql) * layer_stride,
+                                    layer_buf.data(), static_cast<size_t>(layer_stride));
+                    }
+                    EXTENSA_ASSERT_MSG(eng.write_live_kv_page(p, page_pat.data(), err), err.c_str());
+                }
+                std::vector<uint8_t> read_back(static_cast<size_t>(page_bytes));
+                for (uint32_t p = 0u; p < kPagesToWrite; ++p) {
+                    EXTENSA_ASSERT_MSG(eng.read_live_kv_page(p, read_back.data(), err), err.c_str());
+                    std::vector<uint8_t> layer_buf;
+                    for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
+                        fill_pattern(p + 100u, ql, layer_buf, static_cast<size_t>(layer_stride));
+                        std::memcpy(page_pat.data() + static_cast<size_t>(ql) * layer_stride,
+                                    layer_buf.data(), static_cast<size_t>(layer_stride));
+                    }
+                    EXTENSA_ASSERT(read_back == page_pat);
+                }
+                EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
                 EXTENSA_ASSERT(eng.nvme_stage_slot_count() == 0u);
                 EXTENSA_ASSERT(eng.idx_scores_cap_blocks() == cap_1m);
                 EXTENSA_ASSERT(eng.active_expert_slots() == kTestSlots);

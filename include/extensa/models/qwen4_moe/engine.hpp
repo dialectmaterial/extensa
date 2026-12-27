@@ -267,9 +267,9 @@ struct AdaptivePinBudget {
 
 // Jointly size expert lock-page retention and host KV page residency for a prefill reaching
 // `needed_tokens` on Windows WDDM hosts (where cudaHostAlloc and cudaHostRegister share one
-// lock-page quota of ~total_RAM/2). Prefills of different sizes (150K vs 200K vs 400K) naturally
-// yield different targets: larger KV footprints reserve more lock quota and release more expert
-// tail slabs, bounded by an expert pin floor, non-expert pin reserve and physical-RAM reserve.
+// lock-page quota of ~total_RAM/2). Accounts for total resident host KV pages, retained free-pool
+// pages, staging/misc pinned reserves, and expert pinning under one ceiling so repeated calls
+// during a prefill do not oscillate.
 inline AdaptivePinBudget compute_adaptive_pin_budget(
     uint64_t needed_tokens,
     uint64_t page_tokens,
@@ -280,51 +280,59 @@ inline AdaptivePinBudget compute_adaptive_pin_budget(
     uint64_t max_expert_pin_target_bytes,
     uint64_t expert_pin_floor_bytes,
     uint64_t wddm_pin_ceiling_bytes,
-    uint64_t mem_avail_bytes) {
+    uint64_t mem_avail_bytes,
+    uint32_t free_host_pool_pages = 0u,
+    uint64_t stage_misc_pin_bytes = (768ull << 20)) {
     AdaptivePinBudget out{};
     out.target_expert_pin_bytes = current_expert_pin_bytes;
     out.max_host_kv_pages = UINT32_MAX;
     if (page_tokens == 0 || page_bytes == 0 || wddm_pin_ceiling_bytes == 0) return out;
 
+    auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+        return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+    };
+    auto sat_mul = [](uint64_t a, uint64_t b) -> uint64_t {
+        return (a != 0 && b > UINT64_MAX / a) ? UINT64_MAX : (a * b);
+    };
+
     constexpr uint64_t kMiB = 1ull << 20;
-    const uint64_t needed_pages = (needed_tokens + page_tokens - 1ull) / page_tokens;
+    const uint64_t needed_pages =
+        (needed_tokens == 0) ? 0ull : ((needed_tokens - 1ull) / page_tokens + 1ull);
     const uint64_t overflow_pages =
         needed_pages > vram_kv_page_cap ? (needed_pages - vram_kv_page_cap) : 0ull;
 
-    // Keep >= 3 GiB physical RAM free for OS/runtime. Non-expert pinned baseline (2-3 NVMe stage
-    // chunks + small pinned blocks + driver staging) measured ~0.45-0.6 GiB; reserve 0.75 GiB and
-    // let the pin-pressure callback handle extra stage-chunk growth dynamically. The 768 MiB saved
-    // vs the old fixed 1.5 GiB reserve keeps ~70 extra INT8 KV pages in host RAM instead of NVMe.
-    const uint64_t kOsPhysReserve = 3072ull * kMiB;
-    const uint64_t kStageMiscPinReserve = 768ull * kMiB;
-    const uint64_t existing_host_kv_bytes = static_cast<uint64_t>(current_host_kv_pages) * page_bytes;
-    // Credit already-resident host KV pages on BOTH sides so their RAM is not double-charged.
-    const uint64_t ram_kv_page_allowance =
+    // Keep >= 3 GiB physical RAM free for OS/runtime. Credit already-allocated host KV pages
+    // (both resident and retained free-pool buffers) against physical RAM so they are not double-charged.
+    constexpr uint64_t kOsPhysReserve = 3072ull * kMiB;
+    const uint64_t retained_host_pages =
+        static_cast<uint64_t>(current_host_kv_pages) + static_cast<uint64_t>(free_host_pool_pages);
+    const uint64_t retained_host_bytes = sat_mul(retained_host_pages, page_bytes);
+    const uint64_t avail_for_kv_ram =
         (mem_avail_bytes > kOsPhysReserve)
-            ? ((mem_avail_bytes - kOsPhysReserve + existing_host_kv_bytes) / page_bytes)
-            : static_cast<uint64_t>(current_host_kv_pages);
+            ? sat_add(mem_avail_bytes - kOsPhysReserve, retained_host_bytes)
+            : retained_host_bytes;
+    const uint64_t ram_kv_page_allowance = avail_for_kv_ram / page_bytes;
     const uint64_t kv_pages_by_ram = std::min<uint64_t>(overflow_pages, ram_kv_page_allowance);
-    // Only pages NOT already pinned on host need new lock-page quota.
-    const uint64_t new_kv_lock_pages =
-        kv_pages_by_ram > current_host_kv_pages ? (kv_pages_by_ram - current_host_kv_pages) : 0ull;
+
+    // Reserve lock-page quota for ALL desired concurrent host KV pages (plus retained pool pages),
+    // not just incremental new pages, so the target stays invariant as pages are allocated mid-prefill.
+    const uint64_t total_kv_lock_pages = std::max<uint64_t>(kv_pages_by_ram, retained_host_pages);
     const uint64_t kv_lock_want =
-        kv_pages_by_ram > 0 ? (new_kv_lock_pages * page_bytes + 96ull * kMiB) : 0ull;
+        (total_kv_lock_pages > 0) ? sat_add(sat_mul(total_kv_lock_pages, page_bytes), 96ull * kMiB) : 0ull;
 
-    uint64_t ideal_expert_target = 0;
-    const uint64_t reserve_sum = kStageMiscPinReserve + (kv_lock_want > UINT64_MAX - kStageMiscPinReserve
-                                                            ? 0 : kv_lock_want);
-    if (wddm_pin_ceiling_bytes > reserve_sum) {
-        ideal_expert_target = wddm_pin_ceiling_bytes - reserve_sum;
-    }
+    const uint64_t reserve_sum = sat_add(stage_misc_pin_bytes, kv_lock_want);
+    const uint64_t ideal_expert_target =
+        (wddm_pin_ceiling_bytes > reserve_sum) ? (wddm_pin_ceiling_bytes - reserve_sum) : 0ull;
     const uint64_t ceiling_target = std::min<uint64_t>(max_expert_pin_target_bytes, wddm_pin_ceiling_bytes);
-    out.target_expert_pin_bytes = std::clamp<uint64_t>(ideal_expert_target, expert_pin_floor_bytes, ceiling_target);
+    const uint64_t safe_floor = std::min<uint64_t>(expert_pin_floor_bytes, ceiling_target);
+    out.target_expert_pin_bytes = std::clamp<uint64_t>(ideal_expert_target, safe_floor, ceiling_target);
 
-    const uint64_t expert_plus_stage = out.target_expert_pin_bytes + kStageMiscPinReserve;
-    const uint64_t kv_lock_avail = (wddm_pin_ceiling_bytes > expert_plus_stage + 64ull * kMiB)
-                                       ? (wddm_pin_ceiling_bytes - expert_plus_stage - 64ull * kMiB)
-                                       : 0ull;
+    const uint64_t expert_and_stage = sat_add(out.target_expert_pin_bytes, sat_add(stage_misc_pin_bytes, 64ull * kMiB));
+    const uint64_t kv_lock_avail =
+        (wddm_pin_ceiling_bytes > expert_and_stage) ? (wddm_pin_ceiling_bytes - expert_and_stage) : 0ull;
     const uint64_t pages_fitting_lock = kv_lock_avail / page_bytes;
-    out.max_host_kv_pages = static_cast<uint32_t>(std::min<uint64_t>(kv_pages_by_ram, pages_fitting_lock));
+    const uint64_t final_pages = std::min<uint64_t>(kv_pages_by_ram, pages_fitting_lock);
+    out.max_host_kv_pages = static_cast<uint32_t>(std::min<uint64_t>(final_pages, UINT32_MAX));
     return out;
 }
 
@@ -669,8 +677,13 @@ public:
                              bool compact_blocks,
                              uint32_t max_token_pos,
                              std::string& err);
-    bool ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool allow_spill_unwritten = false);
+    bool ensure_kv_pages(uint32_t needed_tokens,
+                         std::string& err,
+                         bool allow_spill_unwritten = false,
+                         bool for_full_restore = false);
     bool release_kv_pages(std::string& err, bool reclaim_host_pool = true);
+    bool read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err);
+    bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
     kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
         return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_, q4_kv_, /*idx_fp8=*/true};
     }
@@ -835,8 +848,6 @@ private:
     bool alloc_nvme_stage_chunk(std::string& err);
     void release_nvme_stage_chunks();
     void trim_host_kv_pool(uint32_t keep_pages = 0u);
-    bool read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err);
-    bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
 
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err, bool force_streaming_flush = false, bool* out_stream_saved = nullptr,
@@ -1014,7 +1025,11 @@ private:
     bool nvme_spill_enabled_{true};
     uint32_t host_kv_page_cap_{UINT32_MAX};  // UINT32_MAX = auto (>= 4 GiB MemAvailable headroom)
     uint64_t expert_pin_initial_cap_bytes_{0};  // initial expert pin cap for elastic rebalance
-    static uint64_t host_pin_pressure_relief(uint64_t want_free_bytes, void* ctx);
+    bool alloc_kv_pinned_mapped(void*& out_host,
+                                void*& out_dev,
+                                uint64_t bytes,
+                                std::string& err,
+                                bool* out_oom = nullptr);
     uint32_t host_kv_pages_{0};
     uint32_t nvme_spilled_pages_{0};
     uint32_t nvme_next_slot_{0};
