@@ -723,7 +723,14 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
     using KV = kernels::QsaKvView;
     out_restored_tokens = 0u;
     if (!disk_cache_.enabled() || prompt.empty()) return false;
-    if (disk_cache_.find_longest_prefix_len(prompt, allow_exact) <= min_len_exclusive) return false;
+    const size_t longest_disk_n = disk_cache_.find_longest_prefix_len(prompt, allow_exact);
+    if (longest_disk_n <= min_len_exclusive) {
+        if (profile_) {
+            std::fprintf(stderr, "[extensa] disk restore skip: longest manifest prefix=%zu (min_excl=%u, prompt=%zu)\n",
+                         longest_disk_n, min_len_exclusive, prompt.size());
+        }
+        return false;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     const HostMemInfo hmem = query_host_mem_info();
@@ -740,9 +747,24 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         std::string derr;
         uint64_t file_bytes = 0;
         bool touched_live = false;
+        double prep_ms = 0.0, cons_total_ms = 0.0, cons_vram_ms = 0.0, cons_host_ms = 0.0, cons_nvme_ms = 0.0;
+        uint32_t n_vram = 0u, n_host = 0u, n_nvme = 0u;
+        const auto t_load0 = std::chrono::steady_clock::now();
         const bool ok = disk_cache_.load_longest_prefix_streaming(
             prompt, allow_exact,
             [&](const DiskCheckpointHeaderInfo& hdr_info, std::string& perr) -> bool {
+                auto now_tp = []() { return std::chrono::steady_clock::now(); };
+                auto elapsed_ms = [](auto b, auto e) {
+                    return std::chrono::duration<double, std::milli>(e - b).count();
+                };
+                const auto tp_start = now_tp();
+                struct PrepGuard {
+                    std::chrono::steady_clock::time_point b;
+                    double& out;
+                    ~PrepGuard() {
+                        out += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b).count();
+                    }
+                } pg{tp_start, prep_ms};
                 if (hdr_info.tokens.size() <= min_len_exclusive || hdr_info.state_bytes.size() != state_zero_bytes_) {
                     perr = "invalid streaming checkpoint metadata";
                     return false;
@@ -750,27 +772,62 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 touched_live = true;
                 if (!sync_commit_stream(perr)) return false;
                 if (!flush_deferred_borrowed_slots(perr)) return false;
+                const auto t1 = now_tp();
                 if (!release_kv_pages(perr, /*reclaim_host_pool=*/false)) return false;
+                const auto t2 = now_tp();
                 if (hdr_info.pos > 0) {
                     if (!ensure_kv_pages(static_cast<uint32_t>(hdr_info.pos), perr, /*allow_spill_unwritten=*/true)) {
                         return false;
                     }
                 }
+                const auto t3 = now_tp();
                 trim_host_kv_pool(0u);
+                const auto t4 = now_tp();
                 if (!cuda_copy_h2d_async(d_state_base_, hdr_info.state_bytes.data(), state_zero_bytes_, stream_, perr)) {
                     return false;
                 }
                 if (drafter_) {
                     if (!drafter_->restore_ring_checkpoint(hdr_info.dflash_ring_bytes, stream_, perr)) return false;
                 }
-                return cuda_stream_sync(stream_, perr);
+                if (!cuda_stream_sync(stream_, perr)) return false;
+                if (profile_) {
+                    const auto t5 = now_tp();
+                    std::fprintf(stderr,
+                                 "[extensa] prepare breakdown: sync_borrow=%.1f release_kv=%.1f ensure_kv=%.1f "
+                                 "trim_host_pool=%.1f state+draft=%.1f ms\n",
+                                 elapsed_ms(tp_start, t1), elapsed_ms(t1, t2), elapsed_ms(t2, t3),
+                                 elapsed_ms(t3, t4), elapsed_ms(t4, t5));
+                }
+                return true;
             },
             [&](uint32_t p, const uint8_t* src, uint64_t /*pbytes*/, std::string& cerr) -> bool {
-                return write_live_kv_page(p, src, cerr);
+                if (!profile_) {
+                    return write_live_kv_page(p, src, cerr);
+                }
+                const auto tcb = std::chrono::steady_clock::now();
+                int kind = 1;  // 0=vram, 1=host, 2=nvme
+                if (p < kv_pages_.size()) {
+                    if (kv_pages_[p].in_vram) kind = 0;
+                    else if (kv_pages_[p].host_ptr == nullptr && kv_pages_[p].nvme_slot >= 0) kind = 2;
+                }
+                const bool wok = write_live_kv_page(p, src, cerr);
+                const double c_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tcb).count();
+                cons_total_ms += c_ms;
+                if (kind == 0) { cons_vram_ms += c_ms; ++n_vram; }
+                else if (kind == 2) { cons_nvme_ms += c_ms; ++n_nvme; }
+                else { cons_host_ms += c_ms; ++n_host; }
+                return wok;
             },
             info, derr, &file_bytes);
+        const double load_call_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
 
         if (!ok || info.tokens.size() <= min_len_exclusive) {
+            if (!derr.empty()) {
+                std::fprintf(stderr, "[extensa] disk restore streaming failed: %s\n", derr.c_str());
+            } else if (!err.empty()) {
+                std::fprintf(stderr, "[extensa] disk restore consumer failed: %s\n", err.c_str());
+            }
             if (touched_live) {
                 std::string ignore_err;
                 (void) reset(ignore_err);
@@ -802,6 +859,14 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "[extensa] prefix-cache: streamed %u tokens from disk (%.1f MiB in %.1f ms)\n",
                      out_restored_tokens, static_cast<double>(file_bytes) / (1024.0 * 1024.0), restore_ms);
+        if (profile_) {
+            std::fprintf(stderr,
+                         "[extensa] restore breakdown: prepare=%.1f ms, consumer_write=%.1f ms "
+                         "(vram %u pages=%.1f ms, host %u pages=%.1f ms, nvme %u pages=%.1f ms), "
+                         "load_call=%.1f ms, prefetch_wait_overhead=%.1f ms\n",
+                         prep_ms, cons_total_ms, n_vram, cons_vram_ms, n_host, cons_host_ms, n_nvme, cons_nvme_ms,
+                         load_call_ms, load_call_ms - prep_ms - cons_total_ms);
+        }
         return true;
     }
 

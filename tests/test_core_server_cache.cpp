@@ -1612,6 +1612,185 @@ void test_phase6_disk_prefix_cache() {
         EXTENSA_ASSERT(actual_disk_bytes <= opts.disk_budget_bytes);
     }
 
+    // 7b. Streaming longest-prefix restore with parallel prefetch ring (>8 pages wraps ring multiple times),
+    //     strict ordered delivery 0..N-1, inline trailing page, and consumer-failure safety (never deletes manifest).
+    {
+        const fs::path sp_dir = root / "cache-v3-stream-prefetch";
+        constexpr uint64_t kPageBytes = 8192ull;
+        DiskPrefixCacheOptions opts;
+        opts.dir = sp_dir.string();
+        opts.disk_budget_bytes = 64ull << 20;
+        opts.min_free_disk_bytes = 4ull << 30;
+        opts.min_persist_tokens = 2048u;
+
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0x123456789ABCDEF0ull;
+        ctx.kv_mode = 0x100u;
+        ctx.state_bytes = 4096u;
+        ctx.kv_page_bytes = kPageBytes;
+        ctx.dflash_ring_bytes = 1024u;
+        ctx.check_dflash_bytes = true;
+
+        DiskPrefixCache dc;
+        EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> pages;
+        for (uint32_t p = 0; p < 25u; ++p) {
+            auto pg = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(kPageBytes));
+            for (size_t i = 0; i < static_cast<size_t>(kPageBytes); ++i) {
+                (*pg)[i] = static_cast<uint8_t>(((p * 131u) ^ (i * 17u + (i >> 5))) & 0xFFu);
+            }
+            pages.push_back(pg);
+        }
+        std::vector<int32_t> toks(24u * 1024u + 300u);
+        std::iota(toks.begin(), toks.end(), 7000);
+        auto cp = std::make_unique<PrefixCheckpoint>();
+        cp->tokens = toks;
+        cp->pos = static_cast<int32_t>(toks.size());
+        cp->prev_tok1 = toks.back();
+        cp->prev_tok2 = toks[toks.size() - 2u];
+        cp->state_bytes.assign(4096u, 0x63);
+        cp->dflash_ring_bytes.assign(1024u, 0x64);
+        cp->kv_pages = 25u;
+        cp->kv_page_data = pages;
+
+        bool saved = false;
+        EXTENSA_ASSERT_MSG(dc.save(*cp, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved);
+
+        std::vector<int32_t> q_prompt = toks;
+        for (int32_t i = 0; i < 512; ++i) q_prompt.push_back(900000 + i);
+
+        // (a) Successful streaming restore: prepare called once, 25 pages delivered strictly in order 0..24.
+        DiskCheckpointHeaderInfo info;
+        uint64_t file_bytes = 0;
+        bool prep_called = false;
+        uint32_t next_page = 0u;
+        const bool ok_stream = dc.load_longest_prefix_streaming(
+            q_prompt, /*allow_exact=*/false,
+            [&](const DiskCheckpointHeaderInfo& hi, std::string& perr) -> bool {
+                (void) perr;
+                prep_called = true;
+                return hi.tokens == cp->tokens && hi.kv_pages == 25u;
+            },
+            [&](uint32_t page_idx, const uint8_t* src, uint64_t page_bytes, std::string& cerr) -> bool {
+                (void) cerr;
+                if (page_idx != next_page || page_idx >= 25u || page_bytes != kPageBytes) return false;
+                const bool eq = std::memcmp(src, pages[page_idx]->data(), static_cast<size_t>(kPageBytes)) == 0;
+                ++next_page;
+                return eq;
+            },
+            info, err, &file_bytes);
+        EXTENSA_ASSERT_MSG(ok_stream, err.c_str());
+        EXTENSA_ASSERT(prep_called && next_page == 25u);
+        EXTENSA_ASSERT(info.tokens == cp->tokens && info.pos == cp->pos);
+        EXTENSA_ASSERT(info.state_bytes == cp->state_bytes && info.dflash_ring_bytes == cp->dflash_ring_bytes);
+        EXTENSA_ASSERT(file_bytes > 0u);
+
+        // (b) Consumer abort mid-stream must fail cleanly, preserve manifest file and index entry.
+        DiskCheckpointHeaderInfo info2;
+        uint32_t seen_pages = 0u;
+        err.clear();
+        const bool ok_abort = dc.load_longest_prefix_streaming(
+            q_prompt, /*allow_exact=*/false,
+            [](const DiskCheckpointHeaderInfo&, std::string&) -> bool { return true; },
+            [&](uint32_t page_idx, const uint8_t*, uint64_t, std::string& cerr) -> bool {
+                ++seen_pages;
+                if (page_idx == 7u) {
+                    cerr = "simulated consumer abort";
+                    return false;
+                }
+                return true;
+            },
+            info2, err);
+        EXTENSA_ASSERT(!ok_abort);
+        EXTENSA_ASSERT(err == "simulated consumer abort");
+        EXTENSA_ASSERT(seen_pages >= 8u && seen_pages < 25u);
+        size_t manifest_files = 0u;
+        for (const auto& ent : fs::directory_iterator(sp_dir)) {
+            if (ent.is_regular_file() && ent.path().extension() == ".ecpk") ++manifest_files;
+        }
+        EXTENSA_ASSERT(manifest_files == 1u);
+        EXTENSA_ASSERT(dc.matching_checkpoint_count() == 1u);
+
+        // (c) Subsequent restore after consumer abort still succeeds 100% bit-exact (no leaked worker state),
+        //     and repeated rapid wraparound trials never deliver stale ring slots.
+        for (int trial = 0; trial < 20; ++trial) {
+            uint32_t next_after_abort = 0u;
+            err.clear();
+            const bool ok_after = dc.load_longest_prefix_streaming(
+                q_prompt, false,
+                [](const DiskCheckpointHeaderInfo&, std::string&) -> bool { return true; },
+                [&](uint32_t page_idx, const uint8_t* src, uint64_t, std::string&) -> bool {
+                    if (page_idx != next_after_abort) return false;
+                    ++next_after_abort;
+                    return std::memcmp(src, pages[page_idx]->data(), static_cast<size_t>(kPageBytes)) == 0;
+                },
+                info2, err);
+            EXTENSA_ASSERT_MSG(ok_after, err.c_str());
+            EXTENSA_ASSERT(next_after_abort == 25u);
+        }
+
+#ifndef _WIN32
+        // (d) Transient page open failure (EACCES) must NOT delete manifest, drop index entry, or unlink .kvpg files
+        //     on either streaming or non-streaming restore, and retry after recovery must succeed bit-exact.
+        if (::geteuid() != 0) {
+            fs::path locked_pg;
+            size_t kvpg_before = 0u;
+            for (const auto& ent : fs::directory_iterator(sp_dir / "pages")) {
+                if (ent.is_regular_file() && ent.path().extension() == ".kvpg") {
+                    ++kvpg_before;
+                    if (locked_pg.empty()) locked_pg = ent.path();
+                }
+            }
+            EXTENSA_ASSERT(kvpg_before >= 24u && !locked_pg.empty());
+            std::error_code pec;
+            fs::permissions(locked_pg, fs::perms::none, fs::perm_options::replace, pec);
+            EXTENSA_ASSERT(!pec);
+
+            DiskCheckpointHeaderInfo info_t;
+            err.clear();
+            const bool ok_stream_t = dc.load_longest_prefix_streaming(
+                q_prompt, false,
+                [](const DiskCheckpointHeaderInfo&, std::string&) -> bool { return true; },
+                [](uint32_t, const uint8_t*, uint64_t, std::string&) -> bool { return true; },
+                info_t, err);
+            EXTENSA_ASSERT(!ok_stream_t);
+            EXTENSA_ASSERT(dc.matching_checkpoint_count() == 1u);
+
+            std::unique_ptr<PrefixCheckpoint> cp_t;
+            err.clear();
+            const bool ok_load_t = dc.load_longest_prefix(q_prompt, false, cp_t, err);
+            EXTENSA_ASSERT(!ok_load_t);
+            EXTENSA_ASSERT(dc.matching_checkpoint_count() == 1u);
+
+            size_t kvpg_after = 0u;
+            for (const auto& ent : fs::directory_iterator(sp_dir / "pages")) {
+                if (ent.is_regular_file() && ent.path().extension() == ".kvpg") ++kvpg_after;
+            }
+            EXTENSA_ASSERT(kvpg_after == kvpg_before);
+
+            fs::permissions(locked_pg, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, pec);
+            EXTENSA_ASSERT(!pec);
+
+            uint32_t next_recovered = 0u;
+            err.clear();
+            const bool ok_rec = dc.load_longest_prefix_streaming(
+                q_prompt, false,
+                [](const DiskCheckpointHeaderInfo&, std::string&) -> bool { return true; },
+                [&](uint32_t page_idx, const uint8_t* src, uint64_t, std::string&) -> bool {
+                    if (page_idx != next_recovered) return false;
+                    ++next_recovered;
+                    return std::memcmp(src, pages[page_idx]->data(), static_cast<size_t>(kPageBytes)) == 0;
+                },
+                info_t, err);
+            EXTENSA_ASSERT_MSG(ok_rec, err.c_str());
+            EXTENSA_ASSERT(next_recovered == 25u);
+        }
+#endif
+        dc.close();
+    }
+
     // 8. Corrupt/missing .kvpg recovery (graceful miss + cleanup + fallback), legacy v1/v2 auto-purge & orphan .kvpg GC on open()
     {
         const fs::path rec_dir = root / "cache-v3-recovery";

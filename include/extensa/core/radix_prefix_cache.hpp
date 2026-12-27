@@ -627,17 +627,21 @@ public:
                                        uint64_t* out_file_bytes = nullptr);
 
     // Directly load and validate a checkpoint file (and its referenced pages/*.kvpg) against the active context.
+    // When `out_transient_error` is non-null, sets it to true iff failure was a transient I/O/system error
+    // (the manifest, index entry, and page files remain intact and may succeed on retry).
     bool load_file(const std::string& path,
                    std::unique_ptr<PrefixCheckpoint>& out_cp,
                    std::string& err,
-                   bool delete_if_corrupt = true);
+                   bool delete_if_corrupt = true,
+                   bool* out_transient_error = nullptr);
 
     bool load_file_streaming(const std::string& path,
                              const PreparePagesFn& prepare_fn,
                              const PageConsumerFn& consumer_fn,
                              DiskCheckpointHeaderInfo& out_info,
                              std::string& err,
-                             bool delete_if_corrupt = true);
+                             bool delete_if_corrupt = true,
+                             bool* out_transient_error = nullptr);
 
     // A9 prompt protection. The latest eligible completed text prompt stays reusable for a replay that
     // drops generated reasoning, so LRU eviction and ancestor pruning skip it. `track_prompt` protects a
