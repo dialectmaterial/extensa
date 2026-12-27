@@ -2,6 +2,9 @@
 #include "cache_paths.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -2416,6 +2419,156 @@ bool DiskPrefixCache::load_file(const std::string& path,
     return true;
 }
 
+namespace {
+
+struct ExternalPrefetchResult {
+    bool ok{false};
+    bool consumer_failed{false};
+    bool pg_corrupt{false};
+    uint32_t failed_page{0};
+    std::string why;
+};
+
+// Parallel read-ahead with an ordered ring of reusable page buffers (bounded RAM: slots * page_bytes).
+// Worker threads overlap NTFS open/read/hash-verify latency across pages; the consumer is called strictly
+// in page order 0..N-1 on the caller thread (CUDA stream ownership and pointer tables stay single-threaded).
+// All worker threads are joined on EVERY exit path before local buffers go out of scope.
+template <typename ConsumerFnT>
+ExternalPrefetchResult stream_external_pages_prefetch(const std::string& pdir,
+                                                      uint64_t page_bytes,
+                                                      const std::vector<uint64_t>& ext_hashes,
+                                                      uint32_t worker_count,
+                                                      const ConsumerFnT& consumer_fn, std::string& err) {
+    ExternalPrefetchResult res{};
+    const uint32_t total = static_cast<uint32_t>(ext_hashes.size());
+    if (total == 0u || page_bytes == 0) {
+        res.ok = true;
+        return res;
+    }
+    const uint32_t workers = std::clamp<uint32_t>(worker_count, 1u, 8u);
+    const uint32_t ring_n = std::min<uint32_t>(total, std::max<uint32_t>(workers * 2u, 4u));
+
+    struct Slot {
+        std::vector<uint8_t> buf;
+        uint32_t page_idx{UINT32_MAX};
+        bool in_use{false};
+        bool ready{false};
+        bool ok{true};
+        bool corrupt{false};
+        std::string why;
+    };
+    std::vector<Slot> slots(ring_n);
+    for (auto& s : slots) s.buf.resize(static_cast<size_t>(page_bytes));
+
+    std::mutex mu;
+    std::condition_variable cv_free, cv_ready;
+    uint32_t next_issue = 0u;
+    bool stop = false;
+
+    auto worker_fn = [&]() {
+        while (true) {
+            uint32_t p = 0u;
+            size_t si = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_free.wait(lk, [&]() { return stop || next_issue >= total || !slots[next_issue % ring_n].in_use; });
+                if (stop || next_issue >= total) return;
+                p = next_issue++;
+                si = p % ring_n;
+                slots[si].in_use = true;
+                slots[si].ready = false;
+                slots[si].page_idx = p;
+            }
+            const std::string pg_path = format_kvpg_path(pdir, ext_hashes[p], page_bytes);
+            std::string why;
+            bool corrupt = false;
+            const bool ok = read_and_verify_kvpg_file(pg_path, slots[si].buf.data(), page_bytes,
+                                                      ext_hashes[p], why, corrupt);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                slots[si].ok = ok;
+                slots[si].corrupt = corrupt;
+                slots[si].why = std::move(why);
+                slots[si].ready = true;
+            }
+            cv_ready.notify_all();
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    try {
+        for (uint32_t w = 0u; w < workers; ++w) threads.emplace_back(worker_fn);
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_free.notify_all();
+        for (auto& t : threads) if (t.joinable()) t.join();
+        throw;
+    }
+
+    struct JoinGuard {
+        std::vector<std::thread>& th;
+        std::mutex& mtx;
+        std::condition_variable& cvf;
+        bool& stop_flag;
+        ~JoinGuard() {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                stop_flag = true;
+            }
+            cvf.notify_all();
+            for (auto& t : th) if (t.joinable()) t.join();
+        }
+    } join_guard{threads, mu, cv_free, stop};
+
+    for (uint32_t p = 0u; p < total; ++p) {
+        Slot* s = &slots[p % ring_n];
+        std::string fail_why;
+        bool fail_corrupt = false;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_ready.wait(lk, [&]() { return s->ready || stop; });
+            if (!s->ready || !s->ok) {
+                fail_corrupt = s->corrupt;
+                fail_why = s->why;
+                s->in_use = false;
+                stop = true;
+                lk.unlock();
+                cv_free.notify_all();
+                res.ok = false;
+                res.pg_corrupt = fail_corrupt;
+                res.failed_page = p;
+                res.why = std::move(fail_why);
+                return res;
+            }
+        }
+        if (consumer_fn && !consumer_fn(p, s->buf.data(), page_bytes, err)) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                s->in_use = false;
+                stop = true;
+            }
+            cv_free.notify_all();
+            res.ok = false;
+            res.consumer_failed = true;
+            res.failed_page = p;
+            return res;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            s->in_use = false;
+        }
+        cv_free.notify_all();
+    }
+    res.ok = true;
+    return res;
+}
+
+}  // namespace
+
 bool DiskPrefixCache::load_file_streaming(const std::string& path,
                                           const PreparePagesFn& prepare_fn,
                                           const PageConsumerFn& consumer_fn,
@@ -2582,20 +2735,20 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
         return false;
     }
 
-    for (uint32_t p = 0; p < h.external_kv_pages; ++p) {
-        const std::string pg_path = format_kvpg_path(pdir, ext_hashes[p], h.kv_page_bytes);
-        std::string pwhy;
-        bool pg_corrupt = false;
-        if (!read_and_verify_kvpg_file(pg_path, page_buf.data(), h.kv_page_bytes, ext_hashes[p], pwhy, pg_corrupt)) {
+    {
+        const auto pfr = stream_external_pages_prefetch(pdir, h.kv_page_bytes, ext_hashes, 4u, consumer_fn, err);
+        if (!pfr.ok) {
             close_fd();
-            if (delete_if_corrupt && pg_corrupt) {
-                std::error_code rec;
-                std::filesystem::remove(pg_path, rec);
+            if (pfr.consumer_failed) return false;
+            if (pfr.pg_corrupt) {
+                if (delete_if_corrupt) {
+                    std::error_code rec;
+                    std::filesystem::remove(format_kvpg_path(pdir, ext_hashes[pfr.failed_page], h.kv_page_bytes), rec);
+                }
+                return fail_corrupt(pfr.why);
             }
-            return fail_corrupt(pwhy);
-        }
-        if (consumer_fn && !consumer_fn(p, page_buf.data(), h.kv_page_bytes, err)) {
-            close_fd();
+            // Transient open/stat/read failure or internal error: fail this restore, NEVER delete the manifest.
+            err = pfr.why.empty() ? "external page prefetch read failed" : pfr.why;
             return false;
         }
     }
@@ -2727,20 +2880,20 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
         return false;
     }
 
-    for (uint32_t p = 0; p < h.external_kv_pages; ++p) {
-        const std::string pg_path = format_kvpg_path(pdir, ext_hashes[p], h.kv_page_bytes);
-        std::string pwhy;
-        bool pg_corrupt = false;
-        if (!read_and_verify_kvpg_file(pg_path, page_buf.data(), h.kv_page_bytes, ext_hashes[p], pwhy, pg_corrupt)) {
+    {
+        const auto pfr = stream_external_pages_prefetch(pdir, h.kv_page_bytes, ext_hashes, 4u, consumer_fn, err);
+        if (!pfr.ok) {
             ifs.close();
-            if (delete_if_corrupt && pg_corrupt) {
-                std::error_code rec;
-                std::filesystem::remove(pg_path, rec);
+            if (pfr.consumer_failed) return false;
+            if (pfr.pg_corrupt) {
+                if (delete_if_corrupt) {
+                    std::error_code rec;
+                    std::filesystem::remove(format_kvpg_path(pdir, ext_hashes[pfr.failed_page], h.kv_page_bytes), rec);
+                }
+                return fail_corrupt(pfr.why);
             }
-            return fail_corrupt(pwhy);
-        }
-        if (consumer_fn && !consumer_fn(p, page_buf.data(), h.kv_page_bytes, err)) {
-            ifs.close();
+            // Transient open/stat/read failure or internal error: fail this restore, NEVER delete the manifest.
+            err = pfr.why.empty() ? "external page prefetch read failed" : pfr.why;
             return false;
         }
     }
