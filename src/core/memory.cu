@@ -1306,13 +1306,22 @@ bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err, 
     return check_cuda(status, "cudaHostAlloc(small)", err);
 }
 
-bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, std::string& err) {
+bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, std::string& err, bool* out_oom) {
     out_host = nullptr;
     out_dev = nullptr;
-    if (!check_cuda(cudaHostAlloc(&out_host, bytes, cudaHostAllocMapped), "cudaHostAlloc(mapped)", err)) return false;
+    if (out_oom) *out_oom = false;
+    const auto status = cudaHostAlloc(&out_host, bytes, cudaHostAllocMapped);
+    const bool oom = status == cudaErrorMemoryAllocation;
+    if (out_oom) *out_oom = oom;
+    if (oom) (void) cudaGetLastError();
+    if (!check_cuda(status, "cudaHostAlloc(mapped)", err)) {
+        out_host = nullptr;
+        return false;
+    }
     if (!check_cuda(cudaHostGetDevicePointer(&out_dev, out_host, 0), "cudaHostGetDevicePointer", err)) {
         cudaFreeHost(out_host);
         out_host = nullptr;
+        out_dev = nullptr;
         return false;
     }
     return true;
