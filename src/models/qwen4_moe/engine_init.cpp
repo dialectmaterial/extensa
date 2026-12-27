@@ -57,6 +57,24 @@ void w5_fusions_init() {
     (void) w5_fusion_switches();
 }
 
+uint64_t Qwen4Engine::host_pin_pressure_relief(uint64_t want_free_bytes, void* ctx) {
+    auto* self = static_cast<Qwen4Engine*>(ctx);
+    if (self == nullptr || self->w_ == nullptr) return 0;
+    auto& arena = self->w_->pinned_experts;
+    if (arena.host_base() == nullptr || arena.is_file_backed() || arena.pinned_bytes() == 0) return 0;
+    const uint64_t min_keep = std::max<uint64_t>(3ull << 30, arena.capacity() / 6ull);
+    if (arena.pinned_bytes() <= min_keep) return 0;
+    (void) cudaDeviceSynchronize();
+    const uint64_t freed = arena.release_trailing_pinned_slabs(want_free_bytes, min_keep);
+    if (freed > 0) {
+        std::fprintf(stderr,
+                     "[extensa] adaptive pin pressure relief: unpinned %llu MiB expert tail, expert pin now %.2f GiB\n",
+                     static_cast<unsigned long long>(freed >> 20),
+                     static_cast<double>(arena.pinned_bytes()) / (1024.0 * 1024.0 * 1024.0));
+    }
+    return freed;
+}
+
 bool unified_spec_graph_enabled() {
     static const bool enabled = read_w5_env("EXTENSA_UNIFIED_SPEC_GRAPH");
     return enabled;
@@ -265,6 +283,7 @@ void Qwen4Engine::release_mega_host() {
 }
 
 void Qwen4Engine::release() {
+    set_host_pin_pressure_callback(nullptr, nullptr);
     if (commit_stream_) {
         std::string ignore_err;
         (void) cuda_stream_sync(commit_stream_, ignore_err);
@@ -847,6 +866,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         if (const char* env_ns = std::getenv("EXTENSA_KV_NVME_SPILL")) {
             if (env_ns[0] == '0' && env_ns[1] == '\0') nvme_spill_enabled_ = false;
         }
+        expert_pin_initial_cap_bytes_ = (w_->pinned_experts.host_base() != nullptr)
+                                            ? w_->pinned_experts.pinned_bytes()
+                                            : 0ull;
+        set_host_pin_pressure_callback(&Qwen4Engine::host_pin_pressure_relief, this);
         host_kv_page_cap_ = UINT32_MAX;  // auto: spill only when MemAvailable < 4 GiB headroom
         if (const char* env_hc = std::getenv("EXTENSA_KV_HOST_CAP_PAGES"); env_hc && env_hc[0] != '\0') {
             const int v = std::atoi(env_hc);
@@ -2018,6 +2041,52 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
         ~PtrSyncGuard() { fn(); }
     } ptr_sync_guard{sync_ptrs_best_effort};
 
+    // Adaptive lock-page budget (Windows WDDM): cudaHostAlloc and cudaHostRegister share a
+    // ~total_RAM/2 lock-page quota, so an expert arena pinned to ~14.5 GiB leaves too little room
+    // for long-context KV host pages (causing cudaHostAlloc OOM -> HTTP 500 on 150K-400K prefills).
+    // Size expert pin retention and host KV page budget jointly for THIS prefill's size.
+    uint32_t adaptive_host_kv_cap = UINT32_MAX;
+#if defined(_WIN32)
+    if (host_kv_page_cap_ == UINT32_MAX && nvme_spill_enabled_ && w_ != nullptr &&
+        !w_->pinned_experts.is_file_backed() && w_->pinned_experts.pinned_bytes() > 0) {
+        auto& arena = w_->pinned_experts;
+        if (expert_pin_initial_cap_bytes_ == 0) expert_pin_initial_cap_bytes_ = arena.pinned_bytes();
+        const HostMemInfo hmem = query_host_mem_info();
+        const uint64_t wddm_ceiling = compute_wddm_pin_ceiling(hmem.total_bytes);
+        const uint64_t pin_floor =
+            std::max<uint64_t>(5ull << 30, (expert_pin_initial_cap_bytes_ * 40ull) / 100ull);
+        const AdaptivePinBudget plan = compute_adaptive_pin_budget(
+            needed_tokens, KV::kPageTokens, page_bytes, vram_kv_page_cap_, host_kv_pages_,
+            arena.pinned_bytes(), expert_pin_initial_cap_bytes_, pin_floor, wddm_ceiling,
+            hmem.available_bytes);
+        adaptive_host_kv_cap = plan.max_host_kv_pages;
+        if (arena.pinned_bytes() > plan.target_expert_pin_bytes + (192ull << 20)) {
+            const uint64_t before = arena.pinned_bytes();
+            const uint64_t released =
+                arena.release_trailing_pinned_slabs(before - plan.target_expert_pin_bytes, pin_floor);
+            if (released > 0) {
+                std::fprintf(stderr,
+                             "[extensa] adaptive lock budget for %u tokens: released %llu MiB expert pin "
+                             "(host KV cap %u pages, expert pin %.2f -> %.2f GiB)\n",
+                             needed_tokens, static_cast<unsigned long long>(released >> 20),
+                             adaptive_host_kv_cap, static_cast<double>(before) / (1024.0 * 1024.0 * 1024.0),
+                             static_cast<double>(arena.pinned_bytes()) / (1024.0 * 1024.0 * 1024.0));
+            }
+        } else if (arena.pinned_bytes() + (1536ull << 20) < plan.target_expert_pin_bytes) {
+            const uint64_t before = arena.pinned_bytes();
+            const uint64_t restored = arena.restore_trailing_pinned_slabs(plan.target_expert_pin_bytes);
+            if (restored > 0) {
+                std::fprintf(stderr,
+                             "[extensa] adaptive lock budget for %u tokens: restored %llu MiB expert pin "
+                             "(expert pin %.2f -> %.2f GiB)\n",
+                             needed_tokens, static_cast<unsigned long long>(restored >> 20),
+                             static_cast<double>(before) / (1024.0 * 1024.0 * 1024.0),
+                             static_cast<double>(arena.pinned_bytes()) / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+    }
+#endif
+
     while (allocated_kv_pages_ < needed_pages) {
         const uint32_t p = allocated_kv_pages_;
         if (cache_base != nullptr && vram_kv_pages_ < vram_kv_page_cap_ &&
@@ -2062,9 +2131,13 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
                 (host_kv_page_cap_ == UINT32_MAX && nvme_spill_enabled_ && free_host_kv_pool_.empty())
                     ? query_host_mem_available()
                     : 0ull;
-            const bool want_nvme_spill = should_spill_kv_page_to_nvme(
+            bool want_nvme_spill = should_spill_kv_page_to_nvme(
                 host_kv_pages_, host_kv_page_cap_, mem_avail, page_bytes,
                 nvme_spill_enabled_, kNvmeKvSpillMinFreeRamBytes);
+            if (!want_nvme_spill && adaptive_host_kv_cap != UINT32_MAX &&
+                host_kv_pages_ >= adaptive_host_kv_cap) {
+                want_nvme_spill = true;
+            }
 
             void* host_p = nullptr;
             uint8_t* host_dev_p = nullptr;

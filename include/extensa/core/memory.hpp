@@ -142,6 +142,12 @@ enum class MapAdvice : uint8_t {
 // WDDM shared memory is typically capped at half of physical RAM.
 uint64_t compute_wddm_pin_ceiling(uint64_t total_ram_bytes, uint64_t reserve_bytes = 512ull << 20);
 
+// Optional pressure-relief hook invoked when a pinned allocation fails with
+// cudaErrorMemoryAllocation (e.g. Windows WDDM lock-page quota exhausted). The hook releases
+// host-pinned expert slabs and returns how many bytes it freed (0 = cannot free more).
+using HostPinPressureCallback = uint64_t (*)(uint64_t want_free_bytes, void* ctx);
+void set_host_pin_pressure_callback(HostPinPressureCallback cb, void* ctx);
+
 // Planning result for zero-cliff partial 2 MiB THP pinning.
 struct PartialPinPlan {
     uint64_t total_bytes{0};
@@ -209,6 +215,13 @@ public:
     // (enable=false) across the host arena to cut 4 KB TLB misses on multi-GB CPU MoE expert arenas.
     bool apply_cpu_thp(bool enable) const;
     void release();
+    // Dynamically release trailing contiguous registration slabs (keeping [0, pinned_bytes_)
+    // contiguous) to return OS lock-page quota. Data remains valid in pageable RAM.
+    // Never releases below min_keep_pinned_bytes. Returns bytes actually unpinned.
+    uint64_t release_trailing_pinned_slabs(uint64_t want_release_bytes, uint64_t min_keep_pinned_bytes);
+    // Re-pin trailing slabs from pinned_bytes_ up to target_pin_bytes (THP slab-managed arenas only).
+    // Stops cleanly at the first cudaHostRegister failure (e.g. lock-page quota reached).
+    uint64_t restore_trailing_pinned_slabs(uint64_t target_pin_bytes);
 
     uint8_t* host_base() const { return host_base_; }
     uint8_t* dev_base() const { return dev_base_; }

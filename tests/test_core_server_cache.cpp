@@ -2147,6 +2147,37 @@ void test_phase11_auto_config() {
             EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(3u, 4u, 20ull << 30, kQ4Page, true));
             EXTENSA_ASSERT(should_spill_kv_page_to_nvme(4u, 4u, 20ull << 30, kQ4Page, true));
             EXTENSA_ASSERT(should_spill_kv_page_to_nvme(0u, 0u, 20ull << 30, kQ4Page, true));
+            {
+                // Larger prefills (150K < 200K < 400K) must request progressively more lock room for KV
+                // and retain correspondingly less expert pin on a 32 GiB WDDM host.
+                constexpr uint64_t kPageBytes = KV::kI8Fp8PageBytes;
+                const uint64_t kWddmCeiling = (32ull << 30) / 2ull - (512ull << 20);
+                const uint64_t kCurPin = 14500ull << 20;
+                const uint64_t kPinFloor = 5ull << 30;
+                const uint64_t kAvail = 11ull << 30;
+                const auto b150 = compute_adaptive_pin_budget(
+                    150000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
+                const auto b200 = compute_adaptive_pin_budget(
+                    200000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
+                const auto b400 = compute_adaptive_pin_budget(
+                    400000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
+                EXTENSA_ASSERT(b150.max_host_kv_pages < b200.max_host_kv_pages);
+                EXTENSA_ASSERT(b200.max_host_kv_pages < b400.max_host_kv_pages);
+                EXTENSA_ASSERT(b150.target_expert_pin_bytes > b200.target_expert_pin_bytes);
+                EXTENSA_ASSERT(b200.target_expert_pin_bytes > b400.target_expert_pin_bytes);
+                EXTENSA_ASSERT(b400.target_expert_pin_bytes >= kPinFloor);
+                EXTENSA_ASSERT(b400.max_host_kv_pages == 313u);  // all 400K overflow pages fit lock budget
+                const auto bTight = compute_adaptive_pin_budget(
+                    400000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, 4ull << 30);
+                EXTENSA_ASSERT(bTight.max_host_kv_pages < 120u);
+                // Already-pinned host KV pages must not be double-charged in RAM or lock quota:
+                // mid-prefill calls keep at least current_host_kv_pages in the budget and demand
+                // no extra expert-pin release once the target is already reached.
+                const auto bMid = compute_adaptive_pin_budget(
+                    400000u, 1024u, kPageBytes, 78u, bTight.max_host_kv_pages, bTight.target_expert_pin_bytes,
+                    bTight.target_expert_pin_bytes, kPinFloor, kWddmCeiling, 4ull << 30);
+                EXTENSA_ASSERT(bMid.max_host_kv_pages >= bTight.max_host_kv_pages);
+            }
 
             // 2b. Zero static VRAM slot delta: 128K vs 512K vs 1M (exact same runtime_vram_bytes & active_expert_slots!)
             Qwen4Weights synth_w;

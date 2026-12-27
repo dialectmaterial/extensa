@@ -12,6 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -29,6 +32,8 @@ namespace extensa {
 
 namespace {
 std::atomic<int> g_fatal_cuda_err{0};
+std::atomic<HostPinPressureCallback> g_host_pin_pressure_cb{nullptr};
+std::atomic<void*> g_host_pin_pressure_ctx{nullptr};
 
 bool is_fatal_cuda_error(cudaError_t st) {
     switch (st) {
@@ -1210,6 +1215,73 @@ void PinnedArena::release() {
     file_backed_ = false;
 }
 
+uint64_t PinnedArena::release_trailing_pinned_slabs(uint64_t want_release_bytes,
+                                                    uint64_t min_keep_pinned_bytes) {
+    if (host_base_ == nullptr || file_backed_ || registered_slabs_.empty() || want_release_bytes == 0) {
+        return 0;
+    }
+    uint64_t released = 0;
+    bool synced = false;
+    while (released < want_release_bytes && !registered_slabs_.empty()) {
+        const auto s = registered_slabs_.back();
+        // Only release a contiguous suffix so [0, pinned_bytes_) stays a contiguous pinned prefix.
+        if (s.offset + s.bytes != pinned_bytes_) break;
+        if (s.offset < min_keep_pinned_bytes) break;
+        if (!synced) {
+            (void) cudaStreamSynchronize(nullptr);
+            synced = true;
+        }
+        (void) cudaHostUnregister(host_base_ + s.offset);
+        registered_slabs_.pop_back();
+        pinned_bytes_ = s.offset;
+        released += s.bytes;
+    }
+    if (released > 0) {
+        slab_bytes_ = 0;  // use generic slab-boundary scan in copy_h2d/copy_h2d_async
+        dev_base_ = nullptr;
+        pinned_ = (pinned_bytes_ >= capacity_ && pinned_bytes_ > 0);
+        if (registered_slabs_.empty()) {
+            // All slabs unpinned: host_base_ came from compat::aligned_alloc_bytes, not cudaHostAlloc.
+            registered_ = false;
+        }
+    }
+    return released;
+}
+
+uint64_t PinnedArena::restore_trailing_pinned_slabs(uint64_t target_pin_bytes) {
+    if (host_base_ == nullptr || file_backed_ || pinned_ || !registered_ || registered_slabs_.empty()) {
+        return 0;
+    }
+    constexpr uint64_t kThp = 2ull << 20;
+    const uint64_t target = std::min(target_pin_bytes, capacity_) & ~(kThp - 1ull);
+    if (target <= pinned_bytes_) return 0;
+    const auto last = registered_slabs_.back();
+    if (last.offset + last.bytes != pinned_bytes_) return 0;
+
+    (void) cudaStreamSynchronize(nullptr);
+    uint64_t restored = 0;
+    uint64_t off = pinned_bytes_;
+    while (off < target) {
+        uint64_t len = std::min<uint64_t>(512ull << 20, target - off) & ~(kThp - 1ull);
+        if (len < kThp) break;
+        if (cudaHostRegister(host_base_ + off, len, cudaHostRegisterDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            break;
+        }
+        registered_slabs_.push_back(RegisteredSlab{off, len});
+        off += len;
+        pinned_bytes_ = off;
+        restored += len;
+    }
+    if (restored > 0) {
+        slab_bytes_ = 0;
+        dev_base_ = nullptr;
+        registered_ = true;
+        pinned_ = (pinned_bytes_ >= capacity_);
+    }
+    return restored;
+}
+
 bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::string& err) {
     if (!check_cuda(cudaMemcpy(dst_dev, src_host, bytes, cudaMemcpyHostToDevice), "cudaMemcpy(H2D)", err)) {
         return false;
@@ -1296,9 +1368,25 @@ bool cuda_stream_sync(void* stream, std::string& err) {
     return check_cuda(cudaStreamSynchronize(s), "cudaStreamSynchronize", err);
 }
 
+void set_host_pin_pressure_callback(HostPinPressureCallback cb, void* ctx) {
+    g_host_pin_pressure_ctx.store(ctx, std::memory_order_release);
+    g_host_pin_pressure_cb.store(cb, std::memory_order_release);
+}
+
 bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err, bool* out_oom) {
     void* ptr = nullptr;
-    const auto status = cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault);
+    cudaError_t status = cudaSuccess;
+    for (int attempt = 0; ; ++attempt) {
+        ptr = nullptr;
+        status = cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault);
+        if (status == cudaSuccess) break;
+        if (status != cudaErrorMemoryAllocation) break;
+        (void) cudaGetLastError();
+        const HostPinPressureCallback cb = g_host_pin_pressure_cb.load(std::memory_order_acquire);
+        void* ctx = g_host_pin_pressure_ctx.load(std::memory_order_acquire);
+        if (cb == nullptr || attempt >= 8) break;
+        if (cb(bytes + (128ull << 20), ctx) == 0) break;
+    }
     out_host = status == cudaSuccess ? ptr : nullptr;
     const bool oom = status == cudaErrorMemoryAllocation;
     if (out_oom) *out_oom = oom;
@@ -1309,10 +1397,28 @@ bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err, 
 bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, std::string& err) {
     out_host = nullptr;
     out_dev = nullptr;
-    if (!check_cuda(cudaHostAlloc(&out_host, bytes, cudaHostAllocMapped), "cudaHostAlloc(mapped)", err)) return false;
+    cudaError_t hs = cudaSuccess;
+    for (int attempt = 0; ; ++attempt) {
+        out_host = nullptr;
+        hs = cudaHostAlloc(&out_host, bytes, cudaHostAllocMapped);
+        if (hs == cudaSuccess && out_host != nullptr) break;
+        out_host = nullptr;
+        if (hs != cudaErrorMemoryAllocation) break;
+        (void) cudaGetLastError();
+        const HostPinPressureCallback cb = g_host_pin_pressure_cb.load(std::memory_order_acquire);
+        void* ctx = g_host_pin_pressure_ctx.load(std::memory_order_acquire);
+        if (cb == nullptr || attempt >= 16) break;
+        if (cb(bytes + (256ull << 20), ctx) == 0) break;
+    }
+    if (hs != cudaSuccess || out_host == nullptr) {
+        if (hs != cudaSuccess) (void) cudaGetLastError();
+        err = std::string("cudaHostAlloc(mapped) failed: ") + cudaGetErrorString(hs);
+        return false;
+    }
     if (!check_cuda(cudaHostGetDevicePointer(&out_dev, out_host, 0), "cudaHostGetDevicePointer", err)) {
         cudaFreeHost(out_host);
         out_host = nullptr;
+        out_dev = nullptr;
         return false;
     }
     return true;
