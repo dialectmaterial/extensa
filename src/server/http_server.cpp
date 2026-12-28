@@ -3977,6 +3977,8 @@ int run_openai_server(const ServerHooks& hooks,
                     if (cfg.sse_keepalive_ms) wake_keepalive.emplace(cfd.fd, cfg.sse_keepalive_ms);
                 }
             }
+            // Report not-sleeping while the (slow) cold load runs.
+            sleeping_flag.store(false, std::memory_order_release);
             std::string wake_err;
             ServeEngine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
             const bool connected = !wake_keepalive || wake_keepalive->finish();

@@ -37,6 +37,9 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <vector>
 #ifndef _WIN32
 #include <dlfcn.h>
@@ -1421,6 +1424,10 @@ int cmd_serve_qwen4(const std::string& model_dir,
             return false;
         }
         teardown_pending = false;
+#if defined(__GLIBC__)
+        // Return freed weight/kv arenas to the OS so standby really frees RAM.
+        malloc_trim(0);
+#endif
         std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); host experts %s.\n",
                      sleeping.present() ? "retained" : "released");
         return true;
