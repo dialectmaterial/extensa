@@ -83,7 +83,7 @@ Or from a source build (`./build/extensa`):
   --ctx 131072 --idle-sleep 300
 ```
 
-Listens on `http://127.0.0.1:8087` (`qwen4-35b-a3b`), auto-selects `--kv-mode int4` on `<= 10 GiB` GPUs at `--ctx >= 32768` (else `int8`), and releases `100%` of VRAM after 300 s idle (host expert RAM stays cached by default for fast wake; set `EXTENSA_FAST_LOAD=0` to release host RAM too).
+Listens on `http://127.0.0.1:8087` (`qwen4-35b-a3b`), auto-selects `--kv-mode int4` on `<= 10 GiB` GPUs at `--ctx >= 32768` (else `int8`), and releases `100%` of VRAM after 300 s idle (host expert RAM stays cached by default for fast wake; set `EXTENSA_SLEEP_RETAIN_RAM=0` to release host RAM while keeping the fast loader, or `EXTENSA_FAST_LOAD=0` to disable both).
 
 v1.0.0 serves one inference request at a time. Concurrent requests queue until the active request finishes.
 
@@ -172,7 +172,7 @@ Determinism applies specifically to `dump-logits` all-VRAM batched prefill. Hybr
 | `--host` / `--port` / `--model-name` | `127.0.0.1` / `8087` / `qwen4-35b-a3b` | Server bind address, port, and advertised `/v1/models` ID (`serve`) |
 | `--api-key-file <PATH>` / `--cors-origin <ORIGIN>` | none / off | Constant-time Bearer / `x-api-key` auth on `/v1/*` and `/metrics`; opt-in CORS |
 | `--lazy-start` | off | Listen immediately and load on the first inference request |
-| `--idle-sleep <SEC>` | `0` (off) | Release `100%` of VRAM after `SEC` idle seconds (retains host expert RAM by default for fast wake; `EXTENSA_FAST_LOAD=0` frees host RAM too); auto-wake on request |
+| `--idle-sleep <SEC>` | `0` (off) | Release `100%` of VRAM after `SEC` idle seconds (retains host expert RAM by default for fast wake; `EXTENSA_SLEEP_RETAIN_RAM=0` frees host RAM while keeping the fast loader; `EXTENSA_FAST_LOAD=0` disables fast load too); auto-wake on request |
 | `--sse-keepalive-ms <N>` | `15000` | SSE `: keepalive` comment period during cold load and streaming prefill (`0` disables, `serve`) |
 | `--prefix-cache-disk-mib <N>` / `--prefix-cache-dir <PATH>` | auto (`2048` in `serve` if `>= 16 GiB` free) | Lazy page-deduped NVMe Radix Prefix Cache (`0` to disable; `$XDG_CACHE_HOME/extensa/prefix-cache`) |
 | `--expert-store ram\|mmap` / `--expert-store-path <PATH>` | `ram` | Linux-only `mmap` fallback for 16 GB RAM hosts (`MADV_WILLNEED` prefetched) |

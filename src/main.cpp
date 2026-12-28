@@ -346,6 +346,13 @@ bool fast_load_env_enabled() {
     return true;
 }
 
+bool sleep_retain_env_enabled() {
+    if (const char* env = std::getenv("EXTENSA_SLEEP_RETAIN_RAM")) {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
 struct AsyncGpuWake {
     std::atomic<bool> done{false};
     bool ok{false};
@@ -1206,7 +1213,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
     const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
     SleepingWeights sleeping;
     uint64_t model_fp = 0;
-    const bool retain_ram = idle_sleep_sec && use_fast_load && expert_store.mode != ExpertStoreMode::Mmap;
+    const bool retain_ram = idle_sleep_sec && use_fast_load && sleep_retain_env_enabled() &&
+                            expert_store.mode != ExpertStoreMode::Mmap;
 
     bool eff_q4_kv = q4_kv;
     bool kv_auto_resolved = kv_mode_explicit;
