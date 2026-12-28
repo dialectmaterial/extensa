@@ -64,3 +64,37 @@ jobs:
         run: |
           set PATH=%VCPKG_INSTALLATION_ROOT%\installed\${{ matrix.triplet }}\bin;%PATH%
           build\extensa-test.exe --cpu-only
+
+  # Standalone Vulkan 1.3 backend: dynamic loader + embedded SPIR-V (no CUDA, no Vulkan SDK).
+  build-windows-vulkan:
+    runs-on: windows-2022
+    steps:
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Setup MSVC x64 developer environment
+        # ilammy/msvc-dev-cmd v1.13.0
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+
+      - name: Install Ninja & PCRE2 (vcpkg x64-windows)
+        shell: cmd
+        run: |
+          choco install -y ninja
+          vcpkg install pcre2:x64-windows
+
+      - name: Configure Ninja build (MSVC standalone Vulkan)
+        shell: cmd
+        run: |
+          python configure.py --vulkan --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\x64-windows"
+
+      - name: Build extensa.exe and extensa-vulkan-test.exe
+        shell: cmd
+        run: |
+          ninja
+          dir build\extensa.exe build\extensa-vulkan-test.exe
+          set PATH=%VCPKG_INSTALLATION_ROOT%\installed\x64-windows\bin;%PATH%
+          build\extensa.exe --help >nul

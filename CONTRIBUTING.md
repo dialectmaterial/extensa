@@ -42,7 +42,7 @@ On Linux, add `--launcher=ccache` to `configure.py` to cache C++ and CUDA compil
 
 ## GPU and kernel PRs need receipts
 
-CI has no GPU runner: Linux CI compiles `sm_89` (CUDA 12.8) and `sm_120a` (CUDA 13.1, plus `--enable-vk-igpu`) and runs CPU-only tests (including ASan/UBSan); Windows CI compiles `sm_89` and `sm_61` across 3 MSVC configs (`sm_75`, `sm_86`, `sm_121a`, and `--enable-npu-vision` do not have CI coverage yet). CI cannot check GPU numerics or speed. A PR that touches a CUDA kernel, a CPU expert kernel, weight packing, KV or cache formats, or anything else on the inference path must include, in the PR description:
+CI has no GPU runner: Linux CI compiles `sm_89` (CUDA 12.8) and `sm_120a` (CUDA 13.1, plus `--enable-vk-igpu` and standalone `--vulkan` with shader validation) and runs CPU-only tests (including ASan/UBSan); Windows CI compiles `sm_89` and `sm_61` across 3 CUDA MSVC configs plus standalone `--vulkan` (`sm_75`, `sm_86`, `sm_121a`, and `--enable-npu-vision` do not have CI coverage yet). CI cannot check GPU numerics or speed. A PR that touches a CUDA kernel, a CPU expert kernel, weight packing, KV or cache formats, or anything else on the inference path must include, in the PR description:
 
 1. **Fidelity:** `tools/eval_kld.py` output comparing `dump-logits` from the change against a BF16 weights + INT8 KV gold run on the same prompt IDs. Report mean KLD (must be `<= 0.025`), `p95` and `max`, plus the GPU, model and prompt set.
 2. **Speed:** `tools/bench_ab.py` paired A/B/B/A output, old binary as A and the new one as B, on the same machine, with the GPU and settings stated. A change that claims a speedup also needs the A/A noise floor (`--aa`) so the gain can be told apart from noise.
@@ -58,7 +58,7 @@ Changes must build and behave on all of these:
 - Linux with GCC, including an `--asan --ubsan` build, on CUDA 12.8 and 13.1.
 - Windows with MSVC.
 
-The experimental backends (`--enable-npu-vision`, `--enable-vk-igpu`) are off by default. Changes to them must not affect the default build.
+The experimental backends (`--vulkan`, `--vulkan-test-only`, `--enable-npu-vision`, `--enable-vk-igpu`) are off by default. Changes to them must not affect the default build.
 
 ## Style
 

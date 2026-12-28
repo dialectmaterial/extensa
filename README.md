@@ -126,7 +126,7 @@ Determinism applies specifically to `dump-logits` all-VRAM batched prefill. Hybr
 
 - **Reproducible tools:** Run [`tools/bench_suite.py`](tools/bench_suite.py) (`--frozen-profile` for isolated runs) for end-to-end chat + 10.4K timings, [`tools/bench_ab.py`](tools/bench_ab.py) for interleaved `A/B/B/A` comparisons (supports `--dflash-a/-b` and `--extra-args-a/-b`), [`tools/eval_kld.py`](tools/eval_kld.py) (emits mean, `p95`, and `max`) against a raw BF16 dense gold reference (`EXTENSA_DENSE_BF16=1`), and [`tools/lora_eval_gate.py`](tools/lora_eval_gate.py) for LoRA release gating.
 - **Prefill checks** in `./build/extensa-test` compare batched INT8 attention against FP64 and decode outputs and check fused hyper-connection (HC) kernels on supported GPUs. The [KLD release gate](docs/STABILITY.md#numerical-fidelity-gate) covers token-by-token decode.
-- **Single-machine disclosure:** CI compiles Linux CUDA 12.8 `sm_89` and CUDA 13.1 `sm_120a` (plus the experimental Vulkan iGPU path), and runs CPU/loopback tests on Linux (including ASan/UBSan) and Windows (3 MSVC configs). There is no GPU CI runner yet — all GPU figures come from one laptop.
+- **Single-machine disclosure:** CI compiles Linux CUDA 12.8 `sm_89` and CUDA 13.1 `sm_120a` (plus the experimental Vulkan iGPU and standalone `--vulkan` targets), and runs CPU/loopback tests on Linux (including ASan/UBSan) and Windows (3 CUDA MSVC configs plus standalone `--vulkan`). There is no GPU CI runner yet — all GPU figures come from one laptop.
 
 ## How It Works
 
@@ -197,6 +197,13 @@ Qwen4 automatically uses buffered PLE reads with RAM-backed experts when the hos
 
 - Runtime tuning: `EXTENSA_CPU_THREADS`, `EXTENSA_DENSE_BF16=1` (gold KLD reference), `EXTENSA_VRAM_HEADROOM_MIB`, `EXTENSA_MAX_VRAM_SLOTS`, `EXTENSA_KV_NVME_SPILL`, `EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager`, `EXTENSA_IOURING_WORKERS`.
 - **Experimental backends (OFF by default, opt-in at configure time, no CI hardware coverage):**
+  - **Standalone Vulkan 1.3 (`configure.py --vulkan`, or `--vulkan-test-only`):** runs `qwen4_moe` without CUDA or a Vulkan SDK (dynamic `libvulkan` / `vulkan-1.dll` loading + embedded SPIR-V) on discrete Vulkan 1.3 GPUs with 32-lane compute subgroups, FP16, INT16/64, buffer device address, and host-visible coherent VRAM — targeting AMD RDNA 2/3 and cross-vendor Vulkan 1.3 cards (8 GB+ VRAM with host-RAM expert caching, DFlash2, vision, `lm_head` LoRA, disk system-prompt cache, `generate`, `serve`, `dump-logits`, `tokenize`, and `check`). Originally contributed by [@ulrikadam](https://github.com/ulrikadam) in [Perlia](https://github.com/ulrikadam/perlia) (Apache-2.0). Linux & Windows CI compile coverage only.
+    ```bash
+    python3 configure.py --vulkan      # on Windows, add --pcre2-dir <prefix>
+    ninja                              # builds ./build/extensa and ./build/extensa-vulkan-test
+    ./build/extensa check              # verify discrete Vulkan 1.3 device suitability
+    ./build/extensa serve <model_dir> --dflash <dflash_dir>
+    ```
   - Intel NPU Vision (`configure.py --enable-npu-vision`, `EXTENSA_NPU_VISION=1`): runs Qwen4 ViT via runtime-loaded `libopenvino_c.so` with `0 MiB` VRAM.
   - Vulkan iGPU MoE (`configure.py --enable-vk-igpu`, `EXTENSA_IGPU=1`): offloads a fraction of CPU MoE misses to an integrated GPU (`subgroupSize=32`); CI compile coverage only.
 
