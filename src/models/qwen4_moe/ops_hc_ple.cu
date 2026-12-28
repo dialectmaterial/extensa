@@ -3221,8 +3221,10 @@ __device__ __forceinline__ void atom_release_sys_add_u32(uint32_t* ptr, uint32_t
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("red.release.sys.global.add.u32 [%0], %1;" :: "l"(ptr), "r"(inc) : "memory");
 #else
+    // Never executed before Volta (device_join_gpu_supported() requires cc >= 7.0). A system-scope
+    // atomic here makes the Windows driver reject the whole module on Pascal (error 801).
     __threadfence_system();
-    atomicAdd_system(ptr, inc);
+    atomicAdd(ptr, inc);
 #endif
 }
 

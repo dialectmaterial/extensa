@@ -9,6 +9,7 @@ Extensa builds and runs **natively on Windows 10/11 (x64)** using MSVC, NVCC, Ni
 - **GPU:** NVIDIA GPU with `>= 8 GB` VRAM (`sm_61` Pascal through `sm_120a`/`sm_121a` Blackwell).
   - **RTX 50 series (`sm_120a`):** CUDA Toolkit **13.0+** (13.1 recommended) and driver **580+**.
   - **RTX 40 and older (`sm_61`–`sm_89`):** CUDA Toolkit **12.8+** and driver **570+** (or matching 12.x driver).
+  - **Pascal (`sm_61`, GTX 10 series):** use CUDA Toolkit **12.x**; CUDA 13 can no longer compile for Pascal. Pass `--cuda-path` to `configure.py` if it picks another toolkit.
 - **CPU & RAM:** x86_64 CPU with `AVX2` + `FMA` + `F16C`. **32 GB RAM** is recommended for 8–16 GB GPUs (`--expert-store mmap` is Linux-only).
 - **Storage:** ~55 GB free on a **local NTFS NVMe SSD** (avoid HDDs, external USB drives, or network mounts — PLE rows stream from disk).
 - **Build tools:**
