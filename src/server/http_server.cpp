@@ -2,6 +2,7 @@
 #include "extensa/core/win_compat.hpp"
 #include "extensa/server/http_server.hpp"
 #include "extensa/server/anthropic_protocol.hpp"
+#include "extensa/server/gemini_protocol.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/stop_filter.hpp"
 #include "extensa/server/tool_calling.hpp"
@@ -13,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -240,7 +242,7 @@ std::string build_security_and_cors_headers(std::string_view cors_origin) {
             if (safe_origin != "*") {
                 out += "Vary: Origin\r\n";
             }
-            out += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+            out += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, x-goog-api-key, x-goog-api-client\r\n"
                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
         }
     }
@@ -332,11 +334,18 @@ struct InferenceSocket {
     socket_t fd;
     bool sse_open{false};
     bool responses{false};
+    bool gemini{false};
     operator socket_t() const { return fd; }
 };
 
 void send_error_response(InferenceSocket client, bool anthropic, int status, const char* status_text,
                          std::string_view type, std::string_view msg, std::string_view cors_origin) {
+    if (client.gemini) {
+        const auto body = format_gemini_error(status, msg);
+        if (!client.sse_open) send_json_response(client.fd, status, status_text, body, cors_origin);
+        else if (send_chunked_frame(client, format_gemini_sse(body))) send_chunked_eof(client);
+        return;
+    }
     if (!client.sse_open) {
         send_error_response(client.fd, anthropic, status, status_text, type, msg, cors_origin);
         return;
@@ -679,6 +688,55 @@ bool is_valid_http_header_name(std::string_view name) {
     return true;
 }
 
+enum class GeminiRoute : uint8_t { Other, Invalid, List, Get, Count, Generate, Stream };
+
+GeminiRoute gemini_route(const HttpRequest& req) {
+    std::string_view path = req.path;
+    constexpr std::string_view prefix = "/v1beta/models";
+    if (path == prefix && req.method == "GET") return GeminiRoute::List;
+    if (!path.starts_with("/v1beta/")) return GeminiRoute::Other;
+    if (!path.starts_with("/v1beta/models/")) return GeminiRoute::Invalid;
+    path.remove_prefix(prefix.size() + 1);
+    const auto colon = path.find(':');
+    const auto model = path.substr(0, colon);
+    if (model.empty() || model.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != path.npos)
+        return GeminiRoute::Invalid;
+    if (colon == path.npos) return req.method == "GET" ? GeminiRoute::Get : GeminiRoute::Invalid;
+    if (req.method != "POST") return GeminiRoute::Invalid;
+    const auto action = path.substr(colon + 1);
+    if (action == "generateContent") return GeminiRoute::Generate;
+    if (action == "streamGenerateContent") return GeminiRoute::Stream;
+    if (action == "countTokens") return GeminiRoute::Count;
+    return GeminiRoute::Invalid;
+}
+
+bool parse_gemini_query(std::string_view query, HttpRequest& req) {
+    while (!query.empty()) {
+        const auto amp = query.find('&');
+        const auto pair = query.substr(0, amp);
+        if (pair == "alt=sse") req.gemini_sse = true;
+        if (pair.starts_with("key=")) {
+            req.query_key.clear();
+            for (size_t i = 4; i < pair.size(); ++i) {
+                if (pair[i] == '%') {
+                    if (i + 2 >= pair.size()) return false;
+                    unsigned byte = 0;
+                    const char* end = pair.data() + i + 3;
+                    const auto parsed = std::from_chars(end - 2, end, byte, 16);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+                    req.query_key.push_back(static_cast<char>(byte));
+                    i += 2;
+                } else {
+                    req.query_key.push_back(pair[i] == '+' ? ' ' : pair[i]);
+                }
+            }
+        }
+        if (amp == query.npos) break;
+        query.remove_prefix(amp + 1);
+    }
+    return true;
+}
+
 bool is_public_unauthenticated_endpoint(const HttpRequest& req) {
     if (req.method == "OPTIONS") return true;
     if (req.method == "GET" && (req.path == "/health" || req.path == "/")) return true;
@@ -716,7 +774,13 @@ bool parse_http_headers(std::string_view raw_headers, HttpRequest& req, std::str
     req.method = std::string(req_line.substr(0, sp1));
     req.path = std::string(req_line.substr(sp1 + 1u, sp2 - sp1 - 1u));
     if (const size_t q = req.path.find('?'); q != std::string::npos) {
+        const bool valid = !req.path.starts_with("/v1beta/") ||
+                           parse_gemini_query(std::string_view(req.path).substr(q + 1), req);
         req.path.resize(q);
+        if (!valid) {
+            if (err) *err = "invalid query encoding";
+            return false;
+        }
     }
     req.http_version = std::string(version);
 
@@ -779,6 +843,8 @@ bool parse_http_headers(std::string_view raw_headers, HttpRequest& req, std::str
             req.authorization = val;
         } else if (key == "x-api-key") {
             req.x_api_key = val;
+        } else if (key == "x-goog-api-key") {
+            req.x_goog_api_key = val;
         } else if (key == "anthropic-version") {
             req.anthropic_version = val;
         } else if (key == "anthropic-beta") {
@@ -977,6 +1043,10 @@ bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg) {
     auto check_key = [&](std::string_view key) {
         if (key.empty()) return;
         if (has_bearer && constant_time_eq(bearer_tok, key)) matched = true;
+        if (req.path.starts_with("/v1beta/")) {
+            if (!req.x_goog_api_key.empty() && constant_time_eq(req.x_goog_api_key, key)) matched = true;
+            if (!req.query_key.empty() && constant_time_eq(req.query_key, key)) matched = true;
+        }
         if (!req.x_api_key.empty() && constant_time_eq(req.x_api_key, key)) matched = true;
     };
     check_key(cfg.api_key);
@@ -999,7 +1069,7 @@ struct GenerationParams {
     tokenizer::ChatOptions chat_opts;
     ToolParamSchemas tool_schemas;
     bool tools_enabled{false};
-    bool is_anthropic_messages{false};
+    bool preserve_tool_thinking{false};
     uint32_t max_tokens{4096};
     SamplingParams sampling;
     std::vector<std::string> stop_sequences;
@@ -1611,12 +1681,12 @@ void run_generation(socket_t fd,
         res.client_alive && !is_result_dirty(res) &&
         (res.stop_reason == StopReasonKind::Eos || res.stop_reason == StopReasonKind::ToolCalls ||
          res.stop_reason == StopReasonKind::MaxTokens || res.stop_reason == StopReasonKind::StopSequence);
-    const bool anthropic_tool_loop = params.is_anthropic_messages && !res.tool_calls.empty();
+    const bool preserve_tool_loop = params.preserve_tool_thinking && !res.tool_calls.empty();
     if (idle_think_compact_enabled() && engine.supports_idle_compact() &&
         params.images.empty() && params.chat_opts.add_generation_prompt &&
         tokenizer::qwen4_template_effort(params.chat_opts.reasoning_effort) != "off" &&
         clean_finish && saw_think_end && !in_think && think_span_tokens > 0u &&
-        !anthropic_tool_loop &&
+        !preserve_tool_loop &&
         think_start_id >= 0 && !prompt_ids.empty() && prompt_ids.back() == think_start_id &&
         (!trim_ws(res.full_content).empty() || !res.tool_calls.empty())) {
         bool client_preserves_thinking = false;
@@ -2224,6 +2294,123 @@ void handle_chat_completions(InferenceSocket fd,
     }
 }
 
+GeminiDefaults gemini_defaults(const ServerConfig& cfg) {
+    return {cfg.default_effort, cfg.default_temperature, cfg.default_top_p, cfg.default_top_k, cfg.default_max_tokens};
+}
+
+void handle_gemini_count(socket_t fd, const std::string& body, const tokenizer::TiktokenTokenizer& tok,
+                         const ServerConfig& cfg) {
+    GeminiRequest request;
+    std::string err;
+    if (!parse_gemini_request(body, gemini_defaults(cfg), request, err, true)) {
+        send_json_response(fd, 400, "Bad Request", format_gemini_error(400, err), cfg.cors_origin);
+        return;
+    }
+    const auto ids = tok.encode_chat(request.messages, request.chat_opts);
+    send_json_response(fd, 200, "OK", "{\"totalTokens\":" + std::to_string(ids.size()) + "}", cfg.cors_origin);
+}
+
+void handle_gemini(InferenceSocket fd, const HttpRequest& req, bool stream, ServeEngine& engine,
+                   const tokenizer::TiktokenTokenizer& tok, const ServerConfig& cfg, bool& dirty,
+                   Metrics& metrics, std::optional<PendingThinkCompact>& pending) {
+    GeminiRequest request;
+    std::string err;
+    auto bad_request = [&] {
+        send_error_response(fd, false, 400, "Bad Request", "", err, cfg.cors_origin);
+    };
+    if (!parse_gemini_request(req.body, gemini_defaults(cfg), request, err)) return bad_request();
+
+    GenerationParams gen;
+    gen.req_id = "gemini-" + std::to_string(g_req_seq.fetch_add(1, std::memory_order_relaxed) + 1);
+    gen.preserve_tool_thinking = request.include_thoughts;
+    gen.messages = std::move(request.messages);
+    gen.images.reserve(request.images.size());
+    for (auto& image : request.images) {
+        auto& payload = gen.images.emplace_back();
+        payload.media_type = std::move(image.media_type);
+        payload.bytes = std::move(image.bytes);
+    }
+    if (!gen.images.empty() && !validate_request_images(gen.images, engine, err)) return bad_request();
+    gen.chat_opts = std::move(request.chat_opts);
+    gen.tool_schemas = std::move(request.tool_schemas);
+    gen.tools_enabled = !gen.chat_opts.tools.empty();
+    gen.max_tokens = request.generation.max_tokens;
+    gen.sampling.seed = next_random_seed();
+    gen.sampling.temperature = request.generation.temperature;
+    gen.sampling.top_p = request.generation.top_p;
+    gen.sampling.top_k = request.generation.top_k;
+    gen.stop_sequences = std::move(request.stop_sequences);
+    if (!request.required_names.empty()) {
+        ToolChoiceSpec spec;
+        spec.mode = ToolChoiceMode::Required;
+        spec.allowed_names = std::move(request.required_names);
+        gen.tool_choice_runner = std::make_unique<ToolChoiceRunner>(
+            std::move(spec), &tok, tok.special_id("<tool_call>"), tok.special_id("</tool_call>"));
+    } else if (request.json_output) {
+        JsonSchemaGrammar gram;
+        if (request.schema) {
+            if (!JsonSchemaGrammar::from_json_schema(*request.schema, gram, err)) return bad_request();
+        } else {
+            gram = JsonSchemaGrammar::make_json_object();
+        }
+        gen.grammar_runner = std::make_unique<JsonGrammarRunner>(
+            std::move(gram), &tok, tok.eos_token_id(), tok.eot_token_id());
+    }
+
+    const bool sse = stream && req.gemini_sse;
+    bool array_open = false;
+    bool first = true;
+    auto emit = [&](const std::string& json, bool final) {
+        if (!stream) {
+            send_json_response(fd, 200, "OK", json, cfg.cors_origin);
+            return true;
+        }
+        const auto frame = sse ? format_gemini_sse(json) : (first ? "" : ",") + json + (final ? "]" : "");
+        first = false;
+        return send_chunked_frame(fd, frame) && (!final || send_chunked_eof(fd));
+    };
+    GenerationCallbacks cb;
+    if (stream) {
+        cb.on_stream_open = [&] {
+            if (sse) {
+                if (!fd.sse_open) fd.sse_open = send_str(fd, sse_response_headers(cfg.cors_origin));
+                return fd.sse_open;
+            }
+            array_open = send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                build_security_and_cors_headers(cfg.cors_origin) +
+                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n") && send_chunked_frame(fd, "[");
+            return array_open;
+        };
+        if (sse) cb.keepalive_ms = cfg.sse_keepalive_ms;
+        cb.on_text_delta = [&](bool thought, std::string_view delta) {
+            if (thought && !request.include_thoughts) return true;
+            return emit(format_gemini_response(cfg.model_id, thought ? delta : "", thought ? "" : delta, {}), false);
+        };
+    }
+
+    GenerationResult res;
+    run_generation(fd, gen, engine, tok, cb, res, metrics);
+    if (is_result_dirty(res)) dirty = true;
+    else if (res.pending_compact) pending = std::move(res.pending_compact);
+    if (res.prompt_invalid) {
+        err = res.err;
+        return bad_request();
+    }
+    if (!res.client_alive || res.stop_reason == StopReasonKind::Cancelled) return;
+    if (res.prefill_failed || res.stop_reason == StopReasonKind::Error) {
+        if (res.err.empty()) res.err = "generation error";
+        if (array_open) emit(format_gemini_error(500, res.err), true);
+        else send_error_response(fd, false, 500, "Internal Server Error", "", res.err, cfg.cors_origin);
+        return;
+    }
+    // Gemini functionCall.args is a complete Struct, never a partial JSON string.
+    const std::string_view thought = !stream && request.include_thoughts ? std::string_view(res.full_reasoning) : "";
+    const std::string_view text = stream ? "" : std::string_view(res.full_content);
+    emit(format_gemini_response(cfg.model_id, thought, text, res.tool_calls,
+        res.stop_reason == StopReasonKind::MaxTokens ? "MAX_TOKENS" : "STOP",
+        {res.prompt_tokens, res.completion_tokens, res.cached_tokens, res.reasoning_tokens}), true);
+}
+
 void handle_anthropic_count_tokens(socket_t fd,
                                    const std::string& body,
                                    const tokenizer::TiktokenTokenizer& tok,
@@ -2279,7 +2466,7 @@ void handle_anthropic_messages(InferenceSocket fd,
 
     GenerationParams gen;
     gen.req_id = msg_id;
-    gen.is_anthropic_messages = true;
+    gen.preserve_tool_thinking = true;
     gen.messages = std::move(areq.messages);
     gen.images.reserve(areq.images.size());
     for (auto& ib : areq.images) {
@@ -3494,20 +3681,22 @@ int run_openai_server(const ServerHooks& hooks,
                 const bool is_anthropic_path =
                     (req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens");
 
+                const auto route = gemini_route(req);
+                const InferenceSocket client{cfd, false, false, route != GeminiRoute::Other};
                 if (rst == HttpReadStatus::Forbidden) {
-                    send_error_response(cfd, is_anthropic_path, 403, "Forbidden",
+                    send_error_response(client, is_anthropic_path, 403, "Forbidden",
                                         "permission_error", "invalid loopback Host", cfg.cors_origin);
                     compat::close_socket(cfd);
                     continue;
                 }
                 if (rst == HttpReadStatus::Unauthorized) {
-                    send_error_response(cfd, is_anthropic_path, 401, "Unauthorized",
+                    send_error_response(client, is_anthropic_path, 401, "Unauthorized",
                                         "authentication_error", "invalid or missing API key", cfg.cors_origin);
                     compat::close_socket(cfd);
                     continue;
                 }
                 if (rst == HttpReadStatus::PayloadTooLarge) {
-                    send_error_response(cfd, is_anthropic_path, 413, "Payload Too Large",
+                    send_error_response(client, is_anthropic_path, 413, "Payload Too Large",
                                         is_anthropic_path ? "request_too_large" : "invalid_request_error",
                                         read_err.empty() ? "request body exceeds maximum allowed size" : read_err,
                                         cfg.cors_origin);
@@ -3515,7 +3704,7 @@ int run_openai_server(const ServerHooks& hooks,
                     continue;
                 }
                 if (rst == HttpReadStatus::RequestTimeout) {
-                    send_error_response(cfd, is_anthropic_path, 408, "Request Timeout",
+                    send_error_response(client, is_anthropic_path, 408, "Request Timeout",
                                         "timeout_error",
                                         read_err.empty() ? "request timed out" : read_err,
                                         cfg.cors_origin);
@@ -3523,7 +3712,7 @@ int run_openai_server(const ServerHooks& hooks,
                     continue;
                 }
                 if (rst == HttpReadStatus::BadRequest) {
-                    send_error_response(cfd, is_anthropic_path, 400, "Bad Request",
+                    send_error_response(client, is_anthropic_path, 400, "Bad Request",
                                         "invalid_request_error",
                                         read_err.empty() ? "malformed HTTP request" : read_err,
                                         cfg.cors_origin);
@@ -3580,12 +3769,24 @@ int run_openai_server(const ServerHooks& hooks,
                     compat::close_socket(cfd);
                     continue;
                 }
-                const bool is_gpu_route =
+                if (route == GeminiRoute::List || route == GeminiRoute::Get) {
+                    const std::string_view id = route == GeminiRoute::List ? std::string_view(cfg.model_id)
+                        : std::string_view(req.path).substr(std::string_view("/v1beta/models/").size());
+                    send_json_response(cfd, 200, "OK", format_gemini_model(id, route == GeminiRoute::List), cfg.cors_origin);
+                    compat::close_socket(cfd);
+                    continue;
+                }
+                if (route == GeminiRoute::Count) {
+                    handle_gemini_count(cfd, req.body, tokenizer, cfg);
+                    compat::close_socket(cfd);
+                    continue;
+                }
+                const bool is_gpu_route = route == GeminiRoute::Generate || route == GeminiRoute::Stream ||
                     (req.method == "POST" && (req.path == "/v1/chat/completions" ||
                                               req.path == "/v1/messages" ||
                                               req.path == "/v1/responses"));
                 if (!is_gpu_route) {
-                    send_error_response(cfd, is_anthropic_path, 404, "Not Found",
+                    send_error_response(client, is_anthropic_path, 404, "Not Found",
                                         "not_found_error", "not found", cfg.cors_origin);
                     compat::close_socket(cfd);
                     continue;
@@ -3593,7 +3794,7 @@ int run_openai_server(const ServerHooks& hooks,
 
                 const auto gp = gpu_queue.push(ParsedWorkItem{cfd, std::move(req)});
                 if (gp == BoundedQueue<ParsedWorkItem>::PushStatus::Full) {
-                    send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
+                    send_error_response(client, is_anthropic_path, 503, "Service Unavailable",
                                         "overloaded_error", "server request queue full", cfg.cors_origin);
                     compat::close_socket(cfd);
                 } else if (gp == BoundedQueue<ParsedWorkItem>::PushStatus::Closed) {
@@ -3610,7 +3811,7 @@ int run_openai_server(const ServerHooks& hooks,
     std::fprintf(stderr,
                  "[extensa-srv] listening on http://%s:%u (model=%s, max_ctx=%u, idle_sleep=%us, auth=%s, cors=%s)\n",
                  cfg.host.c_str(), bound_port, cfg.model_id.c_str(), cfg.max_ctx, cfg.idle_sleep_sec,
-                 has_configured_auth(cfg) ? "bearer+x-api-key" : "off",
+                 has_configured_auth(cfg) ? "bearer+x-api-key+gemini" : "off",
                  cfg.cors_origin.empty() ? "off" : cfg.cors_origin.c_str());
     sd_notify_state("READY=1");
 
@@ -3747,7 +3948,9 @@ int run_openai_server(const ServerHooks& hooks,
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Closed) break;
 
         const HttpRequest& req = item.req;
-        InferenceSocket cfd{item.fd, false, req.path == "/v1/responses"};
+        const auto route = gemini_route(req);
+        InferenceSocket cfd{item.fd, false, req.path == "/v1/responses",
+                            route == GeminiRoute::Generate || route == GeminiRoute::Stream};
         const bool is_anthropic_path = (req.path == "/v1/messages");
 
         if (is_client_disconnected(cfd)) {
@@ -3758,14 +3961,14 @@ int run_openai_server(const ServerHooks& hooks,
         compat::set_socket_timeout_ms(cfd, SO_SNDTIMEO, 30000);
 
         if (req.method == "POST" &&
-            (req.path == "/v1/chat/completions" || req.path == "/v1/messages" || req.path == "/v1/responses")) {
+            (cfd.gemini || req.path == "/v1/chat/completions" || req.path == "/v1/messages" || req.path == "/v1/responses")) {
             last_activity = Clock::now();
             // Authentication and routing have completed on the parser thread.
             std::optional<SseKeepalive> wake_keepalive;
             if (hooks.is_awake && !hooks.is_awake()) {
-                const auto parsed = json::parse(req.body);
+                const auto parsed = cfd.gemini ? json::ParseResult{} : json::parse(req.body);
                 const auto* stream = parsed.ok && parsed.value.is_object() ? parsed.value.get("stream") : nullptr;
-                if (stream && stream->as_bool(false)) {
+                if ((route == GeminiRoute::Stream && req.gemini_sse) || (stream && stream->as_bool(false))) {
                     if (!send_str(cfd, sse_response_headers(cfg.cors_origin))) {
                         compat::close_socket(cfd);
                         continue;
@@ -3822,7 +4025,10 @@ int run_openai_server(const ServerHooks& hooks,
                 }
                 if (ready && !is_client_disconnected(cfd)) {
                     pending_compact.reset();
-                    if (req.path == "/v1/messages") {
+                    if (cfd.gemini) {
+                        handle_gemini(cfd, req, route == GeminiRoute::Stream, *eng, tokenizer, cfg,
+                                      engine_dirty, metrics, pending_compact);
+                    } else if (req.path == "/v1/messages") {
                         handle_anthropic_messages(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics, pending_compact);
                     } else if (req.path == "/v1/responses") {
                         handle_openai_responses(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics, pending_compact);

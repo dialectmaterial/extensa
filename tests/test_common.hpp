@@ -73,6 +73,7 @@ void test_tool_calling();
 void test_streaming_tool_call_parser();
 void test_tool_choice_runner();
 void test_anthropic_protocol();
+void test_gemini_protocol();
 void test_http_transport_helpers();
 void test_track_a_security_and_protocols();
 void test_p1_cpu_topology_physical_cores();

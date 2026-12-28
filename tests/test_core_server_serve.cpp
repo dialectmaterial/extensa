@@ -656,6 +656,7 @@ struct MockServeState {
     std::atomic<int> slow_prefill_ms{0};    // simulated long prefill that polls the cancel check every 2 ms
     std::atomic<int> prefill_cancels{0};
     std::atomic<int> multimodal_calls{0};
+    std::atomic<bool> used_grammar{false}, used_tool_choice{false};
     // Idle <think>-strip compaction simulation & instrumentation
     std::vector<std::vector<int32_t>> cached_prefixes;
     std::vector<int32_t> last_compact_base;
@@ -780,9 +781,11 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
                           const std::vector<int32_t>&,
                           int32_t& out_tok,
                           std::string& err,
-                          const JsonGrammarRunner*,
-                          ToolChoiceRunner*) -> bool {
+                          const JsonGrammarRunner* grammar,
+                          ToolChoiceRunner* choice) -> bool {
         auto* s = static_cast<MockServeState*>(p);
+        s->used_grammar = grammar != nullptr;
+        s->used_tool_choice = choice != nullptr;
         if (s->fail_after_samples >= 0 && s->samples_this_req >= s->fail_after_samples) {
             err = "simulated mid-decode sampling failure";
             return false;
@@ -1119,7 +1122,7 @@ void test_idle_think_compaction(const extensa::tokenizer::TiktokenTokenizer& syn
 }
 
 // M2: SSE keepalives during slow prefill, in-band terminal errors after the 200 is committed, and
-// mid-prefill disconnect cancellation, on OpenAI Chat, Anthropic Messages and OpenAI Responses.
+// mid-prefill disconnect cancellation, on OpenAI Chat, Anthropic Messages, Gemini and OpenAI Responses.
 void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& synth_tok) {
     using namespace extensa::server;
     MockServeState mock;
@@ -1172,6 +1175,8 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     const Proto protos[] = {
         {"chat", "/v1/chat/completions",
          R"({"model":"m","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]})"},
+        {"gemini", "/v1beta/models/m:streamGenerateContent?alt=sse",
+         R"({"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":0}}})"},
         {"anthropic", "/v1/messages",
          R"({"model":"m","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]})"},
         {"responses", "/v1/responses", R"({"model":"m","max_output_tokens":8,"stream":true,"input":"hi"})"},
@@ -1229,7 +1234,8 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
         const auto events = parse_sse(send_loopback_http(port, raw_request(pr)), pr.name);
         EXTENSA_ASSERT(events.size() >= 3 && events[1].first == ":");
         EXTENSA_ASSERT(events.back().second == "[DONE]" || events.back().first == "message_stop" ||
-                       events.back().first == "response.completed");
+                       events.back().first == "response.completed" ||
+                       (std::string_view(pr.name) == "gemini" && events.back().second.find("usageMetadata") != std::string::npos));
     }
 
     // Validation errors after wake must also stay inside the committed stream.
@@ -1251,7 +1257,8 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
         for (size_t i = keepalives; i < events.size(); ++i) EXTENSA_ASSERT_MSG(events[i].first != ":", pr.name);
         const auto& last = events.back();
         const bool completed = (last.second == "[DONE]") || last.first == "message_stop" ||
-                               last.first == "response.completed";
+                               last.first == "response.completed" ||
+                               (std::string_view(pr.name) == "gemini" && last.second.find("finishReason") != std::string::npos);
         EXTENSA_ASSERT_MSG(completed, last.second.c_str());
     }
 
@@ -1269,6 +1276,9 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
             const auto err = extensa::json::parse(events[events.size() - 2].second);
             EXTENSA_ASSERT(err.ok && err.value.get("error") &&
                            err.value.get("error")->get("type")->as_string() == "server_error");
+        } else if (name == "gemini") {
+            const auto err = extensa::json::parse(events.back().second);
+            EXTENSA_ASSERT(err.ok && err.value.get("error")->get("status")->as_string() == "INTERNAL");
         } else if (name == "anthropic") {
             EXTENSA_ASSERT(events.back().first == "error");
             const auto err = extensa::json::parse(events.back().second);
@@ -1329,7 +1339,7 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     request_server_stop();
     srv.join();
     EXTENSA_ASSERT_MSG(srv_rc == 0, srv_err.c_str());
-    std::printf("[PASS] SSE prefill keepalives, post-commit terminal errors and disconnect cancel (chat, anthropic, responses)\n");
+    std::printf("[PASS] SSE prefill keepalives, post-commit terminal errors and disconnect cancel (chat, anthropic, gemini, responses)\n");
 }
 
 }  // namespace
@@ -1972,6 +1982,29 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return port != 0; }));
         }
 
+        auto gemini = [&](std::string path, std::string body = "", bool auth = true) {
+            return send_loopback_http(port, std::string(body.empty() ? "GET " : "POST ") + "/v1beta/models" +
+                path + " HTTP/1.1\r\nHost: localhost\r\n" + (auth ? "X-Goog-Api-Key: key-two\r\n" : "") +
+                "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+                "\r\nConnection: close\r\n\r\n" + body);
+        };
+        const std::string contents = R"({"contents":[{"role":"user","parts":[{"text":"hello"}]}]})";
+        {
+            const auto unauthorized = gemini("?key=wrong", "", false);
+            EXTENSA_ASSERT(unauthorized.find("401 Unauthorized") != std::string::npos &&
+                           unauthorized.find("UNAUTHENTICATED") != std::string::npos);
+            const auto models = extensa::json::parse(http_body_of(gemini("")));
+            EXTENSA_ASSERT(models.ok && models.value.get("models")->as_array()[0].get("name")->as_string() ==
+                           "models/" + cfg.model_id);
+            const auto model = gemini("/gemini-test?key=key%2Done", "", false);
+            EXTENSA_ASSERT(model.find("models/gemini-test") != std::string::npos && model.find("countTokens") != std::string::npos);
+            EXTENSA_ASSERT(gemini("/m:bad", contents).find("NOT_FOUND") != std::string::npos);
+            const auto count = extensa::json::parse(http_body_of(gemini("/m:countTokens", contents)));
+            EXTENSA_ASSERT(count.ok && count.value.get("totalTokens")->as_i64() > 0);
+            EXTENSA_ASSERT(http_body_of(gemini("/m:countTokens", R"({"generateContentRequest":)" + contents + "}")) ==
+                           http_body_of(gemini("/m:countTokens", contents)));
+            EXTENSA_ASSERT(gemini("/m:countTokens", "{}").find("INVALID_ARGUMENT") != std::string::npos);
+        }
         auto metrics = [&]() {
             return http_body_of(send_loopback_http(port,
                 "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: key-one\r\nConnection: close\r\n\r\n"));
@@ -2220,6 +2253,63 @@ void test_track_a_security_and_protocols() {
             const std::string bfc = http_body_of(rfc);
             EXTENSA_ASSERT(bfc.find("event: response.function_call_arguments.delta") != std::string::npos);
             EXTENSA_ASSERT(bfc.find("event: response.completed") != std::string::npos);
+        }
+
+        // Gemini text, hidden and visible reasoning, JSON array streaming and complete tool calls.
+        {
+            const auto invalid = gemini("/m:generateContent", "{}");
+            EXTENSA_ASSERT(invalid.find("400 Bad Request") != std::string::npos &&
+                           invalid.find("INVALID_ARGUMENT") != std::string::npos);
+            const std::string show = R"({"contents":[{"parts":[{"text":"hi"}]}],
+                "generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingBudget":16}}})";
+            mock.queue_tokens({'o','k',267,'H','i',261}, 3);
+            const auto reply = extensa::json::parse(http_body_of(gemini("/m:generateContent", show)));
+            EXTENSA_ASSERT(reply.ok && reply.value.get("candidates"));
+            const auto& candidate = reply.value.get("candidates")->as_array()[0];
+            const auto& parts = candidate.get("content")->get("parts")->as_array();
+            EXTENSA_ASSERT(parts.size() == 2 && parts[0].get("thought")->as_bool() &&
+                           parts[0].get("text")->as_string() == "ok" && parts[1].get("text")->as_string() == "Hi");
+            EXTENSA_ASSERT(candidate.get("finishReason")->as_string() == "STOP" &&
+                           reply.value.get("usageMetadata")->get("cachedContentTokenCount")->as_i64() == 3);
+            mock.queue_tokens({'o','k',267,'X',261});
+            const auto array = gemini("/m:streamGenerateContent", contents);
+            std::string decoded;
+            EXTENSA_ASSERT(decode_chunked_body(http_body_of(array), decoded) == HttpReadStatus::Ok);
+            const auto frames = extensa::json::parse(decoded);
+            EXTENSA_ASSERT_MSG(frames.ok && frames.value.is_array() && frames.value.as_array().size() == 2, decoded.c_str());
+            EXTENSA_ASSERT(decoded.find(R"("text":"X")") != std::string::npos && decoded.find("thought\"") == std::string::npos);
+            EXTENSA_ASSERT(frames.value.as_array().back().get("usageMetadata"));
+            mock.queue_tokens({'[', ']', 261});
+            const int images_before = mock.multimodal_calls.load();
+            const auto structured = gemini("/m:generateContent", R"({
+                "contents":[{"parts":[{"inlineData":{"mimeType":"image/png","data":"AQID"}}]}],
+                "generationConfig":{"thinkingConfig":{"thinkingBudget":0},"responseMimeType":"application/json",
+                "maxOutputTokens":2,"responseSchema":{"type":"ARRAY","items":{"type":"STRING"}}}})");
+            EXTENSA_ASSERT(structured.find("MAX_TOKENS") != std::string::npos && mock.used_grammar.load());
+            EXTENSA_ASSERT(mock.multimodal_calls.load() == images_before + 1);
+            const std::string tool = R"({"contents":[{"parts":[{"text":"call ping"}]}],
+                "generationConfig":{"thinkingConfig":{"includeThoughts":true}},
+                "toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["ping"]}},
+                "tools":[{"functionDeclarations":[{"name":"ping","parameters":{
+                "type":"OBJECT","properties":{"x":{"type":"INTEGER"}}}}]}]})";
+            std::vector<int32_t> tokens = {'p',267,268};
+            for (char c : std::string("\n<function=ping>\n<parameter=x>\n1\n</parameter>\n</function>\n"))
+                tokens.push_back(static_cast<unsigned char>(c));
+            tokens.push_back(269);
+            tokens.push_back(261);
+            for (bool stream : {true, false}) {
+                mock.queue_tokens(tokens);
+                auto raw = gemini(stream ? "/m:streamGenerateContent?key=key-one&alt=sse" : "/m:generateContent", tool, !stream);
+                auto result = http_body_of(raw);
+                if (stream) {
+                    EXTENSA_ASSERT(decode_chunked_body(result, decoded) == HttpReadStatus::Ok);
+                    result = decoded;
+                    EXTENSA_ASSERT(result.starts_with("data: ") && result.find("[DONE]") == std::string::npos);
+                }
+                EXTENSA_ASSERT_MSG(result.find(R"("functionCall":{"name":"ping","args":{"x":1})") != std::string::npos, result.c_str());
+                EXTENSA_ASSERT(result.find(R"("thought":true)") != std::string::npos);
+                EXTENSA_ASSERT(mock.used_tool_choice.load() && !mock.used_grammar.load());
+            }
         }
 
         // 9h. POST /v1/chat/completions sampling 400s + CUDA unhealthy 503

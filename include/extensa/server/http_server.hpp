@@ -131,6 +131,9 @@ struct HttpRequest {
     std::string http_version;
     std::string authorization;
     std::string x_api_key;
+    std::string x_goog_api_key;
+    std::string query_key;
+    bool gemini_sse{false};
     std::string anthropic_version;
     std::string anthropic_beta;
     std::string content_type;

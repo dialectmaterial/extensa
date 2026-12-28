@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include "extensa/server/gemini_protocol.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_w2_sc6.hpp"
 #endif
@@ -2213,3 +2214,91 @@ void test_platform_compat_and_async_store() {
     std::printf("[PASS] platform_compat_and_async_store (aligned alloc, mem/disk, async batch+EOF parity)\n");
 }
 
+
+void test_gemini_protocol() {
+    using namespace extensa::server;
+    GeminiRequest req;
+    std::string err;
+    const auto body = R"({
+        "system_instruction":{"parts":[{"text":"one"},{"text":"two"}]},
+        "contents":[
+          {"role":"user","parts":[{"text":"image"},{"inline_data":{"mime_type":"image/png","data":"AQID"}}]},
+          {"role":"model","parts":[{"thought":true,"text":"plan"},{"text":"ok"},
+            {"function_call":{"name":"ping","id":"p","args":{"x":2,"s":"a"}}}]},
+          {"role":"user","parts":[{"functionResponse":{"name":"ping","id":"p","response":{"ok":true}}},{"text":"next"}]}],
+        "tools":[{"functionDeclarations":[{"name":"skip"},{"name":"ping","parameters":{
+          "type":"OBJECT","properties":{"x":{"type":"INTEGER"}}}}]}],
+        "tool_config":{"function_calling_config":{"mode":"ANY","allowed_function_names":["ping"]}},
+        "generation_config":{"max_output_tokens":30,"temperature":0.0,"top_p":0.5,"top_k":10,
+          "stop_sequences":["halt"],"thinking_config":{"thinking_level":"HIGH","include_thoughts":true}}
+    })";
+    EXTENSA_ASSERT_MSG(parse_gemini_request(body, {}, req, err), err.c_str());
+    EXTENSA_ASSERT(req.messages.size() == 5 && req.messages[0].content == "one\ntwo");
+    EXTENSA_ASSERT(req.images.size() == 1 && req.images[0].bytes == std::vector<uint8_t>({1, 2, 3}));
+    EXTENSA_ASSERT(req.messages[1].parts.size() == 2 &&
+                   req.messages[1].parts[1].kind == extensa::tokenizer::ContentPart::Kind::Image);
+    const auto& model = req.messages[2];
+    EXTENSA_ASSERT(model.role == "assistant" && model.reasoning_content == "plan" && model.content == "ok");
+    EXTENSA_ASSERT(model.tool_calls.size() == 1 && model.tool_calls[0].id == "p" && model.tool_calls[0].args.size() == 2);
+    EXTENSA_ASSERT(req.messages[3].role == "tool" && req.messages[3].tool_call_id == "p" &&
+                   req.messages[3].content == R"({"ok":true})" && req.messages[4].content == "next");
+    EXTENSA_ASSERT(req.chat_opts.tools.size() == 1 && req.required_names == std::vector<std::string>{"ping"});
+    EXTENSA_ASSERT(req.tool_schemas.at("ping").at("x") == ParamType::Integer);
+    EXTENSA_ASSERT(req.generation.max_tokens == 30 && req.generation.temperature == 0 &&
+                   req.generation.top_p == 0.5f && req.generation.top_k == 10 && req.stop_sequences[0] == "halt");
+    EXTENSA_ASSERT(req.include_thoughts && req.chat_opts.reasoning_effort == "high");
+
+    const std::string prefix = R"({"contents":[{"parts":[{"text":"hi"}]}],)";
+    GeminiDefaults defaults;
+    defaults.reasoning_effort = "xhigh";
+    const auto thinking = [&](std::string config) {
+        return parse_gemini_request(prefix + R"("generationConfig":{"thinkingConfig":{)" + config + "}}}",
+                                    defaults, req, err);
+    };
+    const std::pair<int, const char*> budgets[] = {
+        {-1, "xhigh"}, {0, "off"}, {1, "low"}, {1024, "low"}, {1025, "medium"}, {4096, "medium"}, {4097, "high"}};
+    for (const auto& [tokens, expected] : budgets) {
+        EXTENSA_ASSERT(thinking(R"("thinkingBudget":)" + std::to_string(tokens)));
+        EXTENSA_ASSERT(req.chat_opts.reasoning_effort == expected);
+    }
+    EXTENSA_ASSERT(thinking(R"("thinkingBudget":0,"thinkingLevel":"HIGH")"));
+    EXTENSA_ASSERT(req.chat_opts.reasoning_effort == "high");
+    EXTENSA_ASSERT(thinking(R"("thinking_budget":8192,"thinking_level":"LOW")"));
+    EXTENSA_ASSERT(req.chat_opts.reasoning_effort == "low");
+    EXTENSA_ASSERT(!thinking(R"("thinkingBudget":-2)") && !thinking(R"("thinkingBudget":1.5)"));
+    EXTENSA_ASSERT(parse_gemini_request(prefix +
+        R"("tools":[{"function_declarations":[{"name":"ping"}]}],"toolConfig":{"functionCallingConfig":{"mode":"NONE"}},
+          "generationConfig":{"thinkingConfig":{"thinkingBudget":0},"responseMimeType":"application/json",
+          "responseSchema":{"type":"ARRAY","items":{"type":"STRING"}}}})", {}, req, err));
+    EXTENSA_ASSERT(req.chat_opts.tools.empty() && req.required_names.empty() && req.chat_opts.reasoning_effort == "off");
+    EXTENSA_ASSERT(req.json_output && req.schema && req.schema->get("type")->as_string() == "array" &&
+                   req.schema->get("items")->get("type")->as_string() == "string");
+    for (const char* invalid : {
+        R"("generationConfig":{"maxOutputTokens":-1}})", R"("generationConfig":{"temperature":"bad"}})",
+        R"("generationConfig":{"topK":0.5}})", R"("generationConfig":{"topP":2}})",
+        R"("generationConfig":{"stopSequences":[1]}})", R"("generationConfig":{"responseSchema":[]}})",
+        R"("toolConfig":{"functionCallingConfig":{"mode":"ANY"}}})",
+        R"("toolConfig":{"functionCallingConfig":{"allowedFunctionNames":["missing"]}}})"}) {
+        EXTENSA_ASSERT(!parse_gemini_request(prefix + invalid, {}, req, err) && !err.empty());
+    }
+    for (const char* invalid : {"{", "{}", R"({"contents":[]})", R"({"contents":[{"parts":[{"thought":true,"text":"x"}]}]})",
+        R"({"contents":[{"parts":[{"inlineData":{"mimeType":"image/png","data":"!"}}]}]})",
+        R"({"contents":[{"parts":[{"functionCall":{"name":"bad"}}]}]})"}) {
+        EXTENSA_ASSERT(!parse_gemini_request(invalid, {}, req, err) && !err.empty());
+    }
+    const ParsedToolCall calls[] = {{"foo", R"({"x":2})"}, {"bar", "bad"}};
+    const auto json = format_gemini_response("m", "plan", "a\nb", calls, "MAX_TOKENS", {6, 4, 2, 1});
+    const auto parsed = extensa::json::parse(json);
+    EXTENSA_ASSERT(parsed.ok);
+    const auto& candidate = parsed.value.get("candidates")->as_array()[0];
+    const auto& parts = candidate.get("content")->get("parts")->as_array();
+    EXTENSA_ASSERT(parts.size() == 4 && parts[0].get("thought")->as_bool() && parts[1].get("text")->as_string() == "a\nb");
+    EXTENSA_ASSERT(parts[2].get("functionCall")->get("args")->get("x")->as_i64() == 2 &&
+                   parts[3].get("functionCall")->get("args")->as_object().empty());
+    EXTENSA_ASSERT(candidate.get("finishReason")->as_string() == "MAX_TOKENS");
+    const auto& usage = *parsed.value.get("usageMetadata");
+    EXTENSA_ASSERT(usage.get("totalTokenCount")->as_i64() == 10 && usage.get("candidatesTokenCount")->as_i64() == 3 &&
+                   usage.get("cachedContentTokenCount")->as_i64() == 2 && usage.get("thoughtsTokenCount")->as_i64() == 1);
+    EXTENSA_ASSERT(format_gemini_sse(json) == "data: " + json + "\n\n");
+    std::printf("[PASS] gemini_protocol (history, tools, images, config, errors, JSON and SSE)\n");
+}

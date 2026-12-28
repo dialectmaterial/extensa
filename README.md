@@ -13,7 +13,7 @@
   <a href="configure.py"><img src="https://img.shields.io/badge/CUDA-sm__61%20%E2%86%92%20sm__121a%20%C2%B7%208%20GB%20VRAM-222222?style=flat-square" alt="CUDA sm_61 to sm_121a · 8 GB VRAM"></a>
 </p>
 
-**Extensa** runs **Qwen4-35B-A3B** (~36 GB of active weights) on an **8 GB laptop GPU** (200+ tok/s single-stream chat on an RTX 5060 Laptop 8 GB in the `v0.8.0` benchmarks below), straight from raw Hugging Face safetensors. One native C++20/CUDA binary with zero Python at runtime, serving both OpenAI and Anthropic APIs for your coding agents.
+**Extensa** runs **Qwen4-35B-A3B** (~36 GB of active weights) on an **8 GB laptop GPU** (200+ tok/s single-stream chat on an RTX 5060 Laptop 8 GB in the `v0.8.0` benchmarks below), straight from raw Hugging Face safetensors. One native C++20/CUDA binary with zero Python at runtime, serving OpenAI, Anthropic and Gemini APIs for your coding agents.
 
 <p align="center">
   <picture>
@@ -100,10 +100,11 @@ Extensa ships a built-in zero-dependency setup helper for **Pi**, **Oh My Pi (`o
 ./build/extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072 --apply  # apply (--check / --uninstall supported)
 ```
 
-Or connect any OpenAI (`/v1`) or Anthropic Messages client directly (these client env vars satisfy SDK key checks; pass `--api-key-file PATH` to `extensa serve` if you want server-side authentication):
+Or connect any OpenAI (`/v1`), Anthropic Messages or Gemini client directly (these client env vars satisfy SDK key checks; pass `--api-key-file PATH` to `extensa serve` if you want server-side authentication):
 
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8087" ANTHROPIC_API_KEY="local-extensa"
+export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8087" GEMINI_API_KEY="local-extensa"
 export OPENAI_BASE_URL="http://127.0.0.1:8087/v1"  OPENAI_API_KEY="local-extensa"
 ```
 
@@ -186,6 +187,8 @@ Qwen4 automatically uses buffered PLE reads with RAM-backed experts when the hos
 - `POST /v1/chat/completions` — OpenAI Chat Completions (SSE streaming with prefill `: keepalive` comments, `<think>` separation, `reasoning_effort`, streaming `tool_calls`, forced `tool_choice`, `response_format` JSON / JSON Schema, exact SSE `stop` sequences).
 - `POST /v1/responses` — OpenAI Responses API (used by Codex CLI).
 - `POST /v1/messages` & `POST /v1/messages/count_tokens` — Anthropic Messages API (SSE event stream with prefill `: keepalive` comments, `thinking`, `output_config.effort`, streaming `tool_use` / `tool_result`, multimodal inputs, `x-api-key` auth).
+- `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` and `:countTokens` — Gemini content, inline images, function calls and JSON schemas. Use `?alt=sse` for SSE or omit it for a streamed JSON array. With authentication enabled, send `x-goog-api-key` or `?key=`.
+- `GET /v1beta/models` and `GET /v1beta/models/{model}` — Gemini model discovery. Client model names are aliases for the single served model. Point Gemini CLI at the server root with `GOOGLE_GEMINI_BASE_URL` and select API key authentication. Set `thinkingConfig.includeThoughts` to receive thought parts. `thinkingLevel` overrides `thinkingBudget`. A budget of `-1` keeps the server default, `0` disables thinking, `1–1024` selects low effort, `1025–4096` medium, and larger budgets high. These are effort hints without a separate token cap. Qwen4’s chat template folds medium into high.
 - `GET /v1/models` — Non-blocking model metadata plus `capabilities` (`version: 1`, `kv_vram_cap_pages`, `kv_page_tokens`; the two KV fields are `null` while asleep/unhealthy).
 - `GET /metrics` — Live JSON telemetry (VRAM slots, hit rates, speculation stats, prefix-cache dedup, `capabilities`).
 - `GET /health` · `GET /` — Non-blocking liveness and sleep-state probe.
