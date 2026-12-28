@@ -915,8 +915,19 @@ static void test_sm61_moe_tiled_impl(const uint32_t* counts, uint32_t n_experts,
     auto* d_isc = static_cast<float*>(vram.alloc(static_cast<size_t>(total_pairs) * (inter >> 4) * 4u, 256));
     auto* d_out_t = static_cast<float*>(vram.alloc(static_cast<size_t>(batch) * hidden * 4u, 256));
     auto* d_out_r = static_cast<float*>(vram.alloc(static_cast<size_t>(batch) * hidden * 4u, 256));
+    auto set_env_var = [](const char* k, const char* v) {
+#ifdef _WIN32
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    };
+    const char* prev_raw = std::getenv("EXTENSA_SM61_MOE_TILED");
+    const bool had_prev = (prev_raw != nullptr);
+    const std::string prev_val = had_prev ? std::string(prev_raw) : std::string();
     auto run = [&](bool tiled, float* out) {
-        setenv("EXTENSA_SM61_MOE_TILED", tiled ? "1" : "0", 1);
+        set_env_var("EXTENSA_SM61_MOE_TILED", tiled ? "1" : "0");
         EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped_q8(
                                d_ptr, d_uoff, d_ucnt, n_experts, d_ptok, d_pw,
                                d_x, d_xq8, d_xsc, d_iq8, d_isc, out,
@@ -926,7 +937,7 @@ static void test_sm61_moe_tiled_impl(const uint32_t* counts, uint32_t n_experts,
                                /*zero_out=*/true, /*x_q8_ready=*/false, /*num_unique_dev=*/nullptr,
                                gate_softcap, up_softcap, tiled ? max_cnt : 0u),
                            err.c_str());
-        unsetenv("EXTENSA_SM61_MOE_TILED");
+        set_env_var("EXTENSA_SM61_MOE_TILED", had_prev ? prev_val.c_str() : nullptr);
     };
     run(true, d_out_t);
     run(false, d_out_r);
