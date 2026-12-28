@@ -40,6 +40,7 @@ Conventions:
 | `EXTENSA_MAX_PREFILL_BATCH` | 16384 | Largest prefill megabatch in tokens (values from 256 up to 16384). | `src/models/qwen4_moe/engine_prefill_cache.cpp` |
 | `EXTENSA_PREFILL_CPU_SHARE` | auto-tuned | Fraction of prefill MoE work sent to the CPU, clamped to 0.0–1.0. | `src/models/qwen4_moe/engine_internal.hpp` |
 | `EXTENSA_PREFILL_FP8_TC` | on for `sm_89`+ | `=0` disables FP8 tensor-core prefill GEMMs. Cannot enable them below `sm_89`. | `src/ops/gemm.cu` |
+| `EXTENSA_SM61_MOE_TILED` | on | Boolean. On `sm_61`, `=0` disables the register-tiled grouped MoE prefill kernels and falls back to the 16-token kernels. | `src/ops/gemv_sm61.cu` |
 | `EXTENSA_PREFILL_FP8_FAST_ACCUM` | on | Boolean. Uses cuBLASLt FP8 fast accumulation in prefill. | `src/ops/gemm.cu` |
 | `EXTENSA_PREFILL_FP4_TC` | on for `sm_100`+ | `=0` disables FP4 tensor-core grouped MoE prefill kernels. Needs a CUDA toolkit with FP4 support. | `src/ops/gemv_moe_nvfp4_prefill.cu` |
 | `EXTENSA_DETERMINISTIC_PREFILL` | off (`dump-logits`: on) | Boolean, read at engine init. On all-VRAM GPUs, batched prefill sums routed-expert outputs exactly in fixed point, so repeat runs give identical bits instead of float-atomic order noise. Costs 16 KiB/token of prefill scratch and about 13% prefill speed on the RTX 5090. `dump-logits` enables it unless set to `0`. | `src/models/qwen4_moe/engine_init.cpp`, `src/main.cpp` |

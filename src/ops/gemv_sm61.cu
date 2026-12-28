@@ -1,5 +1,6 @@
 #include "gemv_common.cuh"
 
+#include <cstdlib>
 #include <mutex>
 #include <type_traits>
 
@@ -521,6 +522,357 @@ nvfp4_grouped_down_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique
         }
         if (t0 + TC_MAX < cnt) __syncthreads();
     }
+}
+
+// ---------------------------------------------------------------------------
+// P4: register-tiled grouped Gate+Up+SwiGLU and Down for prefill (BM tokens x 64
+// rows x BK=32 cols). Same dp4a word math and per-16 scale fold as the TC_MAX
+// kernels; each weight tile is re-read once per BM tokens instead of once per 16
+// and the 4-row x 2-token accumulator grid gives independent dp4a chains.
+// ---------------------------------------------------------------------------
+template <uint32_t BM>
+struct Sm61TiledGuSmem {
+    uint32_t tok[BM];
+    int32_t A[8][BM];
+    float Asc[BM];
+    int32_t Bg[8][64];
+    int32_t Bu[8][64];
+    float Bgsc[2][64];
+    float Busc[2][64];
+};
+
+template <uint32_t BM>
+struct Sm61TiledDownSmem {
+    uint32_t tok[BM];
+    float w[BM];
+    int32_t A[8][BM];
+    float Asc[2][BM];
+    int32_t B[8][64];
+    float Bsc[2][64];
+};
+
+static_assert(sizeof(Sm61TiledGuSmem<32u>) <= 49152u, "sm61 tiled gate_up SMEM over 48 KiB");
+static_assert(sizeof(Sm61TiledDownSmem<32u>) <= 49152u, "sm61 tiled down SMEM over 48 KiB");
+
+template <uint32_t BM>
+__global__ void __launch_bounds__(256, 2)
+nvfp4_grouped_gate_up_tiled_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique_slots,
+                                               const uint32_t* __restrict__ unique_off,
+                                               const uint32_t* __restrict__ unique_cnt,
+                                               const uint32_t* __restrict__ pair_tok,
+                                               const uint8_t* __restrict__ x_q8,
+                                               const float* __restrict__ x_sc,
+                                               uint8_t* __restrict__ inter_q8,
+                                               float* __restrict__ inter_sc,
+                                               uint32_t hidden_size,
+                                               uint32_t inter_size,
+                                               uint64_t gate_data_off,
+                                               uint64_t gate_scale_off,
+                                               uint64_t up_data_off,
+                                               uint64_t up_scale_off,
+                                               uint64_t meta_off,
+                                               const uint32_t* __restrict__ num_unique_dev,
+                                               float gate_softcap,
+                                               float up_softcap) {
+    static_assert(BM % 16u == 0u && BM <= 64u, "BM must be a multiple of 16 (16 token rows)");
+    constexpr uint32_t TPT = BM / 16u;
+    const uint32_t u_idx = blockIdx.y;
+    if (num_unique_dev && u_idx >= *num_unique_dev) return;
+    const uint32_t off = unique_off[u_idx];
+    const uint32_t cnt = unique_cnt[u_idx];
+    if (cnt == 0) return;
+    const uint32_t t0 = blockIdx.z * BM;
+    if (t0 >= cnt) return;
+    const uint32_t tc = (cnt - t0 < BM) ? (cnt - t0) : BM;
+    const uint32_t row_base = blockIdx.x * 64u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t tx = tid & 15u;  // owns rows n = 16*j + tx
+    const uint32_t ty = tid >> 4;   // owns tokens m = TPT*ty + i
+    const uint32_t num_groups = hidden_size >> 4;
+    const uint32_t row_bytes = hidden_size >> 1;
+    const uint8_t* slot = unique_slots[u_idx];
+    const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + meta_off);
+    const float g_sc2h = 0.5f * meta->gate_weight_scale2;  // 0.5 = the E2M1 code x2 fold
+    const float u_sc2h = 0.5f * meta->up_weight_scale2;
+    const int32_t* x_q8_i32 = reinterpret_cast<const int32_t*>(x_q8);
+    const uint32_t x_words = hidden_size >> 2;
+    const uint32_t x_nsc = hidden_size >> 5;
+    const bool has_softcap = (gate_softcap > 0.0f || up_softcap > 0.0f);
+
+    __shared__ Sm61TiledGuSmem<BM> sm;
+
+    if (tid < tc) sm.tok[tid] = pair_tok[off + t0 + tid];
+    __syncthreads();
+
+    float acc_g[TPT][4];
+    float acc_u[TPT][4];
+#pragma unroll
+    for (int i = 0; i < static_cast<int>(TPT); ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc_g[i][j] = 0.f;
+            acc_u[i][j] = 0.f;
+        }
+    }
+
+    for (uint32_t k0 = 0; k0 < hidden_size; k0 += 32u) {
+        for (uint32_t idx = tid; idx < BM * 8u; idx += 256u) {
+            const uint32_t m = idx >> 3;
+            const uint32_t kv = idx & 7u;
+            sm.A[kv][m] = (m < tc) ? __ldg(&x_q8_i32[static_cast<size_t>(sm.tok[m]) * x_words + (k0 >> 2) + kv]) : 0;
+        }
+        for (uint32_t idx = tid; idx < BM; idx += 256u) {
+            sm.Asc[idx] = (idx < tc) ? __ldg(&x_sc[static_cast<size_t>(sm.tok[idx]) * x_nsc + (k0 >> 5)]) : 0.0f;
+        }
+        // 256 groups exactly: warps 0-3 unpack gate, warps 4-7 unpack up (n = 0..63, g = 0..1).
+        {
+            const bool is_up = (tid >= 128u);
+            const uint32_t n = (tid & 127u) >> 1;
+            const uint32_t g = tid & 1u;
+            const uint32_t kg = (k0 >> 4) + g;
+            int w[4];
+            if (!is_up) {
+                const uint8_t* row = slot + gate_data_off + static_cast<size_t>(row_base + n) * row_bytes;
+                fp4x16_to_i8x4(reinterpret_cast<const uint2*>(row)[kg], w);
+                const uint8_t gsw = slot[gate_scale_off + static_cast<size_t>(row_base + n) * num_groups + kg];
+                sm.Bgsc[g][n] = ue4m3_to_f32_fast(gsw & 0x7Fu) * g_sc2h;
+                sm.Bg[g * 4u + 0u][n] = w[0];
+                sm.Bg[g * 4u + 1u][n] = w[1];
+                sm.Bg[g * 4u + 2u][n] = w[2];
+                sm.Bg[g * 4u + 3u][n] = w[3];
+            } else {
+                const uint8_t* row = slot + up_data_off + static_cast<size_t>(row_base + n) * row_bytes;
+                fp4x16_to_i8x4(reinterpret_cast<const uint2*>(row)[kg], w);
+                const uint8_t usw = slot[up_scale_off + static_cast<size_t>(row_base + n) * num_groups + kg];
+                sm.Busc[g][n] = ue4m3_to_f32_fast(usw & 0x7Fu) * u_sc2h;
+                sm.Bu[g * 4u + 0u][n] = w[0];
+                sm.Bu[g * 4u + 1u][n] = w[1];
+                sm.Bu[g * 4u + 2u][n] = w[2];
+                sm.Bu[g * 4u + 3u][n] = w[3];
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (uint32_t g = 0u; g < 2u; ++g) {
+            int32_t dg[TPT][4];
+            int32_t du[TPT][4];
+#pragma unroll
+            for (int i = 0; i < static_cast<int>(TPT); ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    dg[i][j] = 0;
+                    du[i][j] = 0;
+                }
+            }
+#pragma unroll
+            for (uint32_t kv = 4u * g; kv < 4u * g + 4u; ++kv) {
+#pragma unroll
+                for (int i = 0; i < static_cast<int>(TPT); ++i) {
+                    const uint32_t m = TPT * ty + static_cast<uint32_t>(i);
+                    const int32_t xv = sm.A[kv][m];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t n = 16u * static_cast<uint32_t>(j) + tx;
+                        dg[i][j] = __dp4a(sm.Bg[kv][n], xv, dg[i][j]);
+                        du[i][j] = __dp4a(sm.Bu[kv][n], xv, du[i][j]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < static_cast<int>(TPT); ++i) {
+                const uint32_t m = TPT * ty + static_cast<uint32_t>(i);
+                const float xsc = sm.Asc[m];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t n = 16u * static_cast<uint32_t>(j) + tx;
+                    acc_g[i][j] = fmaf(static_cast<float>(dg[i][j]), xsc * sm.Bgsc[g][n], acc_g[i][j]);
+                    acc_u[i][j] = fmaf(static_cast<float>(du[i][j]), xsc * sm.Busc[g][n], acc_u[i][j]);
+                }
+            }
+        }
+        if (k0 + 32u < hidden_size) __syncthreads();
+    }
+
+    // Fused SwiGLU + per-16 q8 quantize: the 16 lanes tx = 0..15 of a ty half-warp hold the
+    // exact 16 consecutive inter rows of one token, so the amax is a 16-lane shuffle reduction.
+#pragma unroll
+    for (int i = 0; i < static_cast<int>(TPT); ++i) {
+        const uint32_t m = TPT * ty + static_cast<uint32_t>(i);
+        if (m >= tc) continue;
+        const uint32_t pair_idx = off + t0 + m;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float gv = acc_g[i][j];
+            const float uv = acc_u[i][j];
+            if (has_softcap) {
+                gv = gated_swiglu_act(gv, uv, gate_softcap, up_softcap);  // already full value
+            } else {
+                gv = (gv / (1.0f + expf(-gv))) * uv;
+            }
+            float am = fabsf(gv);
+            const uint32_t shfl_mask = (ty & 1u) ? 0xffff0000u : 0x0000ffffu;
+            am = fmaxf(am, __shfl_xor_sync(shfl_mask, am, 8, 16));
+            am = fmaxf(am, __shfl_xor_sync(shfl_mask, am, 4, 16));
+            am = fmaxf(am, __shfl_xor_sync(shfl_mask, am, 2, 16));
+            am = fmaxf(am, __shfl_xor_sync(shfl_mask, am, 1, 16));
+            const bool nz = (am > 1e-30f);
+            const float inv = nz ? (127.0f / am) : 0.0f;
+            int q = __float2int_rn(gv * inv);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            inter_q8[static_cast<size_t>(pair_idx) * inter_size + row_base + 16u * static_cast<uint32_t>(j) + tx] =
+                static_cast<uint8_t>(q);
+            if (tx == 0u) {
+                inter_sc[static_cast<size_t>(pair_idx) * (inter_size >> 4) +
+                         (row_base >> 4) + static_cast<uint32_t>(j)] = nz ? (am / 127.0f) : 1.0f;
+            }
+        }
+    }
+}
+
+template <uint32_t BM>
+__global__ void __launch_bounds__(256, 2)
+nvfp4_grouped_down_tiled_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique_slots,
+                                            const uint32_t* __restrict__ unique_off,
+                                            const uint32_t* __restrict__ unique_cnt,
+                                            const uint32_t* __restrict__ pair_tok,
+                                            const float* __restrict__ pair_w,
+                                            const uint8_t* __restrict__ inter_q8,
+                                            const float* __restrict__ inter_sc,
+                                            float* __restrict__ out,
+                                            uint32_t hidden_size,
+                                            uint32_t inter_size,
+                                            uint64_t down_data_off,
+                                            uint64_t down_scale_off,
+                                            uint64_t meta_off,
+                                            const uint32_t* __restrict__ num_unique_dev) {
+    static_assert(BM % 16u == 0u && BM <= 64u, "BM must be a multiple of 16 (16 token rows)");
+    constexpr uint32_t TPT = BM / 16u;
+    const uint32_t u_idx = blockIdx.y;
+    if (num_unique_dev && u_idx >= *num_unique_dev) return;
+    const uint32_t off = unique_off[u_idx];
+    const uint32_t cnt = unique_cnt[u_idx];
+    if (cnt == 0) return;
+    const uint32_t t0 = blockIdx.z * BM;
+    if (t0 >= cnt) return;
+    const uint32_t tc = (cnt - t0 < BM) ? (cnt - t0) : BM;
+    const uint32_t row_base = blockIdx.x * 64u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t tx = tid & 15u;  // owns rows n = 16*j + tx
+    const uint32_t ty = tid >> 4;   // owns tokens m = TPT*ty + i
+    const uint32_t num_groups = inter_size >> 4;
+    const uint32_t row_bytes = inter_size >> 1;
+    const uint8_t* slot = unique_slots[u_idx];
+    const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + meta_off);
+    const float d_sc2 = meta->down_weight_scale2;
+    const int32_t* inter_i32 = reinterpret_cast<const int32_t*>(inter_q8);
+    const uint32_t inter_words = inter_size >> 2;
+
+    __shared__ Sm61TiledDownSmem<BM> sm;
+
+    if (tid < tc) {
+        sm.tok[tid] = pair_tok[off + t0 + tid];
+        sm.w[tid] = pair_w[off + t0 + tid] * d_sc2;
+    }
+    __syncthreads();
+
+    float acc[TPT][4];
+#pragma unroll
+    for (int i = 0; i < static_cast<int>(TPT); ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.f;
+    }
+
+    for (uint32_t k0 = 0; k0 < inter_size; k0 += 32u) {
+        for (uint32_t idx = tid; idx < BM * 8u; idx += 256u) {
+            const uint32_t m = idx >> 3;
+            const uint32_t kv = idx & 7u;
+            sm.A[kv][m] = (m < tc)
+                ? __ldg(&inter_i32[static_cast<size_t>(off + t0 + m) * inter_words + (k0 >> 2) + kv])
+                : 0;
+        }
+        for (uint32_t idx = tid; idx < BM * 2u; idx += 256u) {
+            const uint32_t m = idx >> 1;
+            const uint32_t g = idx & 1u;
+            sm.Asc[g][m] = (m < tc)
+                ? __ldg(&inter_sc[static_cast<size_t>(off + t0 + m) * num_groups + (k0 >> 4) + g])
+                : 0.0f;
+        }
+        if (tid < 128u) {
+            const uint32_t n = tid >> 1;
+            const uint32_t g = tid & 1u;
+            const uint32_t kg = (k0 >> 4) + g;
+            const uint32_t row = row_base + n;
+            int w[4];
+            fp4x16_to_i8x4(reinterpret_cast<const uint2*>(
+                               slot + down_data_off + static_cast<size_t>(row) * row_bytes)[kg], w);
+            const uint8_t dsw = slot[down_scale_off + static_cast<size_t>(row) * num_groups + kg];
+            sm.Bsc[g][n] = ue4m3_to_f32_fast(dsw & 0x7Fu) * 0.5f;
+            sm.B[g * 4u + 0u][n] = w[0];
+            sm.B[g * 4u + 1u][n] = w[1];
+            sm.B[g * 4u + 2u][n] = w[2];
+            sm.B[g * 4u + 3u][n] = w[3];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (uint32_t g = 0u; g < 2u; ++g) {
+            int32_t d[TPT][4];
+#pragma unroll
+            for (int i = 0; i < static_cast<int>(TPT); ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) d[i][j] = 0;
+            }
+#pragma unroll
+            for (uint32_t kv = 4u * g; kv < 4u * g + 4u; ++kv) {
+#pragma unroll
+                for (int i = 0; i < static_cast<int>(TPT); ++i) {
+                    const uint32_t m = TPT * ty + static_cast<uint32_t>(i);
+                    if (m >= tc) continue;
+                    const int32_t xv = sm.A[kv][m];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t n = 16u * static_cast<uint32_t>(j) + tx;
+                        d[i][j] = __dp4a(sm.B[kv][n], xv, d[i][j]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < static_cast<int>(TPT); ++i) {
+                const uint32_t m = TPT * ty + static_cast<uint32_t>(i);
+                if (m >= tc) continue;
+                const float isc = sm.Asc[g][m];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t n = 16u * static_cast<uint32_t>(j) + tx;
+                    acc[i][j] = fmaf(static_cast<float>(d[i][j]), isc * sm.Bsc[g][n], acc[i][j]);
+                }
+            }
+        }
+        if (k0 + 32u < inter_size) __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < static_cast<int>(TPT); ++i) {
+        const uint32_t m = TPT * ty + static_cast<uint32_t>(i);
+        if (m >= tc) continue;
+        const float w = sm.w[m];
+        const uint32_t tok = sm.tok[m];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            atomicAdd(&out[static_cast<size_t>(tok) * hidden_size + row_base + 16u * static_cast<uint32_t>(j) + tx],
+                      acc[i][j] * w);
+        }
+    }
+}
+
+static bool sm61_moe_tiled_enabled() {
+    // Read per call (cheap next to a kernel launch) so tests can A/B in-process.
+    const char* env = std::getenv("EXTENSA_SM61_MOE_TILED");
+    return !(env != nullptr && std::atoi(env) == 0);
 }
 
 // sm_61 conflict-free shared-memory FP32-staged grouped NVFP4 Gate + Up + SwiGLU kernel (FP16 input fallback).
@@ -2598,7 +2950,8 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
                                     bool x_q8_ready,
                                     const uint32_t* num_unique_dev,
                                     float gate_softcap,
-                                    float up_softcap) {
+                                    float up_softcap,
+                                    uint32_t max_cnt) {
     auto cs = static_cast<cudaStream_t>(stream);
     cudaError_t e = cudaSuccess;
     if (zero_out) {
@@ -2624,8 +2977,20 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
         }
     }
     const dim3 grid_gu(inter_size / 16u, num_unique);
+    // P4: prefill tiles (batch > 16, some expert with >= 16 routed tokens) run the register-tiled
+    // GEMM; decode, small waves, and callers without a host-known max count keep the TC_MAX kernels.
+    const uint32_t eff_max_cnt = max_cnt;
+    const bool use_tiled_moe = (batch > 16u) && (eff_max_cnt >= 16u) && ((hidden_size & 63u) == 0u) &&
+                               ((inter_size & 63u) == 0u) && sm61_moe_tiled_enabled();
     // Decode (batch <= 8): TC_MAX=8 halves acc registers (higher occupancy); prefill keeps 16.
-    if (has_softcap) {
+    if (use_tiled_moe) {
+        const dim3 grid_gu_t(inter_size / 64u, num_unique, (eff_max_cnt + 31u) / 32u);
+        nvfp4_grouped_gate_up_tiled_q8_dp4a_sm61_kernel<32u><<<grid_gu_t, 256u, 0, cs>>>(
+            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
+            x_q8_scratch, x_sc_scratch, inter_q8, inter_sc, hidden_size, inter_size,
+            gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,
+            gate_softcap, up_softcap);
+    } else if (has_softcap) {
         if (batch <= 8u) {
             nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel<true, 8u><<<grid_gu, 256u, 0, cs>>>(
                 unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
@@ -2658,7 +3023,13 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
         return false;
     }
     const dim3 grid_d(hidden_size / 16u, num_unique);
-    if (batch <= 8u) {
+    if (use_tiled_moe) {
+        const dim3 grid_d_t(hidden_size / 64u, num_unique, (eff_max_cnt + 31u) / 32u);
+        nvfp4_grouped_down_tiled_q8_dp4a_sm61_kernel<32u><<<grid_d_t, 256u, 0, cs>>>(
+            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
+            inter_q8, inter_sc, out_dev, hidden_size, inter_size,
+            down_data_off, down_scale_off, meta_off, num_unique_dev);
+    } else if (batch <= 8u) {
         nvfp4_grouped_down_q8_dp4a_sm61_kernel<8u><<<grid_d, 256u, 0, cs>>>(
             unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
             inter_q8, inter_sc, out_dev, hidden_size, inter_size,

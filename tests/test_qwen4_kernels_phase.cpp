@@ -844,6 +844,113 @@ void test_phase4_dflash2_kernels() {
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_sm61_moe_tiled_impl(const uint32_t* counts, uint32_t n_experts, uint32_t batch,
+                                     float gate_softcap, float up_softcap, const char* label) {
+    using namespace extensa;
+    using S = models::qwen4_moe::Qwen4A3BShape;
+    constexpr uint32_t hidden = S::kHiddenSize;
+    constexpr uint32_t inter = S::kMoeInter;
+    struct MetaPod {
+        float gate_input_scale;
+        float gate_weight_scale2;
+        float up_input_scale;
+        float up_weight_scale2;
+        float down_input_scale;
+        float down_weight_scale2;
+    };
+    std::string err;
+    uint32_t total_pairs = 0u, max_cnt = 0u;
+    std::vector<uint32_t> uoff(n_experts);
+    for (uint32_t u = 0; u < n_experts; ++u) {
+        uoff[u] = total_pairs;
+        total_pairs += counts[u];
+        max_cnt = std::max(max_cnt, counts[u]);
+    }
+    VramArena vram;
+    EXTENSA_ASSERT_MSG(vram.init(96ull << 20, err), err.c_str());
+    std::mt19937 rng(4077);
+    std::vector<uint8_t> h_slots(static_cast<size_t>(n_experts) * S::kExpertSlotBytes);
+    for (auto& v : h_slots) v = static_cast<uint8_t>(rng());
+    for (uint32_t u = 0; u < n_experts; ++u) {
+        uint8_t* slot = h_slots.data() + static_cast<size_t>(u) * S::kExpertSlotBytes;
+        for (uint64_t i = 0; i < S::kGateScaleBytes; ++i) slot[S::kGateScaleOff + i] &= 0x7Fu;
+        for (uint64_t i = 0; i < S::kUpScaleBytes; ++i) slot[S::kUpScaleOff + i] &= 0x7Fu;
+        for (uint64_t i = 0; i < S::kDownScaleBytes; ++i) slot[S::kDownScaleOff + i] &= 0x7Fu;
+        const MetaPod meta{1.0f, 0.75f + 0.1f * static_cast<float>(u), 1.0f, 0.5f + 0.05f * static_cast<float>(u),
+                           1.0f, 1.25f - 0.1f * static_cast<float>(u)};
+        std::memcpy(slot + S::kMetaOff, &meta, sizeof(meta));
+    }
+    auto* d_slots = static_cast<uint8_t*>(vram.alloc(static_cast<uint64_t>(n_experts) * S::kExpertSlotBytes, 256));
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_slots, h_slots.data(), h_slots.size(), err), err.c_str());
+    std::vector<const uint8_t*> h_ptr(n_experts);
+    for (uint32_t u = 0; u < n_experts; ++u) h_ptr[u] = d_slots + static_cast<size_t>(u) * S::kExpertSlotBytes;
+    auto* d_ptr = static_cast<const uint8_t**>(vram.alloc(n_experts * sizeof(void*), 256));
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ptr, h_ptr.data(), n_experts * sizeof(void*), err), err.c_str());
+    auto* d_uoff = static_cast<uint32_t*>(vram.alloc(n_experts * 4u, 256));
+    auto* d_ucnt = static_cast<uint32_t*>(vram.alloc(n_experts * 4u, 256));
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uoff, uoff.data(), n_experts * 4u, err), err.c_str());
+    std::vector<uint32_t> h_cnt(counts, counts + n_experts);
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ucnt, h_cnt.data(), n_experts * 4u, err), err.c_str());
+    std::vector<uint32_t> h_ptok(total_pairs);
+    std::vector<float> h_pw(total_pairs);
+    uint32_t p = 0;
+    for (uint32_t u = 0; u < n_experts; ++u) {
+        for (uint32_t i = 0; i < counts[u]; ++i, ++p) {
+            h_ptok[p] = (i * 37u + u * 11u + i * i) % batch;
+            h_pw[p] = 0.1f + 0.9f * static_cast<float>(rng() & 1023u) / 1023.0f;
+        }
+    }
+    auto* d_ptok = static_cast<uint32_t*>(vram.alloc(total_pairs * 4u, 256));
+    auto* d_pw = static_cast<float*>(vram.alloc(total_pairs * 4u, 256));
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ptok, h_ptok.data(), total_pairs * 4u, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pw, h_pw.data(), total_pairs * 4u, err), err.c_str());
+    std::vector<float> h_x(static_cast<size_t>(batch) * hidden);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.0131f);
+    auto* d_x = static_cast<float*>(vram.alloc(static_cast<size_t>(batch) * hidden * 4u, 256));
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * 4u, err), err.c_str());
+    auto* d_xq8 = static_cast<uint8_t*>(vram.alloc(static_cast<size_t>(batch) * hidden, 256));
+    auto* d_xsc = static_cast<float*>(vram.alloc(static_cast<size_t>(batch) * (hidden >> 5) * 4u, 256));
+    auto* d_iq8 = static_cast<uint8_t*>(vram.alloc(static_cast<size_t>(total_pairs) * inter, 256));
+    auto* d_isc = static_cast<float*>(vram.alloc(static_cast<size_t>(total_pairs) * (inter >> 4) * 4u, 256));
+    auto* d_out_t = static_cast<float*>(vram.alloc(static_cast<size_t>(batch) * hidden * 4u, 256));
+    auto* d_out_r = static_cast<float*>(vram.alloc(static_cast<size_t>(batch) * hidden * 4u, 256));
+    auto run = [&](bool tiled, float* out) {
+        setenv("EXTENSA_SM61_MOE_TILED", tiled ? "1" : "0", 1);
+        EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped_q8(
+                               d_ptr, d_uoff, d_ucnt, n_experts, d_ptok, d_pw,
+                               d_x, d_xq8, d_xsc, d_iq8, d_isc, out,
+                               batch, hidden, inter,
+                               S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                               S::kDownDataOff, S::kDownScaleOff, S::kMetaOff, nullptr, err,
+                               /*zero_out=*/true, /*x_q8_ready=*/false, /*num_unique_dev=*/nullptr,
+                               gate_softcap, up_softcap, tiled ? max_cnt : 0u),
+                           err.c_str());
+        unsetenv("EXTENSA_SM61_MOE_TILED");
+    };
+    run(true, d_out_t);
+    run(false, d_out_r);
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+    std::vector<float> h_t(static_cast<size_t>(batch) * hidden), h_r(static_cast<size_t>(batch) * hidden);
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_t.data(), d_out_t, h_t.size() * 4u, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_r.data(), d_out_r, h_r.size() * 4u, err), err.c_str());
+    double max_diff = 0.0, max_ref = 1e-6;
+    for (size_t i = 0; i < h_t.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(static_cast<double>(h_t[i]) - h_r[i]));
+        max_ref = std::max(max_ref, std::fabs(static_cast<double>(h_r[i])));
+    }
+    EXTENSA_ASSERT_MSG(max_diff / max_ref < 2e-3, "sm61 tiled MoE parity failed");
+    std::printf("[PASS] sm61_moe_tiled_parity %s (counts n=%u max=%u batch=%u rel=%.2e)\n",
+                label, n_experts, max_cnt, batch, max_diff / max_ref);
+}
+
+void test_sm61_moe_tiled_parity() {
+    const uint32_t counts[9] = {1u, 15u, 16u, 31u, 32u, 33u, 64u, 128u, 200u};
+    test_sm61_moe_tiled_impl(counts, 9u, 256u, 0.0f, 0.0f, "uneven");
+    test_sm61_moe_tiled_impl(counts, 9u, 256u, 7.0f, 7.0f, "softcap");
+}
+#endif  // EXTENSA_MODEL_QWEN4_MOE
+
 void test_phase6_kernels() {
     using namespace extensa;
     std::string err;

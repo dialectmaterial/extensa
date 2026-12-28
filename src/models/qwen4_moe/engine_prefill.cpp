@@ -1452,6 +1452,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         uint32_t p0{0};
         uint32_t np{0};
         uint32_t min_cnt{0xFFFFFFFFu};
+        uint32_t max_cnt{0u};
         uint32_t stage_buf{0};
         bool prefetched{false};
         bool first_for_buf{true};
@@ -3097,6 +3098,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                     ++cur.nu;
                     cur.np += cnt;
                     cur.min_cnt = std::min(cur.min_cnt, cnt);
+                    cur.max_cnt = std::max(cur.max_cnt, cnt);
                 }
                 if (cur.nu > 0) res_waves.push_back(cur);
             }
@@ -3157,6 +3159,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                     ++cur.nu;
                     cur.np += cnt;
                     cur.min_cnt = std::min(cur.min_cnt, cnt);
+                    cur.max_cnt = std::max(cur.max_cnt, cnt);
                 }
                 if (cur.nu > 0u) {
                     cur.last_for_buf = true;
@@ -3198,6 +3201,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                         });
                     }
                     uint32_t local_np = 0u;
+                    uint32_t local_max = 0u;
                     for (uint32_t oi = 0u; oi < cur.nu; ++oi) {
                         const uint32_t slot_pos = local_ord[oi];
                         const uint32_t e = cur.gids[slot_pos] - l * S::kNumExperts;
@@ -3209,7 +3213,9 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                         ++u_cur;
                         p_cur += cnt;
                         local_np += cnt;
+                        local_max = std::max(local_max, cnt);
                     }
+                    cur.max_cnt = local_max;
                     miss_waves.push_back(cur);
                 };
                 for (uint32_t e = 0; e < S::kNumExperts; ++e) {
@@ -3335,7 +3341,11 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                                                          el.down_data_off, el.down_scale_off,
                                                          el.meta_off, stream_, err,
                                                          /*zero_out=*/!out_zeroed,
-                                                         /*x_q8_ready=*/x_q8_ready)) {
+                                                         /*x_q8_ready=*/x_q8_ready,
+                                                         /*num_unique_dev=*/nullptr,
+                                                         /*gate_softcap=*/0.0f,
+                                                         /*up_softcap=*/0.0f,
+                                                         /*max_cnt=*/w.max_cnt)) {
                     return false;
                 }
                 out_zeroed = true;
@@ -3459,6 +3469,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
             MoeWave wave{};
             wave.nu = S::kNumExperts;
             wave.min_cnt = 0;  // non-opt dispatch must allow the small-count path
+            // wave.max_cnt stays 0: tiled dispatch needs a host-known max count.
             for (uint32_t p = 0; p < total_pairs_cap; p += wave_cap) {
                 wave.np = std::min(wave_cap, total_pairs_cap - p);
                 if (!ops::moe_build_all_vram_prefill_routing(

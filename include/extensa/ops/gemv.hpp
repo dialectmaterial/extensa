@@ -553,7 +553,10 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
                                     bool x_q8_ready = false,
                                     const uint32_t* num_unique_dev = nullptr,
                                     float gate_softcap = 0.0f,
-                                    float up_softcap = 0.0f);
+                                    float up_softcap = 0.0f,
+                                    // max routed tokens on any one expert of this call; enables
+                                    // the P4 register-tiled prefill kernel when >= 16 (0 = fallback).
+                                    uint32_t max_cnt = 0u);
 
 // Device-side exactness check of the dual-PRMT E2M1->int8 LUT: writes 32 int32 (16 codes x 2 words,
 // each word = 4 bytes of the repeated code) so unit tests can assert every code maps to 2x magnitude.

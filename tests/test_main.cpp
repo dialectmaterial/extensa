@@ -1749,6 +1749,7 @@ int main(int argc, char** argv) {
     test_stream_aux_overlapped_gdn_commit();
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();
+    test_sm61_moe_tiled_parity();
     test_dflash2_host_fallback_d2h_gpu();
     test_phase6_kernels();
     test_phase8_elastic_paged_kv();
