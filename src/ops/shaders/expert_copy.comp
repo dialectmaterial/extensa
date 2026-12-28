@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "layer_refs.glsl"
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UVec4s { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer CopyList {
+    uvec4 groups;
+    uvec4 experts[];  // addresses to read and to write
+};
+layout(push_constant) uniform Push { CopyList list; uint vectors; } pc;
+
+// Move one expert per row of workgroups from the staging buffer to VRAM. The
+// host fills the list after the commands are recorded, which a buffer copy
+// does not allow.
+void main() {
+    uvec4 expert = pc.list.experts[gl_WorkGroupID.y];
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.vectors) UVec4s(expert.zw).v[i] = UVec4s(expert.xy).v[i];
+}

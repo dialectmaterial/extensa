@@ -1,0 +1,32 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "layer_refs.glsl"
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Push {
+    Vec4s norm, conv, gated, history, residual;
+    // Bit 0 starts from an empty history. Bit 1 leaves the history as it is, and
+    // bit 2 then moves it past the first tokens of that dispatch.
+    uint batch, flags;
+} pc;
+
+// Causal four-tap convolution with dilation 3, then the PLE residual write.
+void main() {
+    uint c = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x;
+    vec4 h[9];
+    for (uint i = 0; i < 9; ++i)
+        h[i] = (pc.flags & 1u) != 0u ? vec4(0) : pc.history.v[i * 2048u + c];
+    mat4 w = mat4(pc.conv.v[4u*c], pc.conv.v[4u*c+1u], pc.conv.v[4u*c+2u], pc.conv.v[4u*c+3u]);
+    for (uint t = 0; t < pc.batch; ++t) {
+        vec4 x = pc.norm.v[t * 2048u + c];
+        vec4 a;
+        for (int j = 0; j < 4; ++j) a[j] = dot(vec4(h[0][j], h[3][j], h[6][j], x[j]), w[j]);
+        if ((pc.flags & 4u) == 0u) pc.residual.v[t * 2048u + c] += pc.gated.v[t * 2048u + c] + a / (1.0 + exp(-a));
+        for (uint i = 0; i < 8; ++i) h[i] = h[i + 1u];
+        h[8] = x;
+    }
+    if ((pc.flags & 2u) != 0u) return;
+    for (uint i = 0; i < 9; ++i) pc.history.v[i * 2048u + c] = h[i];
+}

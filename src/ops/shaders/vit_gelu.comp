@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// x = gelu(x + bias), on rows of `dim` vec4. The blocks use the tanh form of
+// GELU, the merger the exact one.
+layout(local_size_x = 32) in;
+#include "layer_refs.glsl"
+layout(push_constant) uniform Push { Vec4s x, bias; uint dim, exact; } pc;
+
+// Written as v times a logistic function, which cannot overflow.
+vec4 gelu_tanh(vec4 v) {
+    return v / (1.0 + exp(-1.5957691216057308 * (v + 0.044715 * v * v * v)));
+}
+
+// erf from Abramowitz and Stegun 7.1.26, within 1.5e-7.
+vec4 gelu_exact(vec4 v) {
+    vec4 z = abs(v) * 0.7071067811865476, t = 1.0 / (1.0 + 0.3275911 * z);
+    vec4 tail = 0.5 * exp(-z * z) * t *
+                (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    return v * mix(1.0 - tail, tail, lessThan(v, vec4(0)));
+}
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    if (j >= pc.dim) return;
+    uint i = gl_WorkGroupID.y * pc.dim + j;
+    vec4 v = pc.x.v[i] + pc.bias.v[j];
+    pc.x.v[i] = pc.exact != 0u ? gelu_exact(v) : gelu_tanh(v);
+}

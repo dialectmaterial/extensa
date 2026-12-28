@@ -1,0 +1,58 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "layer_refs.glsl"
+#include "nvfp4_common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Push { Vec4s x; F32s y; Plan plan; } pc;
+
+// The arithmetic of expert_down for 8 rows and 8 tokens per subgroup.
+#include "gemm_common.glsl"
+
+void main() {
+    uint u = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
+    uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * ROWS;
+    uvec2 addr = pc.plan.experts[u];
+    U32s w = U32s(addr);  // Qwen4A3BShape expert slot, in words
+    float down_scale = uintBitsToFloat(w.v[442368u + 5u]) * HIDDEN_UP;
+    uint words[2u * ROWS];
+    float scale[2u * ROWS];
+    [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+        uint scales = lane < 8u ? w.v[425984u + (row0 + r) * 8u + lane] : 0u;
+        [[unroll]] for (uint p = 0u; p < 2u; ++p) {
+            uint g = 16u * p + (lane >> 1);
+            words[2u * r + p] = w.v[294912u + (row0 + r) * 64u + p * 32u + lane];
+            scale[2u * r + p] = decode_ue4m3((subgroupShuffle(scales, g >> 2) >> ((g & 3u) << 3)) & 255u) * down_scale;
+        }
+    }
+    uint first = pc.plan.first[u], count = pc.plan.count[u];
+    for (uint k0 = 0u; k0 < count; k0 += TOKENS) {
+        uint pair[TOKENS];
+        [[unroll]] for (uint t = 0u; t < TOKENS; ++t) pair[t] = pc.plan.pairs[first + min(k0 + t, count - 1u)];
+        [[unroll]] for (uint i = 0u; i < SUMS; ++i) sum[i] = 0.0;
+        [[unroll]] for (uint p = 0u; p < 2u; ++p) {
+            f16vec4 xa[TOKENS], xb[TOKENS];
+            [[unroll]] for (uint t = 0u; t < TOKENS; ++t) {
+                uint at = pair[t] * 128u + (lane << 1) + p * 64u;
+                xa[t] = f16vec4(pc.x.v[at]);
+                xb[t] = f16vec4(pc.x.v[at + 1u]);
+            }
+            [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+                uint word = words[2u * r + p];
+                f16vec4 wa = decode_e2m1x4(word), wb = decode_e2m1x4(word >> 16);
+                [[unroll]] for (uint t = 0u; t < TOKENS; ++t)
+                    sum[r * TOKENS + t] = fma(dot8(wa, wb, xa[t], xb[t]), scale[2u * r + p], sum[r * TOKENS + t]);
+            }
+        }
+        reduce_sums();
+        [[unroll]] for (uint k = 0u; k < SUMS / 32u; ++k) {
+            uint i = first_total() + k, t = i % TOKENS;
+            if (k0 + t < count) pc.y.v[pair[t] * 2048u + row0 + i / TOKENS] = sum[k];
+        }
+    }
+}

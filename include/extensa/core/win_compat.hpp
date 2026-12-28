@@ -141,6 +141,19 @@ inline void advise_hugepage(void* p, size_t size) {
 // Host RAM & disk space queries
 // ---------------------------------------------------------------------------
 
+// Whether the system would reserve this much more. Windows grows an automatic page
+// file on demand, so only a try tells. Nothing is kept, and no RAM is used.
+inline bool can_reserve_bytes(uint64_t bytes) {
+#ifdef _WIN32
+    void* p = ::VirtualAlloc(nullptr, static_cast<SIZE_T>(bytes), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (p) ::VirtualFree(p, 0, MEM_RELEASE);
+    return p != nullptr;
+#else
+    (void)bytes;
+    return true;
+#endif
+}
+
 inline void query_host_mem_bytes(uint64_t& total_bytes, uint64_t& available_bytes, uint64_t& swap_free_bytes) {
     total_bytes = 0;
     available_bytes = 0;
@@ -165,6 +178,20 @@ inline void query_host_mem_bytes(uint64_t& total_bytes, uint64_t& available_byte
         else if (key == "MemAvailable:") available_bytes = kb * 1024ull;
         else if (key == "SwapFree:") swap_free_bytes = kb * 1024ull;
     }
+#endif
+}
+
+// Memory that Windows still accepts to reserve before it has to grow its page file.
+// It can be less than the free RAM. Elsewhere, free RAM plus free swap.
+inline uint64_t query_reservable_bytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    return ::GlobalMemoryStatusEx(&ms) ? static_cast<uint64_t>(ms.ullAvailPageFile) : 0ull;
+#else
+    uint64_t total = 0, available = 0, swap = 0;
+    query_host_mem_bytes(total, available, swap);
+    return available + swap;
 #endif
 }
 

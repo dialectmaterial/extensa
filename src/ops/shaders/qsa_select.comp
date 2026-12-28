@@ -1,0 +1,69 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#define LOCAL_SIZE 256
+#include "qsa_common.glsl"
+
+shared uint above[8], equal[8];
+
+uint total_above() {
+    uint sum = 0;
+    for (uint i = 0; i < 8u; ++i) sum += above[i];
+    return sum;
+}
+
+// Keep exactly the highest scores for one token. Equal scores favour the lower
+// block, and the output is ascending.
+void main() {
+    uint t = gl_WorkGroupID.x, len = position + t + 1u, group = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    if (len <= BUDGET) return;
+    uint blocks = len >> 2, need = (BUDGET - (len & 3u)) >> 2;
+    // Each subgroup owns one contiguous range of blocks.
+    uint rows = (blocks + 255u) / 256u, first = group * rows * 32u + lane;
+    uint base = t * pc.stride;
+
+    // Scores are never negative, so their bit patterns sort like the values.
+    // Find the largest threshold that at least `need` blocks reach.
+#define SCORE_BITS(b) ((b) < blocks && pc.scores.v[base + (b)] > 0.0 ? floatBitsToUint(pc.scores.v[base + (b)]) : 0u)
+    uint threshold = 0u;
+    for (int bit = 30; bit >= 0; --bit) {
+        uint candidate = threshold | (1u << bit), n = 0u;
+        for (uint r = 0; r < rows; ++r) n += uint(SCORE_BITS(first + r * 32u) >= candidate);
+        n = subgroupAdd(n);
+        if (lane == 0u) above[group] = n;
+        barrier();
+        if (total_above() >= need) threshold = candidate;
+        barrier();
+    }
+
+    uint gt = 0u, eq = 0u;
+    for (uint r = 0; r < rows; ++r) {
+        uint b = first + r * 32u, s = SCORE_BITS(b);
+        gt += uint(s > threshold);
+        eq += uint(b < blocks && s == threshold);
+    }
+    gt = subgroupAdd(gt);
+    eq = subgroupAdd(eq);
+    if (lane == 0u) {
+        above[group] = gt;
+        equal[group] = eq;
+    }
+    barrier();
+    uint quota = need - total_above(), at = 0u;  // `quota` equal scores still fit
+    for (uint i = 0; i < group; ++i) {
+        uint taken = min(equal[i], quota);
+        quota -= taken;
+        at += above[i] + taken;
+    }
+    for (uint r = 0; r < rows; ++r) {
+        uint b = first + r * 32u, s = SCORE_BITS(b);
+        bool tie = b < blocks && s == threshold;
+        uint ties = subgroupAdd(uint(tie)), tie_rank = subgroupExclusiveAdd(uint(tie));
+        bool take = s > threshold || (tie && tie_rank < quota);
+        uint rank = subgroupExclusiveAdd(uint(take)), taken = subgroupAdd(uint(take));
+        if (take) pc.selected.v[t * BLOCKS + at + rank] = b;
+        quota -= min(ties, quota);
+        at += taken;
+    }
+}

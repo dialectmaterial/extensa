@@ -398,6 +398,12 @@ std::string decode_param_value(std::string_view raw, ParamType expected) {
     if (expected == ParamType::String) {
         return json_quote(raw);
     }
+    if (expected == ParamType::Boolean) {
+        // The chat template shows earlier calls to the model with Python literals, which it then writes too.
+        const std::string_view word = trim(raw);
+        if (word == "True") return "true";
+        if (word == "False") return "false";
+    }
     const auto parsed = extensa::json::parse(raw);
     if (!parsed.ok || !is_strict_rfc8259_tokens(raw)) {
         std::string recovered;

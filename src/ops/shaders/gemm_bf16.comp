@@ -1,0 +1,34 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "layer_refs.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Push { Vec2s x; F32s y; U32s w; uint pairs, batch; } pc;
+
+#include "gemm_common.glsl"
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS, token0 = gl_WorkGroupID.y * TOKENS;
+    [[unroll]] for (uint i = 0u; i < SUMS; ++i) sum[i] = 0.0;
+    uint x0[TOKENS];
+    [[unroll]] for (uint t = 0u; t < TOKENS; ++t) x0[t] = min(token0 + t, pc.batch - 1u) * pc.pairs;
+    for (uint c = gl_SubgroupInvocationID; c < pc.pairs; c += 32u) {
+        vec2 x[TOKENS];
+        [[unroll]] for (uint t = 0u; t < TOKENS; ++t) x[t] = pc.x.v[x0[t] + c];
+        [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+            uint w = pc.w.v[(row0 + r) * pc.pairs + c];
+            float a = uintBitsToFloat(w << 16), b = uintBitsToFloat(w & 0xffff0000u);
+            [[unroll]] for (uint t = 0u; t < TOKENS; ++t) {
+                uint i = r * TOKENS + t;
+                sum[i] = fma(b, x[t].y, fma(a, x[t].x, sum[i]));
+            }
+        }
+    }
+    reduce_sums();
+    [[unroll]] for (uint k = 0u; k < SUMS / 32u; ++k) {
+        uint i = first_total() + k, token = token0 + i % TOKENS;
+        if (token < pc.batch) pc.y.v[token * gl_NumWorkGroups.x * ROWS + row0 + i / TOKENS] = sum[k];
+    }
+}

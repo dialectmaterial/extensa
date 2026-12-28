@@ -418,6 +418,20 @@ void test_streaming_tool_call_parser() {
         EXTENSA_ASSERT(saw_end_1);
     }
 
+    // 7. Python literals for a boolean, as in the calls that the chat template shows to the model
+    {
+        for (const auto& [word, value] : {std::pair{"True", "true"}, std::pair{"False", "false"}, std::pair{"true", "true"}, std::pair{"TRUE", "\"TRUE\""}}) {
+            StreamingToolCallParser p(&schemas);
+            std::vector<ToolStreamEvent> evs;
+            p.on_tool_open(evs);
+            p.on_text(std::string("\n<function=write>\n<parameter=flag>\n") + word + "\n</parameter>\n<parameter=path>\nTrue\n</parameter>\n</function>\n", evs);
+            p.on_tool_close(evs);
+            p.finish(evs);
+            const std::string expected = std::string("{\"flag\":") + value + ",\"path\":\"True\"}";
+            EXTENSA_ASSERT_MSG(collect_stream_json(evs, 0) == expected, collect_stream_json(evs, 0).c_str());
+        }
+    }
+
     std::printf("[PASS] streaming_tool_call_parser (live 1B/3B split, CRLF, literal tag, types, multi, zero-arg, fallback, cutoff, UTF-8)\n");
 }
 

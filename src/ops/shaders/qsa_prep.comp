@@ -1,0 +1,62 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_common.glsl"
+#include "half_rn.glsl"
+
+float peak(vec4 v) {
+    vec4 a = abs(v);
+    return max(max(a.x, a.y), max(a.z, a.w));
+}
+
+uint quantize(vec4 v, float amax) {
+    float factor = amax > 1e-30 ? 127.0 / amax : 0.0;
+    uvec4 q = uvec4(ivec4(clamp(roundEven(v * factor), -127.0, 127.0))) & 255u;
+    return q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint head = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint pos = position + t;
+    bool is_q = head < 16u;
+    bool is_v = head >= 18u;
+    uint base = is_q ? t * 2048u + head * 128u : t * 128u + (head & 1u) * 64u;
+    vec4 a, b;
+    if (is_v) {
+        a = value[base + lane];
+        b = value[base + lane + 32u];
+    } else {
+        a = is_q ? query_gate[base + lane] : key[base + lane];
+        b = is_q ? query_gate[base + lane + 32u] : key[base + lane + 32u];
+        float inv = inversesqrt(subgroupAdd(dot(a, a) + dot(b, b)) / 256.0 + eps);
+        a *= inv * (is_q ? q_gain[lane] : k_gain[lane]);
+        b *= inv * (is_q ? q_gain[lane + 32u] : k_gain[lane + 32u]);
+        // Partial RoPE pairs dimensions [0,32) with [32,64).
+        vec4 partner = subgroupShuffle(a, lane ^ 8u);
+        if (lane < 16u) {
+            vec4 angle = rope_angle(rope_place(t), lane & 7u);
+            a = a * cos(angle) + (lane < 8u ? -partner : partner) * sin(angle);
+        }
+    }
+    if (is_q) {
+        uint dst = t * 1024u + head * 64u + lane;
+        prepared[dst] = a;
+        prepared[dst + 32u] = b;
+        return;
+    }
+    uint row = (layer_start + pos) * 4u + head - 16u;
+    vec4 maxima = subgroupMax(lane < 16u ? vec4(peak(a), 0, peak(b), 0)
+                                         : vec4(0, peak(a), 0, peak(b)));
+    uint group = lane / 16u;
+    kv[row].data[lane] = quantize(a, maxima[group]);
+    kv[row].data[lane + 32u] = quantize(b, maxima[group + 2u]);
+    if (lane == 0u) {
+        vec4 sc = mix(vec4(1), maxima / 127.0, greaterThan(maxima, vec4(1e-30)));
+        kv[row].scales[0] = half_rn(sc.x) | (half_rn(sc.y) << 16);
+        kv[row].scales[1] = half_rn(sc.z) | (half_rn(sc.w) << 16);
+    }
+}

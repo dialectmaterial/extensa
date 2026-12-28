@@ -1,0 +1,20 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "layer_refs.glsl"
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Push { Vec4s key, query, value, gated; } pc;
+
+// One gate per stream from the signed square root of key . query.
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint t = gl_WorkGroupID.y;
+    uint base = (t * 4u + gl_WorkGroupID.x) * 512u;
+    float sum = 0.0;
+    for (uint j = lane; j < 512u; j += 32u) sum += dot(pc.key.v[base + j], pc.query.v[base + j]);
+    float s = subgroupAdd(sum) * inversesqrt(2048.0);
+    float gate = 1.0 / (1.0 + exp(-sign(s) * sqrt(max(abs(s), 1e-6))));
+    for (uint j = lane; j < 512u; j += 32u) pc.gated.v[base + j] = pc.value.v[t * 512u + j] * gate;
+}

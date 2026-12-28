@@ -1,0 +1,52 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// One 32-lane subgroup per (row, token). BF16 is stored as pairs in
+// little-endian safetensors order and expanded exactly before FP32 FMA.
+layout(local_size_x = 32) in;
+#ifdef VK_LAYER
+#include "layer_refs.glsl"
+layout(push_constant) uniform Push { Vec2s x; F32s y; U32s w; uint pairs; } pc;
+#define xs pc.x.v
+#define ys pc.y.v
+#define weights pc.w.v
+#define pairs pc.pairs
+#else
+layout(std430, binding = 0) readonly buffer Input { vec2 xs[]; };
+layout(std430, binding = 1) writeonly buffer Output { float ys[]; };
+layout(std430, binding = 2) readonly buffer Matrix {
+    uint pairs;
+    uint weights[];
+};
+#endif
+
+// A loop that waits for each load spends about 1 us per turn, so issue COUNT
+// loads at once. The order of the additions does not depend on COUNT.
+#define ADD_COLUMNS(COUNT)                                                     \
+    for (; j + (COUNT - 1u) * 32u < pairs; j += COUNT * 32u) {                 \
+        uint w[COUNT];                                                         \
+        vec2 v[COUNT];                                                         \
+        [[unroll]] for (uint i = 0u; i < COUNT; ++i) {                         \
+            w[i] = weights[row * pairs + j + i * 32u];                         \
+            v[i] = xs[token * pairs + j + i * 32u];                            \
+        }                                                                      \
+        [[unroll]] for (uint i = 0u; i < COUNT; ++i) {                         \
+            sum = fma(uintBitsToFloat(w[i] << 16), v[i].x, sum);               \
+            sum = fma(uintBitsToFloat(w[i] & 0xffff0000u), v[i].y, sum);       \
+        }                                                                      \
+    }
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint token = gl_WorkGroupID.y;
+    float sum = 0.0;
+    uint j = gl_SubgroupInvocationID;
+    ADD_COLUMNS(16u)
+    ADD_COLUMNS(4u)
+    ADD_COLUMNS(1u)
+    float total = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) ys[token * gl_NumWorkGroups.x + row] = total;
+}

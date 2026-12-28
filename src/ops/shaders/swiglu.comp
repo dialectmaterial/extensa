@@ -1,0 +1,14 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "layer_refs.glsl"
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Push { Vec4s gate, up, hidden; } pc;
+
+void main() {
+    uint i = (gl_WorkGroupID.y * 4u + gl_WorkGroupID.x) * 32u + gl_LocalInvocationID.x;
+    vec4 g = pc.gate.v[i];
+    pc.hidden.v[i] = g / (1.0 + exp(-g)) * pc.up.v[i];
+}

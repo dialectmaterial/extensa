@@ -1,0 +1,83 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#include "q6_common.glsl"
+
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer Matrix {
+    uint pairs;
+    uint weights[];
+};
+layout(std430, binding = 1) writeonly buffer Packed {
+    uint blocks_per_row;
+    layout(offset = 32) uint data[];
+};
+
+vec2 bf16_pair(uint w) {
+    return uintBitsToFloat(uvec2(w << 16, w & 0xffff0000u));
+}
+
+// Positive E4M3, round to nearest even. Exponent 0 and 1 share a 2^-9 step.
+uint encode_scale(float s) {
+    uint e = uint(max(int(floatBitsToUint(s) >> 23) - 120, 1));
+    float step_size = uintBitsToFloat((e + 117u) << 23);
+    return (e - 1u) * 8u + uint(roundEven(s / step_size));
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint first = row * pairs;
+    uint count = pairs / 512u;
+    float peak = 0.0;
+    for (uint j = lane; j < pairs; j += 32u) {
+        vec2 a = abs(bf16_pair(weights[first + j]));
+        peak = max(peak, max(a.x, a.y));
+    }
+    peak = subgroupMax(peak);
+    float scale = peak > 0.0 ? max(peak / (31.0 * 256.0), 1e-30) : 1.0;
+    if (lane == 0u) {
+        if (row == 0u) blocks_per_row = count;
+        data[gl_NumWorkGroups.x * count * BLOCK_WORDS + row] = floatBitsToUint(scale);
+    }
+    float inv = 1.0 / scale;
+
+    // Each lane packs 32 consecutive weights, in two 16-value chunks.
+    for (uint b = 0; b < count; ++b) {
+        uint base = (row * count + b) * BLOCK_WORDS;
+        vec2 v[16];
+        float amax = 0.0;
+        for (uint i = 0; i < 16; ++i) {
+            v[i] = bf16_pair(weights[first + b * 512u + lane * 16u + i]) * inv;
+            amax = max(amax, max(abs(v[i].x), abs(v[i].y)));
+        }
+        uint code = encode_scale(min(amax / 31.0, 448.0));
+        float group_scale = decode_scale(code);
+        uint scales = 0u;
+        for (uint i = 0; i < 4; ++i)
+            scales |= subgroupShuffle(code, (lane & ~3u) + i) << (8u * i);
+        if ((lane & 3u) == 0u) data[base + SCALE_OFFSET + lane / 4u] = scales;
+
+        for (uint h = 0; h < 2; ++h) {
+            uint chunk = lane * 2u + h;
+            uint high = 0u;
+            for (uint part = 0; part < 2; ++part) {
+                uint low = 0u;
+                for (uint j = 0; j < 4; ++j) {
+                    vec2 a = v[h * 8u + part * 4u + j];
+                    vec2 q = code == 0u ? vec2(0) : roundEven(a / group_scale);
+                    uvec2 u = uvec2(clamp(q, -31.0, 31.0) + 32.0);
+                    uint pair = u.x | (u.y << 16);
+                    low |= (pair & 0x000f000fu) << (4u * j);
+                    high |= ((pair >> 4) & 0x00030003u) << (8u * part + 2u * j);
+                }
+                data[base + 2u * chunk + part] = low;
+            }
+            // hi_pair[p*4+c] stores chunks p*8+c and p*8+4+c together.
+            uint dst = (chunk & ~7u) + 2u * (chunk & 3u) + ((chunk >> 2) & 1u);
+            data[base + HIGH_OFFSET + dst] = high;
+        }
+    }
+}

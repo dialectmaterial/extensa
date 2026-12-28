@@ -1,0 +1,15 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "layer_refs.glsl"
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Push { Vec4s lo; } pc;
+
+// Low-rank hyper-connection activation, averaged over the four streams.
+void main() {
+    uint i = (gl_WorkGroupID.y * 2u + gl_WorkGroupID.x) * 32u + gl_LocalInvocationID.x;
+    vec4 a = pc.lo.v[i] * 0.25;
+    pc.lo.v[i] = a / (1.0 + exp(-a));
+}

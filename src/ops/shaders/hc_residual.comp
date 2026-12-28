@@ -1,0 +1,16 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "layer_refs.glsl"
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Push { Vec4s block, inject, residual; } pc;
+
+// R[c] += block * 2 * sigmoid(inject[c] / 4)
+void main() {
+    uint i = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    float w = 2.0 / (1.0 + exp(-0.25 * pc.inject.v[t][i / 512u]));
+    pc.residual.v[t * 2048u + i] += pc.block.v[t * 512u + i % 512u] * w;
+}

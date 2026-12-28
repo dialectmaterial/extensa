@@ -1,0 +1,39 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "gdn_common.glsl"
+#include "half_rn.glsl"
+
+uvec2 pack_state(vec4 s) {
+    return uvec2(half_rn(s.x) | (half_rn(s.y) << 16), half_rn(s.z) | (half_rn(s.w) << 16));
+}
+vec4 unpack_state(uvec2 bits) { return vec4(unpackHalf2x16(bits.x), unpackHalf2x16(bits.y)); }
+
+void main() {
+    // One subgroup updates a complete 128-element state row. Each pair
+    // of value heads shares a query/key head.
+    uint lane = gl_SubgroupInvocationID;
+    uint col = gl_WorkGroupID.x;
+    uint head = col / 128u;
+    uint index = (layer * 4096u + col) * 32u + lane;
+    vec4 s = vec4(0);
+    if ((flags & 1u) == 0u) s = unpack_state(recurrent[index]);
+    for (uint t = 0; t < batch; ++t) {
+        uint base = t * 2048u;
+        uint q = base + (head / 2u) * 32u + lane;
+        vec4 k = prepared[q + 512u];
+        float v = prepared[base + 1024u + col / 4u][col % 4u];
+        vec2 g = factors[t * 32u + head];
+        float delta = (v - g.x * subgroupAdd(dot(s, k))) * g.y;
+        s = fma(k, vec4(delta), g.x * s);
+        if ((flags & 8u) == 0u) {
+            float result = subgroupAdd(dot(s, prepared[q])) * inversesqrt(128.0);
+            if (lane == 0u) gdn_y[t * 4096u + col] = result;
+        }
+        // As if the token had its own window.
+        if ((flags & 4u) != 0u) s = unpack_state(pack_state(s));
+    }
+    // Otherwise keep FP32 across the window. Only the persistent state is FP16.
+    if ((flags & 2u) != 0u) recurrent[index] = pack_state(s);
+}

@@ -1,0 +1,55 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 32) in;
+struct Route {
+    uint ids[8];
+    float weights[8];
+};
+#ifdef VK_LAYER
+#include "layer_refs.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Routes { Route v[]; };
+layout(push_constant) uniform Push { F32s logits; Routes routes; } pc;
+#define logits pc.logits.v
+#define routes pc.routes.v
+#else
+layout(std430, binding = 0) readonly buffer Logits { float logits[]; };
+layout(std430, binding = 1) writeonly buffer Routes { Route routes[]; };
+#endif
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint token = gl_WorkGroupID.x;
+    float scores[8];
+    for (uint i = 0; i < 8; ++i) {
+        float s = logits[token * 256 + i * 32 + lane];
+        scores[i] = isnan(s) ? -uintBitsToFloat(0x7f7fffffu) : s;
+    }
+
+    // Same ordering as moe_router_top8_kernel: larger logit, then smaller ID.
+    uint used = 0u;
+    float first = 0.0;
+    float weight = 0.0;
+    for (uint rank = 0; rank < 8; ++rank) {
+        float best = uintBitsToFloat(0xff800000u);
+        uint id = 256u;
+        for (uint i = 0; i < 8; ++i) {
+            if ((used & (1u << i)) == 0u && (id == 256u || scores[i] > best)) {
+                best = scores[i];
+                id = i * 32 + lane;
+            }
+        }
+        float top = subgroupMax(best);
+        uint winner = subgroupMin(best == top ? id : 256u);
+        if (id == winner) used |= 1u << (winner >> 5);
+        if (rank == 0u) first = top;
+        if (lane == rank) {
+            routes[token].ids[rank] = winner;
+            weight = exp(top - first);
+        }
+    }
+    float total = subgroupAdd(weight);
+    if (lane < 8u) routes[token].weights[lane] = weight / total;
+}

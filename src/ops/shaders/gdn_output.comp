@@ -1,0 +1,15 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "gdn_common.glsl"
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint i = (gl_WorkGroupID.y * 32u + gl_WorkGroupID.x) * 32u + lane;
+    uint base = i * 4u;
+    vec4 a = vec4(gdn_y[base], gdn_y[base + 1u], gdn_y[base + 2u], gdn_y[base + 3u]);
+    float inv = inversesqrt(subgroupAdd(dot(a, a)) / 128.0 + eps);
+    vec4 result = a * inv * gamma[lane] / (1.0 + exp(-gate_z[i]));
+    for (uint j = 0; j < 4; ++j) gdn_y[base + j] = result[j];
+}

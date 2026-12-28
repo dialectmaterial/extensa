@@ -1,0 +1,57 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "layer_refs.glsl"
+#include "nvfp4_common.glsl"
+layout(local_size_x = 256) in;
+
+struct Route {
+    uint ids[8];
+    float weights[8];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Routes { Route v[]; };
+layout(push_constant) uniform Push { Routes routes; UVec2s table; Plan plan; uint batch, up_groups, down_groups; } pc;
+
+// One bit per token for each expert.
+const uint TOKENS = 512u, WORDS = TOKENS / 32u;
+shared uint used[256u * WORDS], uses[256];
+
+// Group the (token, rank) pairs by expert, tokens in ascending order.
+void main() {
+    uint id = gl_LocalInvocationID.x, pairs = pc.batch * 8u;
+    for (uint w = 0u; w < WORDS; ++w) used[id * WORDS + w] = 0u;
+    barrier();
+    for (uint p = id; p < pairs; p += 256u) {
+        uint t = p / 8u, e = pc.routes.v[t].ids[p % 8u] & 255u;
+        atomicOr(used[e * WORDS + t / 32u], 1u << (t % 32u));
+    }
+    barrier();
+    uint count = 0u;
+    for (uint w = 0u; w < WORDS; ++w) count += bitCount(used[id * WORDS + w]);
+    uses[id] = count;
+    barrier();
+    uint slot = 0u, first = 0u;
+    for (uint e = 0u; e < id; ++e) {
+        slot += uint(uses[e] != 0u);
+        first += uses[e];
+    }
+    if (count != 0u) {
+        pc.plan.experts[slot] = pc.table.v[id];
+        pc.plan.first[slot] = first;
+        pc.plan.count[slot] = count;
+    }
+    if (id == 255u) {
+        uint distinct = slot + uint(count != 0u);
+        pc.plan.up_groups = uvec4(pc.up_groups, distinct, 1u, 0u);
+        pc.plan.down_groups = uvec4(pc.down_groups, distinct, 1u, 0u);
+    }
+    for (uint w = 0u; w < WORDS; ++w) {
+        for (uint bits = used[id * WORDS + w]; bits != 0u; bits &= bits - 1u) {
+            uint t = w * 32u + uint(findLSB(bits)), rank = 0u;
+            while (rank < 7u && pc.routes.v[t].ids[rank] != id) ++rank;
+            pc.plan.pairs[first++] = t * 8u + rank;
+        }
+    }
+}

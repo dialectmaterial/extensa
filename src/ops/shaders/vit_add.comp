@@ -1,0 +1,11 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// y += x + bias, on rows of 1152 values.
+layout(local_size_x = 32) in;
+#include "layer_refs.glsl"
+layout(push_constant) uniform Push { Vec4s x, y, bias; } pc;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x, i = gl_WorkGroupID.y * 288u + j;
+    pc.y.v[i] += pc.x.v[i] + pc.bias.v[j];
+}

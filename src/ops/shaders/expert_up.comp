@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "layer_refs.glsl"
+#include "nvfp4_common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Push { Vec4s x; F32s y; Plan plan; } pc;
+
+// One row of gate_proj and up_proj per subgroup, for all tokens of an expert.
+void main() {
+    uint u = gl_WorkGroupID.y, lane = gl_LocalInvocationID.x & 31u;
+    uint row = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5);
+    uvec2 addr = pc.plan.experts[u];
+    U32s w = U32s(addr);  // Qwen4A3BShape expert slot, in words
+    float gate_scale = uintBitsToFloat(w.v[442368u + 1u]), up_scale = uintBitsToFloat(w.v[442368u + 3u]);
+    uint gate_scales = w.v[131072u + row * 32u + lane], up_scales = w.v[278528u + row * 32u + lane];
+    f16vec4 gw[16], uw[16];
+    float gs[8], us[8];
+    [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+        uint a = w.v[row * 256u + p * 32u + lane], b = w.v[147456u + row * 256u + p * 32u + lane];
+        gw[2u * p] = decode_e2m1x4(a);
+        gw[2u * p + 1u] = decode_e2m1x4(a >> 16);
+        uw[2u * p] = decode_e2m1x4(b);
+        uw[2u * p + 1u] = decode_e2m1x4(b >> 16);
+        uint g = (p << 4) + (lane >> 1), shift = (g & 3u) << 3;
+        gs[p] = decode_ue4m3((subgroupShuffle(gate_scales, g >> 2) >> shift) & 255u);
+        us[p] = decode_ue4m3((subgroupShuffle(up_scales, g >> 2) >> shift) & 255u);
+    }
+    uint first = pc.plan.first[u], count = pc.plan.count[u];
+    for (uint k = 0u; k < count; ++k) {
+        uint pair = pc.plan.pairs[first + k], base = pair / 8u * 512u;
+        float g = 0.0, v = 0.0;
+        [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+            uint at = base + (p << 6) + (lane << 1);
+            f16vec4 xa = f16vec4(pc.x.v[at]), xb = f16vec4(pc.x.v[at + 1u]);
+            g = fma(dot8(gw[2u * p], gw[2u * p + 1u], xa, xb), gs[p], g);
+            v = fma(dot8(uw[2u * p], uw[2u * p + 1u], xa, xb), us[p], v);
+        }
+        // Rounded like expert_up_gemm.
+        precise float a = subgroupAdd(g) * gate_scale, silu = a / (1.0 + exp(-a)), b = subgroupAdd(v) * up_scale, y = silu * b;
+        if (lane == 0u) pc.y.v[pair * 512u + row] = store_hidden(y);
+    }
+}

@@ -1,0 +1,23 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+// LayerNorm of the vision encoder, one row of 1152 values per workgroup.
+layout(local_size_x = 32) in;
+#include "layer_refs.glsl"
+layout(push_constant) uniform Push { Vec4s x, y, gain; } pc;  // gain: weights, then biases
+const uint DIM = 288u;  // vec4
+
+void main() {
+    uint lane = gl_SubgroupInvocationID, base = gl_WorkGroupID.x * DIM;
+    float sum = 0.0, squares = 0.0;
+    for (uint j = lane; j < DIM; j += 32u) sum += dot(pc.x.v[base + j], vec4(1));
+    float mean = subgroupAdd(sum) / 1152.0;
+    for (uint j = lane; j < DIM; j += 32u) {
+        vec4 d = pc.x.v[base + j] - mean;
+        squares += dot(d, d);
+    }
+    float inv = inversesqrt(subgroupAdd(squares) / 1152.0 + 1e-6);
+    for (uint j = lane; j < DIM; j += 32u)
+        pc.y.v[base + j] = (pc.x.v[base + j] - mean) * inv * pc.gain.v[j] + pc.gain.v[DIM + j];
+}

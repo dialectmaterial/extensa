@@ -1,0 +1,19 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "layer_refs.glsl"
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Push { Vec4s xn, gate, mixed; } pc;
+
+// Collapse four gated residual streams into the block input.
+void main() {
+    uint d = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x;
+    vec4 sum = vec4(0);
+    for (uint c = 0; c < 4; ++c) {
+        uint i = (gl_WorkGroupID.y * 4u + c) * 512u + d;
+        sum += pc.xn.v[i] / (1.0 + exp(-pc.gate.v[i]));
+    }
+    pc.mixed.v[gl_WorkGroupID.y * 512u + d] = sum * 0.25;
+}

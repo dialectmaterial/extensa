@@ -219,7 +219,14 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
             return static_cast<EngineT*>(p)->compact_prefix(base, suffix, cancel, dirty, err);
         };
     }
-    se.is_cuda_healthy_fn = [](const void*) { return extensa::cuda_is_healthy(); };
+    se.is_cuda_healthy_fn = [](const void* p) {
+        if constexpr (requires(const EngineT& e) { e.healthy(); }) {
+            return static_cast<const EngineT*>(p)->healthy();
+        } else {
+            (void) p;
+            return extensa::cuda_is_healthy();
+        }
+    };
     se.get_stats_fn = [](const void* p) -> ServeEngineStats {
         const auto* e = static_cast<const EngineT*>(p);
         const auto& s = e->stats();
@@ -264,17 +271,19 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
                            ToolChoiceRunner* tc) {
         return static_cast<EngineT*>(p)->sample_next(sp, recent, out_tok, err, gram, tc);
     };
-    se.speculative_step_fn = [](void* p,
-                                int32_t anchor,
-                                uint32_t max_new,
-                                const SamplingParams& sp,
-                                const std::vector<int32_t>& recent,
-                                std::vector<int32_t>& out_toks,
-                                std::string& err,
-                                JsonGrammarRunner* gram,
-                                ToolChoiceRunner* tc) {
-        return static_cast<EngineT*>(p)->speculative_step(anchor, max_new, sp, recent, out_toks, err, gram, tc);
-    };
+    if constexpr (requires { &EngineT::speculative_step; }) {
+        se.speculative_step_fn = [](void* p,
+                                    int32_t anchor,
+                                    uint32_t max_new,
+                                    const SamplingParams& sp,
+                                    const std::vector<int32_t>& recent,
+                                    std::vector<int32_t>& out_toks,
+                                    std::string& err,
+                                    JsonGrammarRunner* gram,
+                                    ToolChoiceRunner* tc) {
+            return static_cast<EngineT*>(p)->speculative_step(anchor, max_new, sp, recent, out_toks, err, gram, tc);
+        };
+    }
     return se;
 }
 

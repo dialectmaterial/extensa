@@ -1,0 +1,55 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "q6_common.glsl"
+#include "layer_refs.glsl"
+layout(local_size_x = 32) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Packed {
+    uint blocks_per_row;
+    layout(offset = 32) uint data[];
+};
+layout(push_constant) uniform Push { Vec2s x; F32s y; Packed q6; uint batch; } pc;
+
+#include "gemm_common.glsl"
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS, token0 = gl_WorkGroupID.y * TOKENS;
+    uint rows = gl_NumWorkGroups.x * ROWS, blocks = pc.q6.blocks_per_row, lane = gl_SubgroupInvocationID;
+    [[unroll]] for (uint i = 0u; i < SUMS; ++i) sum[i] = 0.0;
+    uint x0[TOKENS];
+    [[unroll]] for (uint t = 0u; t < TOKENS; ++t) x0[t] = min(token0 + t, pc.batch - 1u) * blocks * 512u;
+    for (uint b = 0u; b < blocks; ++b) {
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            uint chunk = (lane / 4u) * 8u + h * 4u + (lane & 3u);
+            uint low[ROWS * 2u], high[ROWS];
+            float scale[ROWS];
+            [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+                uint base = ((row0 + r) * blocks + b) * BLOCK_WORDS;
+                low[2u * r] = pc.q6.data[base + 2u * chunk];
+                low[2u * r + 1u] = pc.q6.data[base + 2u * chunk + 1u];
+                high[r] = pc.q6.data[base + HIGH_OFFSET + 2u * lane + h];
+                uint scales = pc.q6.data[base + SCALE_OFFSET + lane / 4u];
+                scale[r] = decode_scale((scales >> (8u * ((chunk / 2u) & 3u))) & 255u);
+            }
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                vec2 x[TOKENS];
+                [[unroll]] for (uint t = 0u; t < TOKENS; ++t) x[t] = pc.x.v[x0[t] + b * 512u + chunk * 8u + j];
+                [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+                    vec2 q = q6_pair(low[2u * r + j / 4u], high[r], j, scale[r]);
+                    [[unroll]] for (uint t = 0u; t < TOKENS; ++t) {
+                        uint i = r * TOKENS + t;
+                        sum[i] = fma(q.y, x[t].y, fma(q.x, x[t].x, sum[i]));
+                    }
+                }
+            }
+        }
+    }
+    reduce_sums();
+    [[unroll]] for (uint k = 0u; k < SUMS / 32u; ++k) {
+        uint i = first_total() + k, row = row0 + i / TOKENS, token = token0 + i % TOKENS;
+        if (token < pc.batch)
+            pc.y.v[token * rows + row] = sum[k] * uintBitsToFloat(pc.q6.data[rows * blocks * BLOCK_WORDS + row]);
+    }
+}

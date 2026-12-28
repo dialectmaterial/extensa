@@ -307,20 +307,17 @@ bool lora_merge_bf16_cpu_inplace(uint16_t* h_W,
     for (size_t i = 0; i < a_f32.size(); ++i) {
         a_f32[i] = load_host_as_f32(h_A, i, dtype_A);
     }
-    std::vector<float> b_row(rank);
+    std::vector<float> acc(cols);
     for (uint32_t r = 0; r < rows; ++r) {
+        std::fill(acc.begin(), acc.end(), 0.0f);
         for (uint32_t k = 0; k < rank; ++k) {
-            b_row[k] = load_host_as_f32(h_B, static_cast<size_t>(r) * rank + k, dtype_B);
+            const float b = load_host_as_f32(h_B, static_cast<size_t>(r) * rank + k, dtype_B);
+            if (b == 0.0f) continue;
+            const float* a = a_f32.data() + static_cast<size_t>(k) * cols;
+            for (uint32_t c = 0; c < cols; ++c) acc[c] += b * a[c];
         }
         uint16_t* w_row = h_W + static_cast<size_t>(r) * cols;
-        for (uint32_t c = 0; c < cols; ++c) {
-            float acc = 0.0f;
-            for (uint32_t k = 0; k < rank; ++k) {
-                acc += b_row[k] * a_f32[static_cast<size_t>(k) * cols + c];
-            }
-            const float w = bf16_bits_to_f32(w_row[c]);
-            w_row[c] = f32_to_bf16_rn(w + scale * acc);
-        }
+        for (uint32_t c = 0; c < cols; ++c) w_row[c] = f32_to_bf16_rn(bf16_bits_to_f32(w_row[c]) + scale * acc[c]);
     }
     return true;
 }
@@ -525,6 +522,7 @@ void LoraAdapter::reset_applied() {
     merge_sec_ = 0.0;
 }
 
+#ifndef EXTENSA_NO_CUDA
 bool LoraAdapter::maybe_merge_gpu(uint16_t* d_W,
                                   std::string_view weight_name,
                                   uint32_t rows,
@@ -581,6 +579,8 @@ bool LoraAdapter::maybe_merge_gpu(uint16_t* d_W,
     merge_sec_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return true;
 }
+
+#endif
 
 bool LoraAdapter::maybe_merge_cpu(uint16_t* h_W,
                                   std::string_view weight_name,

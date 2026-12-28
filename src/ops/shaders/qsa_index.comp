@@ -1,0 +1,45 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_common.glsl"
+
+vec4 normalize_rotate(vec4 v, vec4 gain, uvec3 place) {
+    uint lane = gl_SubgroupInvocationID;
+    v *= inversesqrt(subgroupAdd(dot(v, v)) / 128.0 + eps) * gain;
+    vec4 partner = subgroupShuffle(v, lane ^ 8u);
+    if (lane < 16u) {
+        vec4 angle = rope_angle(place, lane & 7u);
+        v = v * cos(angle) + (lane < 8u ? -partner : partner) * sin(angle);
+    }
+    return v;
+}
+
+// Workgroup 0 appends the window's index keys. The others prepare one index
+// query head each.
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    if (gl_WorkGroupID.x > 0u) {
+        uint i = gl_WorkGroupID.x - 1u, t = i / 4u, head = i & 3u;
+        vec4 q = pc.index_qk.v[t * 160u + head * 32u + lane];
+        pc.index_q.v[i * 32u + lane] = normalize_rotate(q, pc.params.index_q_gain[lane], rope_place(t));
+        return;
+    }
+    vec4 tail[3] = {pc.index_tail.v[lane], pc.index_tail.v[32u + lane], pc.index_tail.v[64u + lane]};
+    uvec3 start = uvec3(pc.index_tail.v[96u].xyz);
+    for (uint t = 0; t < pc.batch; ++t) {
+        uint pos = position + t, slot = pos & 3u;
+        vec4 k = pc.index_qk.v[t * 160u + 128u + lane];
+        if (slot == 0u) start = rope_place(t);
+        if (slot < 3u) {
+            tail[slot] = k;
+        } else {
+            k = 0.25 * (tail[0] + tail[1] + tail[2] + k);
+            pc.index_k.v[(pos >> 2) * 32u + lane] = normalize_rotate(k, pc.params.index_k_gain[lane], start);
+        }
+    }
+    if (pc.keep_tail != 0u) return;
+    for (uint i = 0; i < 3u; ++i) pc.index_tail.v[i * 32u + lane] = tail[i];
+    if (lane == 0u) pc.index_tail.v[96u] = vec4(start, 0);
+}

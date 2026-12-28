@@ -1033,6 +1033,33 @@ void test_idle_think_compaction(const extensa::tokenizer::TiktokenTokenizer& syn
             EXTENSA_ASSERT(wait_for_atomic(mock.compact_calls, 4));
         }
 
+        // A call made inside an unclosed <think> block is a call, not reasoning, and nothing is compacted
+        {
+            const int before = mock.compact_calls.load(std::memory_order_acquire);
+            std::vector<int32_t> gen;
+            for (char c : std::string("plan")) gen.push_back(static_cast<unsigned char>(c));
+            gen.push_back(268);  // <tool_call>
+            for (char c : std::string("\n<function=ping>\n<parameter=on>\nTrue\n</parameter>\n</function>\n")) {
+                gen.push_back(static_cast<unsigned char>(c));
+            }
+            gen.push_back(269);  // </tool_call>
+            gen.push_back(261);  // <|im_end|>
+            mock.queue_tokens(gen);
+            const auto r = post_chat(
+                R"({"model":"m","max_tokens":128,"tools":[{"type":"function","function":{"name":"ping","description":"p","parameters":{"type":"object","properties":{"on":{"type":"boolean"}}}}}],)"
+                R"("messages":[{"role":"user","content":"unclosed"}]})");
+            const auto j = extensa::json::parse(http_body_of(r));
+            EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), r.c_str());
+            const auto& choice = j.value.get("choices")->as_array()[0];
+            EXTENSA_ASSERT_MSG(choice.get("finish_reason")->as_string() == "tool_calls", r.c_str());
+            const auto* message = choice.get("message");
+            EXTENSA_ASSERT(message->get("reasoning_content")->as_string() == "plan");
+            const auto& calls = message->get("tool_calls")->as_array();
+            EXTENSA_ASSERT(calls.size() == 1u && calls[0].get("function")->get("name")->as_string() == "ping");
+            EXTENSA_ASSERT(calls[0].get("function")->get("arguments")->as_string() == R"({"on":true})");
+            EXTENSA_ASSERT(mock.compact_calls.load(std::memory_order_acquire) == before);
+        }
+
         // 3c. Skip cases: effort=off, unclosed <think>, prior assistant with reasoning_content, EXTENSA_IDLE_THINK_COMPACT=0
         {
             const int before = mock.compact_calls.load(std::memory_order_acquire);

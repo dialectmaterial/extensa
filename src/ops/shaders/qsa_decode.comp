@@ -1,0 +1,60 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_common.glsl"
+
+vec4 unpack_kv(uint row, uint index) {
+    int w = int(kv[row].data[index]);
+    float scale = unpackHalf2x16(kv[row].scales[index / 32u])[(index / 16u) & 1u];
+    return vec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8),
+                bitfieldExtract(w, 16, 8), bitfieldExtract(w, 24, 8)) * scale;
+}
+
+// Four query heads of one token, which share the same keys and values.
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint head0 = gl_WorkGroupID.x * 4u;
+    uint t = gl_WorkGroupID.y;
+    uint dst = t * 1024u + head0 * 64u + lane;
+    vec4 qa[4], qb[4], a[4], b[4];
+    for (uint h = 0; h < 4u; ++h) {
+        qa[h] = prepared[dst + h * 64u];
+        qb[h] = prepared[dst + h * 64u + 32u];
+        a[h] = b[h] = vec4(0);
+    }
+    vec4 peak = vec4(-3.402823466e38), denom = vec4(0);
+    uint len = position + t + 1u, count = len;
+#ifdef VK_LAYER
+    bool sparse = len > BUDGET;
+    uint chosen = 4u * ((BUDGET - (len & 3u)) >> 2);  // tokens in selected blocks
+    if (sparse) count = chosen + (len & 3u);
+#endif
+    // Online softmax. The rest of the window may already be in the cache,
+    // but no query reads beyond its own causal position.
+    for (uint i = 0; i < count; ++i) {
+        uint p = i;
+#ifdef VK_LAYER
+        if (sparse) p = i < chosen ? 4u * pc.selected.v[t * BLOCKS + (i >> 2)] + (i & 3u) : len - count + i;
+#endif
+        uint row = (layer_start + p) * 4u + head0 / 8u;
+        vec4 ka = unpack_kv(row, lane), kb = unpack_kv(row, lane + 32u);
+        vec4 va = unpack_kv(row + 2u, lane), vb = unpack_kv(row + 2u, lane + 32u);
+        vec4 part;
+        for (uint h = 0; h < 4u; ++h) part[h] = dot(qa[h], ka) + dot(qb[h], kb);
+        vec4 score = subgroupAdd(part) / 16.0;
+        vec4 m = max(peak, score);
+        vec4 old = exp(peak - m), w = exp(score - m);
+        denom = denom * old + w;
+        for (uint h = 0; h < 4u; ++h) {
+            a[h] = a[h] * old[h] + w[h] * va;
+            b[h] = b[h] * old[h] + w[h] * vb;
+        }
+        peak = m;
+    }
+    for (uint h = 0; h < 4u; ++h) {
+        uint gate = t * 2048u + (head0 + h) * 128u + 64u + lane;
+        result[dst + h * 64u] = (a[h] / denom[h]) / (1.0 + exp(-query_gate[gate]));
+        result[dst + h * 64u + 32u] = (b[h] / denom[h]) / (1.0 + exp(-query_gate[gate + 32u]));
+    }
+}

@@ -1,0 +1,68 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "df_common.glsl"
+layout(local_size_x = 128) in;
+
+const uint PARTS = 4u, CHUNK = 8u;
+shared vec4 part_peak[PARTS], part_denom[PARTS], part_sum[PARTS][4][32];
+
+vec4 from_bf16(uvec2 b) {
+    return uintBitsToFloat(uvec4(b.x << 16, b.x & 0xffff0000u, b.y << 16, b.y & 0xffff0000u));
+}
+
+// Four query heads of one token over the last WINDOW positions. Each subgroup
+// takes every fourth chunk of positions, whose loads are issued at once.
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u, part = gl_LocalInvocationID.x >> 5;
+    uint head0 = gl_WorkGroupID.x * 4u, t = gl_WorkGroupID.y, end = pc.position + t + 1u;
+    uint start = max(pc.from, end - min(end, WINDOW));
+    vec4 q[4], sum[4];
+    [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+        q[h] = pc.rotated.v[(t * 16u + head0 + h) * 32u + lane];
+        sum[h] = vec4(0);
+    }
+    vec4 peak = vec4(-3.402823466e38), denom = vec4(0);
+    for (uint p = start + part * CHUNK; p < end; p += PARTS * CHUNK) {
+        vec4 k[CHUNK], v[CHUNK], score[CHUNK];
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+            uint row = ring_row(p + i, head0 / 8u) + lane;
+            k[i] = from_bf16(pc.ring.v[row]);
+            v[i] = from_bf16(pc.ring.v[row + 32u]);
+        }
+        vec4 m = peak;
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+            vec4 s = subgroupAdd(vec4(dot(q[0], k[i]), dot(q[1], k[i]), dot(q[2], k[i]), dot(q[3], k[i]))) * inversesqrt(128.0);
+            score[i] = p + i < end ? s : vec4(-3.402823466e38);
+            m = max(m, score[i]);
+        }
+        vec4 old = exp(peak - m);
+        denom *= old;
+        [[unroll]] for (uint h = 0u; h < 4u; ++h) sum[h] *= old[h];
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+            if (p + i >= end) break;
+            vec4 w = exp(score[i] - m);
+            denom += w;
+            [[unroll]] for (uint h = 0u; h < 4u; ++h) sum[h] += w[h] * v[i];
+        }
+        peak = m;
+    }
+    if (lane == 0u) {
+        part_peak[part] = peak;
+        part_denom[part] = denom;
+    }
+    [[unroll]] for (uint h = 0u; h < 4u; ++h) part_sum[part][h][lane] = sum[h];
+    barrier();
+    // Subgroup h adds up the parts of head h.
+    float top = -3.402823466e38, total = 0.0;
+    [[unroll]] for (uint i = 0u; i < PARTS; ++i) top = max(top, part_peak[i][part]);
+    vec4 value = vec4(0);
+    [[unroll]] for (uint i = 0u; i < PARTS; ++i) {
+        float w = exp(part_peak[i][part] - top);
+        total += w * part_denom[i][part];
+        value += w * part_sum[i][part][lane];
+    }
+    pc.result.v[(t * 16u + head0 + part) * 32u + lane] = value / total;
+}

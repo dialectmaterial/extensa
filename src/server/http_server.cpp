@@ -671,6 +671,15 @@ void compute_prefix_hints_from_boundaries(const std::vector<tokenizer::ChatMessa
                 extra_ckpt_hints.push_back(pos);
             }
         }
+        // After tool calls, the next question leaves out their results and goes on from before the last user message.
+        size_t asked = msgs.size() - 1u;
+        while (asked > leading_sys && msgs[asked].role != "user") --asked;
+        if (asked > leading_sys && asked + 1u < msgs.size() && tools_offset + asked - 1u < turn_boundaries.size()) {
+            const uint32_t pos = turn_boundaries[tools_offset + asked - 1u];
+            if (pos > sys_prefix_hint + 64u && pos < prompt_len && seen.insert(pos).second) {
+                extra_ckpt_hints.push_back(pos);
+            }
+        }
     }
     std::sort(extra_ckpt_hints.begin(), extra_ckpt_hints.end());
 }
@@ -1477,6 +1486,16 @@ void run_generation(socket_t fd,
         if (!in_tool && think_start_id >= 0 && next_tok == think_start_id) {
             in_think = true;
             return true;
+        }
+        if (in_think && !in_tool && tool_call_open_id >= 0 && next_tok == tool_call_open_id &&
+            !params.grammar_runner && !params.tool_choice_runner) {
+            // The model sometimes calls a tool without closing its <think> block: the call ends it. Kept as reasoning,
+            // it would be lost, with an empty answer. The runners above wait for </think>.
+            if (!utf8_pending.empty()) {
+                if (!emit_delta_text(/*is_reasoning=*/true, utf8_pending)) return false;
+                utf8_pending.clear();
+            }
+            in_think = false;
         }
         if (!in_think && tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
             if (!in_tool) {
@@ -3784,7 +3803,8 @@ int run_openai_server(const ServerHooks& hooks,
                 const bool is_gpu_route = route == GeminiRoute::Generate || route == GeminiRoute::Stream ||
                     (req.method == "POST" && (req.path == "/v1/chat/completions" ||
                                               req.path == "/v1/messages" ||
-                                              req.path == "/v1/responses"));
+                                              req.path == "/v1/responses" ||
+                                              (req.path == "/v1/memory" && hooks.lend_memory)));
                 if (!is_gpu_route) {
                     send_error_response(client, is_anthropic_path, 404, "Not Found",
                                         "not_found_error", "not found", cfg.cors_origin);
@@ -3820,6 +3840,7 @@ int run_openai_server(const ServerHooks& hooks,
     auto last_sleep_attempt = Clock::time_point::min();
     bool engine_dirty = false;
     std::optional<PendingThinkCompact> pending_compact;
+    bool idle_work = bool(hooks.idle_step);
     // Both sleep_now and the caller after return flush the live prefix. Reset
     // invalid history first, leaving completed radix checkpoints available.
     auto prepare_teardown = [&]() {
@@ -3835,6 +3856,24 @@ int run_openai_server(const ServerHooks& hooks,
         }
         engine_dirty = false;
         return true;
+    };
+
+    // Releases the engine until the next request. Returns whether it did.
+    auto fall_asleep = [&]() {
+        const bool asleep = prepare_teardown() && hooks.sleep_now();
+        metrics.hit_ratio = -1;
+        metrics.stats = {};
+        metrics.previous_evictions = 0;
+        metrics.publish(/*sleep_failed=*/!asleep);
+        engine_dirty = !asleep;
+        sleep_failed_flag.store(!asleep, std::memory_order_release);
+        sleeping_flag.store(asleep, std::memory_order_release);
+        last_sleep_attempt = asleep ? Clock::time_point::min() : Clock::now();
+        if (!asleep) {
+            std::fprintf(stderr,
+                         "[extensa-srv] idle-sleep teardown failed; engine remains dirty and not sleeping\n");
+        }
+        return asleep;
     };
 
     while (!g_stop.load(std::memory_order_acquire)) {
@@ -3900,9 +3939,10 @@ int run_openai_server(const ServerHooks& hooks,
         }
 
         ParsedWorkItem item;
-        const auto pop_st = gpu_queue.pop_wait(item, 500);
+        const auto pop_st = gpu_queue.pop_wait(item, idle_work ? 0 : 500);
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Timeout) {
             if (hooks.idle_maintenance) hooks.idle_maintenance();
+            idle_work = hooks.idle_step && hooks.idle_step();
             const bool retry_failed = sleep_failed_flag.load(std::memory_order_acquire);
             // Without idle sleep (e.g. --lazy-start alone) a failed wake's unconfirmed teardown is
             // still retried, every kTeardownRetrySec, so partial GPU state is not held indefinitely.
@@ -3919,29 +3959,7 @@ int run_openai_server(const ServerHooks& hooks,
                     last_sleep_attempt == Clock::time_point::min() ||
                     std::chrono::duration_cast<std::chrono::seconds>(now - last_sleep_attempt).count() >=
                         static_cast<int64_t>(retry_sec);
-                if ((!idle_sleep_on || idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) && retry_due) {
-                    if (prepare_teardown() && hooks.sleep_now()) {
-                        metrics.hit_ratio = -1;
-                        metrics.stats = {};
-                        metrics.previous_evictions = 0;
-                        metrics.publish(/*sleep_failed=*/false);
-                        engine_dirty = false;
-                        sleep_failed_flag.store(false, std::memory_order_release);
-                        sleeping_flag.store(true, std::memory_order_release);
-                        last_sleep_attempt = Clock::time_point::min();
-                    } else {
-                        metrics.hit_ratio = -1;
-                        metrics.stats = {};
-                        metrics.previous_evictions = 0;
-                        metrics.publish(/*sleep_failed=*/true);
-                        engine_dirty = true;
-                        sleep_failed_flag.store(true, std::memory_order_release);
-                        sleeping_flag.store(false, std::memory_order_release);
-                        last_sleep_attempt = now;
-                        std::fprintf(stderr,
-                                     "[extensa-srv] idle-sleep teardown failed; engine remains dirty and not sleeping\n");
-                    }
-                }
+                if ((!idle_sleep_on || idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) && retry_due) fall_asleep();
             }
             continue;
         }
@@ -3959,6 +3977,29 @@ int run_openai_server(const ServerHooks& hooks,
         }
 
         compat::set_socket_timeout_ms(cfd, SO_SNDTIMEO, 30000);
+
+        // {"lend_mib": N}: another program is about to use N MiB of the GPU, or has finished when N is 0.
+        // An engine that cannot spare as much goes to sleep, and wakes with the next request.
+        if (req.path == "/v1/memory") {
+            const auto parsed = json::parse(req.body);
+            const auto* mib = parsed.ok && parsed.value.is_object() ? parsed.value.get("lend_mib") : nullptr;
+            const double asked = mib ? mib->as_f64(-1) : -1;
+            if (!(asked >= 0 && asked <= 1 << 20)) {
+                send_error_response(cfd, false, 400, "Bad Request", "invalid_request_error",
+                                    "lend_mib must be a number of MiB", cfg.cors_origin);
+            } else {
+                last_activity = Clock::now();
+                const uint64_t bytes = static_cast<uint64_t>(asked) << 20;
+                uint64_t lent = hooks.lend_memory(bytes);
+                if (lent < bytes && hooks.is_awake && hooks.is_awake() && hooks.sleep_now && fall_asleep()) lent = bytes;
+                send_json_response(cfd, 200, "OK",
+                                   "{\"lent_mib\":" + std::to_string(lent >> 20) + ",\"sleeping\":" +
+                                       (sleeping_flag.load(std::memory_order_acquire) ? "true" : "false") + "}",
+                                   cfg.cors_origin);
+            }
+            compat::close_socket(cfd);
+            continue;
+        }
 
         if (req.method == "POST" &&
             (cfd.gemini || req.path == "/v1/chat/completions" || req.path == "/v1/messages" || req.path == "/v1/responses")) {

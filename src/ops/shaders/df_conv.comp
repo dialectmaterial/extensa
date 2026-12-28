@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "layer_refs.glsl"
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Push {
+    Vec4s x;
+    F32s dyn;    // [token, 512]: two taps of 128 groups for each side of a block
+    Vec4s base;  // [2 taps, 512]
+    Vec4s y;
+    uint side;   // offset of the two taps in `dyn`
+    uint add;    // add to y instead of replacing it
+} pc;
+
+// DFlash2 convolution over a token and the one before it in the block. Each
+// group of 16 channels adds its own correction to the learned kernel.
+void main() {
+    uint i = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+    uint at = t * 512u + i, k = t * 512u + pc.side + i / 4u;
+    vec4 v = pc.x.v[at] * (pc.base.v[i] + pc.dyn.v[k]);
+    if (t > 0u) v += pc.x.v[at - 512u] * (pc.base.v[512u + i] + pc.dyn.v[k + 128u]);
+    if (pc.add != 0u) v += pc.y.v[at];
+    pc.y.v[at] = v;
+}

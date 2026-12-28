@@ -1,0 +1,44 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "gdn_common.glsl"
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint head = gl_WorkGroupID.x;
+    uint c = head * 32u + lane;
+    uint base = layer * 6144u + c;
+    vec4 h0 = vec4(0), h1 = vec4(0), h2 = vec4(0);
+    if ((flags & 1u) == 0u) {
+        h0 = history[base];
+        h1 = history[base + 2048u];
+        h2 = history[base + 4096u];
+    }
+    mat4 w = mat4(conv[4u*c], conv[4u*c+1u], conv[4u*c+2u], conv[4u*c+3u]);
+    for (uint t = 0; t < batch; ++t) {
+        vec4 x = qkv[t * 2048u + c];
+        vec4 a;
+        for (int j = 0; j < 4; ++j)
+            a[j] = dot(vec4(h0[j], h1[j], h2[j], x[j]), w[j]);
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        if ((flags & 8u) != 0u) continue;
+        a = a / (1.0 + exp(-a));
+        if (head < 32u) a *= inversesqrt(subgroupAdd(dot(a, a)) + eps);
+        prepared[t * 2048u + c] = a;
+        if (head == 0u) {
+            uint i = t * 32u + lane;
+            float v = alpha[i] + dt_bias[lane];
+            // Stable softplus, including the tail where 1 + exp(v) rounds to 1.
+            float sp = v < -10.0 ? exp(v) : max(v, 0.0) + log(1.0 + exp(-abs(v)));
+            factors[i] = vec2(exp(a_negexp[lane] * sp), 1.0 / (1.0 + exp(-beta_in[i])));
+        }
+    }
+    if ((flags & 2u) != 0u) {
+        history[base] = h0;
+        history[base + 2048u] = h1;
+        history[base + 4096u] = h2;
+    }
+}

@@ -1,0 +1,21 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "layer_refs.glsl"
+layout(local_size_x = 32) in;
+
+struct Route {
+    uint ids[8];
+    float weights[8];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Routes { Route v[]; };
+layout(push_constant) uniform Push { Vec4s shared_out; F32s gate; Vec4s routed; Routes routes; Vec4s moe; } pc;
+
+// Weigh the eight routed experts and add the sigmoid-gated shared expert.
+void main() {
+    uint t = gl_WorkGroupID.y, d = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x;
+    vec4 sum = vec4(0);
+    for (uint k = 0u; k < 8u; ++k) sum += pc.routed.v[(t * 8u + k) * 512u + d] * pc.routes.v[t].weights[k];
+    pc.moe.v[t * 512u + d] = sum + pc.shared_out.v[t * 512u + d] / (1.0 + exp(-pc.gate.v[t]));
+}

@@ -1,0 +1,20 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_common.glsl"
+
+// Score 32 completed blocks for one token: the sum over the four query heads
+// of the positive part of each dot product.
+void main() {
+    uint lane = gl_SubgroupInvocationID, t = gl_WorkGroupID.y, len = position + t + 1u;
+    if (len <= BUDGET) return;
+    vec4 q[4];
+    for (uint h = 0; h < 4u; ++h) q[h] = pc.index_q.v[(t * 4u + h) * 32u + lane];
+    uint first = gl_WorkGroupID.x * 32u, end = min(first + 32u, len >> 2);
+    for (uint b = first; b < end; ++b) {
+        vec4 k = pc.index_k.v[b * 32u + lane];
+        vec4 dots = max(subgroupAdd(vec4(dot(k, q[0]), dot(k, q[1]), dot(k, q[2]), dot(k, q[3]))), vec4(0));
+        if (lane == 0u) pc.scores.v[t * pc.stride + b] = dots.x + dots.y + dots.z + dots.w;
+    }
+}

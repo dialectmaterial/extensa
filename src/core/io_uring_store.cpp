@@ -237,6 +237,12 @@ bool IoUringStore::wait_batch(std::string&) {
     return true;
 }
 
+// Windows refuses reads for a moment when it runs short of memory for them.
+static bool is_transient_read_error(DWORD gle) {
+    return gle == ERROR_NO_SYSTEM_RESOURCES || gle == ERROR_NOT_ENOUGH_MEMORY || gle == ERROR_WORKING_SET_QUOTA ||
+           gle == ERROR_NOT_ENOUGH_QUOTA || gle == ERROR_INVALID_USER_BUFFER;
+}
+
 bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& err) {
     EXTENSA_ASSERT(iocp_ != nullptr || fallback_to_pread_);
     if (count == 0) return true;
@@ -322,6 +328,7 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
             const BOOL ok = ::ReadFile(h, read_buf, static_cast<DWORD>(read_len), nullptr, &slot.ov);
             if (!ok) {
                 const DWORD gle = ::GetLastError();
+                if (is_transient_read_error(gle)) continue;  // read again below
                 if (gle != ERROR_IO_PENDING) {
                     err = "IOCP ReadFile failed: " + compat::win32_error_string(gle);
                     drain_inflight(submitted);
@@ -376,6 +383,7 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
                 DWORD xfer = 0;
                 if (!::GetOverlappedResult(h, lpov, &xfer, FALSE)) {
                     const DWORD gle = ::GetLastError();
+                    if (is_transient_read_error(gle)) continue;  // read again below
                     if (batch_ok) {
                         err = "IOCP overlapped read failed: " + compat::win32_error_string(gle);
                         batch_ok = false;
@@ -402,6 +410,18 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
             }
         }
         if (!batch_ok) return false;
+        // Nothing else is in flight now, so refused reads go one at a time.
+        for (size_t i = 0; i < batch; ++i) {
+            for (uint32_t attempt = 0; !completed_[i]; ++attempt) {
+                if (attempt) ::Sleep(1u << attempt);
+                if (pread_one(reqs[offset + i], err)) {
+                    completed_[i] = 1u;
+                    err.clear();
+                } else if (attempt == 8) {
+                    return false;
+                }
+            }
+        }
         offset += batch;
     }
     return true;

@@ -1,0 +1,49 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Every patch of an image attends to all of them. Each lane follows one query
+// of a head through the keys, with a softmax that is rescaled when a larger
+// score appears.
+layout(local_size_x = 32) in;
+#include "layer_refs.glsl"
+layout(push_constant) uniform Push {
+    Vec4s heads;   // as written by vit_prep.comp
+    Vec4s result;  // [patch, 16, 72]
+    uint patches;  // a multiple of TILE
+} pc;
+const uint DIM = 18u, TILE = 4u;
+
+void main() {
+    uint head = gl_WorkGroupID.y, query = min(gl_GlobalInvocationID.x, pc.patches - 1u);
+    vec4 q[DIM], sum[DIM];
+    [[unroll]] for (uint d = 0u; d < DIM; ++d) {
+        q[d] = pc.heads.v[(head * pc.patches + query) * DIM + d] * 0.11785113019775793;  // 1 / sqrt(72)
+        sum[d] = vec4(0);
+    }
+    float peak = -1e30, total = 0.0;
+    uint row = pc.patches * 288u + head * pc.patches * 2u * DIM;
+    for (uint k = 0u; k < pc.patches; k += TILE, row += TILE * 2u * DIM) {
+        float score[TILE], top = peak;
+        [[unroll]] for (uint r = 0u; r < TILE; ++r) {
+            float s = 0.0;
+            [[unroll]] for (uint d = 0u; d < DIM; ++d) s += dot(q[d], pc.heads.v[row + r * 2u * DIM + d]);
+            score[r] = s;
+            top = max(top, s);
+        }
+        if (subgroupAny(top > peak)) {
+            float keep = exp(peak - top);
+            total *= keep;
+            [[unroll]] for (uint d = 0u; d < DIM; ++d) sum[d] *= keep;
+            peak = top;
+        }
+        [[unroll]] for (uint r = 0u; r < TILE; ++r) {
+            float p = exp(score[r] - peak);
+            total += p;
+            [[unroll]] for (uint d = 0u; d < DIM; ++d) sum[d] += p * pc.heads.v[row + (r * 2u + 1u) * DIM + d];
+        }
+    }
+    if (gl_GlobalInvocationID.x >= pc.patches) return;
+    [[unroll]] for (uint d = 0u; d < DIM; ++d) pc.result.v[query * 288u + head * DIM + d] = sum[d] / total;
+}

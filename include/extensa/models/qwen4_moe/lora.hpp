@@ -90,6 +90,7 @@ public:
     double merge_sec() const { return merge_sec_; }
 
     const LoraPair* find(std::string_view weight_name) const;
+    SafeTensorsArchive& archive() { return archive_; }
     const std::map<std::string, LoraPair, std::less<>>& pairs() const { return pairs_; }
 
     // If `weight_name` is targeted by this adapter, uploads A & B into transient `staging` VRAM,
