@@ -1510,7 +1510,9 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
             host_embed_tokens.resize(static_cast<size_t>(S::kVocabSize) * S::kHiddenSize);
             std::vector<CopySpan> emb_spans = {
                 CopySpan{emb->file_offset, reinterpret_cast<uint8_t*>(host_embed_tokens.data()), emb->nbytes}};
-            if (!read_spans_parallel(ps->ar, emb->shard_index, direct_io_ple, emb_spans, num_threads, err)) {
+            // Shard loads are one-shot: try O_DIRECT even when the PLE table uses buffered reads
+            // (read_spans_parallel falls back to buffered pread when O_DIRECT is unsupported).
+            if (!read_spans_parallel(ps->ar, emb->shard_index, /*allow_direct=*/true, emb_spans, num_threads, err)) {
                 return false;
             }
             ps->embed_loaded = true;
@@ -1550,7 +1552,7 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
                     return a.file_off < b.file_off;
                 });
             }
-            if (!read_spans_parallel(ps->ar, su, direct_io_ple, exp_spans, num_threads, err)) return false;
+            if (!read_spans_parallel(ps->ar, su, /*allow_direct=*/true, exp_spans, num_threads, err)) return false;
             if (use_sc6 && !sops.empty()) {
                 pack_sc6_scale_ops_parallel(sops, raw_scales.data(), &raw_offs, exp_base, ps->sc6_accum, num_threads);
             }
@@ -2135,7 +2137,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
                                                            dense_buf.ptr + dense_buf_offs[i],
                                                            dtasks[i].info->nbytes});
                         }
-                        if (!read_spans_parallel(ar, s, direct_io_ple, dense_spans, num_threads, err)) return false;
+                        if (!read_spans_parallel(ar, s, /*allow_direct=*/true, dense_spans, num_threads, err)) return false;
                         have_dense_buf = true;
                     }
                 }
@@ -2182,7 +2184,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
                     io_pack_thread = std::thread(
                         [&, s, has_sc6_scales, spans = std::move(bg_spans),
                          rscales = std::move(raw_scales), roffs = std::move(raw_offs)]() mutable {
-                            pack_ok = read_spans_parallel(ar, s, direct_io_ple, spans, num_threads, pack_err);
+                            pack_ok = read_spans_parallel(ar, s, /*allow_direct=*/true, spans, num_threads, pack_err);
                             if (pack_ok && has_sc6_scales) {
                                 pack_sc6_scale_ops_parallel(sc6_scale_ops_by_shard[s], rscales.data(), &roffs,
                                                             exp_base, sc6_accum, num_threads);
