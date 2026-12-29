@@ -28,7 +28,7 @@ jobs:
             extra_flags: ""
     steps:
       # actions/checkout v4
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Setup MSVC x64 developer environment
         # ilammy/msvc-dev-cmd v1.13.0
@@ -70,7 +70,7 @@ jobs:
     runs-on: windows-2022
     steps:
       # actions/checkout v4
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
