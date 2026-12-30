@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -94,6 +95,47 @@ private:
     std::deque<T> q_;
     std::atomic<size_t> approx_size_{0};
     bool closed_{false};
+};
+
+// Closes answered connections without losing the response. Closing a socket while bytes from the client are
+// still unread resets the connection, and Windows then discards response data that the client has received but
+// not read yet. So finish() half-closes, and one thread reads and drops whatever still arrives until the client
+// closes too, for a bounded time. Callers never block on a slow client.
+class LingeringCloser {
+public:
+    LingeringCloser() : thread_([this] { run(); }) {}
+    ~LingeringCloser() { stop(); }
+    LingeringCloser(const LingeringCloser&) = delete;
+    LingeringCloser& operator=(const LingeringCloser&) = delete;
+
+    // Takes ownership of fd.
+    void finish(socket_t fd);
+    // Gives the remaining clients a moment to close, then joins the thread. Later finish() calls close at once.
+    void stop();
+
+private:
+    using Clock = std::chrono::steady_clock;
+    static constexpr size_t kMaxLingering = 64;
+    static constexpr std::chrono::milliseconds kMaxTotal{10000};
+    static constexpr std::chrono::milliseconds kMaxSilence{2000};
+    static constexpr std::chrono::milliseconds kMaxAtStop{250};
+    static constexpr std::chrono::milliseconds kPollInterval{5};
+
+    struct Lingering {
+        socket_t fd;
+        Clock::time_point end;
+        Clock::time_point silent_end;
+    };
+
+    static bool drain(Lingering& conn, std::vector<char>& scrap, bool& busy);
+    void run();
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<Lingering> incoming_;
+    size_t lingering_{0};  // incoming_ plus the connections held by the thread
+    bool stop_{false};
+    std::thread thread_;  // last: it uses the members above
 };
 
 struct ParsedWorkItem {
@@ -239,6 +281,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                          BoundedQueue<ParsedWorkItem>& gpu_queue,
                          Metrics& metrics,
                          ServerPowerStateMachine& power_state,
+                         LingeringCloser& closer,
                          void (*on_stopping)());
 
 }  // namespace extensa::server

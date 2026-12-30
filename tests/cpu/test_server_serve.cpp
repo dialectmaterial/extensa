@@ -1733,6 +1733,18 @@ void test_server_security_and_protocols() {
             EXTENSA_ASSERT(h.find("Access-Control-Allow-Origin") == std::string::npos);
         }
 
+        // 9a-2. An over-limit body that the server never reads: a client that starts reading late still gets the
+        // whole 413. Closing with unread bytes would reset the connection, and Windows would drop the response.
+        for (int i = 0; i < 5; ++i) {
+            extensa::tests::LoopbackHttpClient client(port);
+            client.send("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                        "Content-Length: 1000000000\r\nConnection: close\r\n\r\n" + std::string(400000u, 'x'));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const std::string r = client.read_to_eof();
+            EXTENSA_ASSERT(http_headers_of(r).find("413 Payload Too Large") != std::string::npos);
+            EXTENSA_ASSERT(extensa::json::parse(http_body_of(r)).ok);
+        }
+
         // 9b. Auth: bad key -> 401; multi-key Bearer & x-api-key -> 200
         {
             const std::string r_bad = send_loopback_http(

@@ -1143,12 +1143,96 @@ void run_generation(socket_t fd,
                  stop_reason_log_label(res.stop_reason));
 }
 
+void LingeringCloser::finish(socket_t fd) {
+    compat::socket_shutdown_send(fd);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!stop_ && lingering_ < kMaxLingering) {
+            ++lingering_;
+            const auto now = Clock::now();
+            incoming_.push_back({fd, now + kMaxTotal, now + kMaxSilence});
+            cv_.notify_one();
+            return;
+        }
+    }
+    compat::close_socket(fd);
+}
+
+void LingeringCloser::stop() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_.notify_one();
+    if (thread_.joinable()) thread_.join();
+}
+
+// Drops what has arrived. Returns false once the connection can be closed.
+bool LingeringCloser::drain(Lingering& conn, std::vector<char>& scrap, bool& busy) {
+    for (int i = 0; i < 16; ++i) {
+        const int ready = compat::socket_poll_read(conn.fd, 0);
+        if (ready == 0) break;
+        const compat::ssize_t n = ready < 0 ? -1 : compat::socket_recv(conn.fd, scrap.data(), scrap.size());
+        if (n == 0) return false;
+        if (n < 0) {
+            const int serr = compat::socket_last_error();
+            if (compat::socket_err_is_eintr(serr) || compat::socket_err_is_wouldblock(serr)) break;
+            return false;
+        }
+        busy = true;
+        conn.silent_end = Clock::now() + kMaxSilence;
+    }
+    const auto now = Clock::now();
+    return now < conn.end && now < conn.silent_end;
+}
+
+void LingeringCloser::run() {
+    std::vector<Lingering> conns;
+    std::vector<char> scrap(65536);
+    bool stopping = false;
+    bool busy = false;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (conns.empty()) {
+                cv_.wait(lk, [&] { return stop_ || !incoming_.empty(); });
+            } else if (!busy) {
+                cv_.wait_for(lk, kPollInterval, [&] { return !incoming_.empty() || (stop_ && !stopping); });
+            }
+            conns.insert(conns.end(), incoming_.begin(), incoming_.end());
+            incoming_.clear();
+            if (stop_ && !stopping) {
+                stopping = true;
+                const auto end = Clock::now() + kMaxAtStop;
+                for (auto& conn : conns) conn.end = std::min(conn.end, end);
+            }
+            if (stop_ && conns.empty()) return;
+        }
+        busy = false;
+        const size_t before = conns.size();
+        for (size_t i = 0; i < conns.size();) {
+            if (drain(conns[i], scrap, busy)) {
+                ++i;
+                continue;
+            }
+            compat::close_socket(conns[i].fd);
+            conns[i] = conns.back();
+            conns.pop_back();
+        }
+        if (conns.size() != before) {
+            std::lock_guard<std::mutex> lk(mu_);
+            lingering_ -= before - conns.size();
+        }
+    }
+}
+
 bool run_gpu_worker_loop(const ServerHooks& hooks,
                          const tokenizer::TiktokenTokenizer& tokenizer,
                          const ServerConfig& cfg,
                          BoundedQueue<ParsedWorkItem>& gpu_queue,
                          Metrics& metrics,
                          ServerPowerStateMachine& power_state,
+                         LingeringCloser& closer,
                          void (*on_stopping)()) {
     using Clock = std::chrono::steady_clock;
     auto last_activity = Clock::now();
@@ -1319,7 +1403,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                                        (power_state.is_sleeping() ? "true" : "false") + "}",
                                    cfg.cors_origin);
             }
-            compat::close_socket(cfd);
+            closer.finish(cfd);
             continue;
         }
 
@@ -1413,7 +1497,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                 }
             }
         }
-        compat::close_socket(cfd);
+        closer.finish(cfd);
     }
 
     power_state.transition(ServerPowerState::Stopping);

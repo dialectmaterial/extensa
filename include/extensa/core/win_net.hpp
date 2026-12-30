@@ -84,6 +84,15 @@ inline void close_socket(socket_t s) {
 #endif
 }
 
+// Half-close: tells the peer that no more data will follow. Data already sent is still delivered.
+inline void socket_shutdown_send(socket_t s) {
+#ifdef _WIN32
+    ::shutdown(static_cast<SOCKET>(s), SD_SEND);
+#else
+    ::shutdown(s, SHUT_WR);
+#endif
+}
+
 inline ssize_t socket_send(socket_t s, const void* buf, size_t len) {
 #ifdef _WIN32
     const int chunk = static_cast<int>(std::min<size_t>(len, static_cast<size_t>(INT_MAX)));
