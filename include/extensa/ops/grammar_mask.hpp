@@ -7,7 +7,7 @@ namespace extensa::ops {
 
 // Number of 32-bit bitmask words required to cover `vocab_size` tokens.
 constexpr uint32_t grammar_bitmask_words(uint32_t vocab_size) noexcept {
-    return (vocab_size + 31u) >> 5;
+    return (vocab_size >> 5) + ((vocab_size & 31u) != 0u);
 }
 
 // Fused GPU grammar bitmask kernel for continuous batching (C=1..32):

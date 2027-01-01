@@ -1,8 +1,17 @@
 #include "extensa/server/json_grammar.hpp"
 
+#include "extensa/core/runtime_config.hpp"
+#include "extensa/ops/grammar_mask.hpp"
+
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cfloat>
 #include <cmath>
+#include <condition_variable>
+#include <list>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 
 namespace extensa::server {
@@ -463,7 +472,11 @@ bool JsonSchemaGrammar::step_byte_impl(State& st, uint8_t ch) const {
         }
 
         case FramePhase::EnumBody: {
-            if (ch == '"') {
+            // enum_vals hold escaped JSON text, so a quote after an odd run of
+            // backslashes is content, not the closing quote.
+            size_t slashes = 0;
+            while (slashes < f.literal.size() && f.literal[f.literal.size() - 1 - slashes] == '\\') ++slashes;
+            if (ch == '"' && (slashes & 1u) == 0u) {
                 for (const auto& ev : node.enum_vals) {
                     if (ev == f.literal) return finish_value(st);
                 }
@@ -700,13 +713,244 @@ std::string JsonSchemaGrammar::forced_literal(const State& st) const {
     return out;
 }
 
+namespace {
+
+using State = JsonSchemaGrammar::State;
+using Phase = JsonSchemaGrammar::FramePhase;
+using Mask = std::vector<uint32_t>;
+
+void mark(uint32_t* words, uint32_t id) {
+    words[id >> 5] |= 1u << (id & 31u);
+}
+
+// Immutable tokenizer-wide tables. Structural states can dispatch on the
+// first non-whitespace byte, while literals and escapes need the raw tag.
+struct Vocabulary {
+    const tokenizer::Qwen4Tokenizer* tokenizer;
+    uint64_t fingerprint{};
+    std::vector<std::string> pieces;
+    std::array<std::vector<uint32_t>, 256> raw, trimmed;
+    std::vector<uint32_t> boundaries;
+    Mask string_body, digits, whitespace;
+
+    explicit Vocabulary(const tokenizer::Qwen4Tokenizer* tok)
+        : tokenizer(tok), pieces(tok->vocab_size()), string_body(ops::grammar_bitmask_words(tok->vocab_size())),
+          digits(string_body.size()), whitespace(string_body.size()) {
+        for (uint32_t id = 0; id < pieces.size(); ++id) {
+            auto& piece = pieces[id];
+            piece = tok->decode_token(id);
+            if (piece.empty()) continue;
+            raw[static_cast<uint8_t>(piece.front())].push_back(id);
+            const auto tag = std::find_if_not(piece.begin(), piece.end(), is_ws);
+            if (tag == piece.end()) mark(whitespace.data(), id);
+            else trimmed[static_cast<uint8_t>(*tag)].push_back(id);
+            if (std::all_of(piece.begin(), piece.end(), is_digit)) mark(digits.data(), id);
+            const auto special = std::find_if(piece.begin(), piece.end(), [](unsigned char ch) {
+                return ch < 32 || ch == '"' || ch == '\\';
+            });
+            if (special == piece.end()) mark(string_body.data(), id);
+            else if (*special == '"' || *special == '\\') boundaries.push_back(id);
+        }
+        fingerprint = fingerprint_of(*tok);
+    }
+
+    // Sampled FNV-1a over token bytes. Guards against a new tokenizer reusing a
+    // freed tokenizer's address with the same vocabulary size.
+    static uint64_t fingerprint_of(const tokenizer::Qwen4Tokenizer& tok) {
+        const uint32_t n = tok.vocab_size();
+        uint64_t h = 1469598103934665603ull ^ n;
+        const uint32_t stride = n > 4096u ? n / 4096u : 1u;
+        auto mix = [&](uint32_t id) {
+            for (unsigned char ch : tok.decode_token(static_cast<int32_t>(id))) h = (h ^ ch) * 1099511628211ull;
+            h = (h ^ 0xFFu) * 1099511628211ull;
+        };
+        for (uint32_t id = 0; id < n; id += stride) mix(id);
+        for (uint32_t id = n > 64u ? n - 64u : 0u; id < n; ++id) mix(id);
+        return h;
+    }
+};
+
+}  // namespace
+
+struct JsonGrammarRunner::CrossGrammarCache {
+    struct Entry {
+        State state;
+        Mask mask;
+    };
+    std::shared_ptr<const Vocabulary> vocab;
+    JsonSchemaGrammar grammar;
+    std::mutex mutex;
+    std::list<Entry> masks;
+    uint64_t hits{};
+
+    // Compare the entire compiled schema as the key, avoiding hash collisions.
+    static std::shared_ptr<CrossGrammarCache> acquire(const tokenizer::Qwen4Tokenizer* tok,
+                                                      const JsonSchemaGrammar& schema) {
+        static std::mutex lock;
+        static std::list<std::shared_ptr<CrossGrammarCache>> schemas;
+        std::lock_guard guard(lock);
+        std::shared_ptr<const Vocabulary> vocab;
+        const uint64_t fingerprint = Vocabulary::fingerprint_of(*tok);
+        for (auto it = schemas.begin(); it != schemas.end(); ++it) {
+            const auto& item = *it;
+            if (item->vocab->tokenizer != tok || item->vocab->pieces.size() != tok->vocab_size() ||
+                item->vocab->fingerprint != fingerprint) {
+                continue;
+            }
+            vocab = item->vocab;
+            if (item->grammar.root_idx_ == schema.root_idx_ && item->grammar.nodes_ == schema.nodes_) {
+                schemas.splice(schemas.begin(), schemas, it);
+                return item;
+            }
+        }
+        auto item = std::make_shared<CrossGrammarCache>();
+        item->vocab = vocab ? vocab : std::make_shared<Vocabulary>(tok);
+        item->grammar = schema;
+        schemas.push_front(item);
+        if (schemas.size() > 16) schemas.pop_back();
+        return item;
+    }
+
+    void build(const State& st, uint32_t* out) const {
+        const auto& v = *vocab;
+        const auto phase = st.stack.back().phase;
+        State scratch;
+        scratch.stack.reserve(st.stack.size() + 2);
+        auto verify = [&](uint32_t id) {
+            scratch.stack = st.stack;
+            for (unsigned char ch : v.pieces[id]) {
+                if (!grammar.step_byte_impl(scratch, ch)) return;
+            }
+            mark(out, id);
+        };
+        if (phase == Phase::StringBody) {
+            std::copy(v.string_body.begin(), v.string_body.end(), out);
+            for (auto id : v.boundaries) verify(id);
+            return;
+        }
+        const bool skip_ws = phase == Phase::ExpectValue || phase == Phase::ObjFreeStart ||
+            phase == Phase::ObjFreeColon || phase == Phase::ObjFreeAfterVal || phase == Phase::ObjFreeNeedKey ||
+            phase == Phase::ObjSchemaAfterVal || phase == Phase::ArrStart || phase == Phase::ArrAfterVal ||
+            (phase == Phase::ObjSchemaNext && !st.stack.back().sub_idx);
+        const bool digits = phase == Phase::NumberInt || phase == Phase::NumberDot ||
+            phase == Phase::NumberFrac || phase == Phase::NumberExpSign ||
+            phase == Phase::NumberExpDigit || phase == Phase::NumberExp;
+        std::fill_n(out, v.string_body.size(), 0u);
+        if (skip_ws) std::copy(v.whitespace.begin(), v.whitespace.end(), out);
+        if (digits) std::copy(v.digits.begin(), v.digits.end(), out);
+        const auto& tags = skip_ws ? v.trimmed : v.raw;
+        for (unsigned tag = 0; tag < tags.size(); ++tag) {
+            if (tags[tag].empty()) continue;
+            scratch.stack = st.stack;
+            if (!grammar.step_byte_impl(scratch, static_cast<uint8_t>(tag))) continue;
+            for (auto id : tags[tag]) {
+                if (digits && (v.digits[id >> 5] & (1u << (id & 31u)))) continue;
+                verify(id);
+            }
+        }
+    }
+
+    // A boundary token may close several frames. Key by the whole stack,
+    // including partially matched enum literals, even for asynchronous work.
+    void fill(const State& st, uint32_t* out) {
+        {
+            std::lock_guard guard(mutex);
+            for (auto it = masks.begin(); it != masks.end(); ++it) {
+                if (it->state.stack != st.stack) continue;
+                ++hits;
+                masks.splice(masks.begin(), masks, it);
+                std::copy(it->mask.begin(), it->mask.end(), out);
+                return;
+            }
+        }
+        build(st, out);
+        std::lock_guard guard(mutex);
+        if (masks.size() == 32) masks.splice(masks.begin(), masks, std::prev(masks.end()));
+        else masks.emplace_front();
+        masks.front().state = st;
+        masks.front().mask.assign(out, out + vocab->string_body.size());
+    }
+};
+
+// A single replaceable pending job. The worker never reads mutable runner
+// state. A wrong prediction can only warm a different exact stack key.
+struct JsonGrammarRunner::AsyncPreparation {
+    std::mutex mutex;
+    std::condition_variable changed, finished;
+    State pending, running;
+    bool busy{};
+    bool stop{};
+    std::thread worker;
+
+    explicit AsyncPreparation(std::shared_ptr<CrossGrammarCache> cache)
+        : worker([this, cache = std::move(cache)] {
+            Mask words(cache->vocab->string_body.size());
+            for (;;) {
+                std::unique_lock lock(mutex);
+                changed.wait(lock, [&] { return stop || !pending.stack.empty(); });
+                if (stop) return;
+                running.stack.swap(pending.stack);
+                pending.stack.clear();
+                busy = true;
+                lock.unlock();
+                cache->fill(running, words.data());
+                lock.lock();
+                busy = false;
+                running.stack.clear();
+                lock.unlock();
+                finished.notify_all();
+            }
+        }) {}
+
+    // Called before a synchronous fill of `st`. A queued job for the same
+    // state is dropped (the caller builds it now); an in-flight one is awaited
+    // so its result lands in the cache and the caller copies it.
+    void settle(const State& st) {
+        std::unique_lock lock(mutex);
+        if (pending.stack == st.stack) pending.stack.clear();
+        finished.wait(lock, [&] { return !busy || running.stack != st.stack; });
+    }
+
+    ~AsyncPreparation() {
+        {
+            std::lock_guard lock(mutex);
+            stop = true;
+        }
+        changed.notify_one();
+        worker.join();
+    }
+};
+
 JsonGrammarRunner::JsonGrammarRunner(JsonSchemaGrammar grammar,
                                      const tokenizer::Qwen4Tokenizer* tok,
                                      int32_t eos_id,
                                      int32_t eot_id)
-    : grammar_(std::move(grammar)), tok_(tok), eos_id_(eos_id), eot_id_(eot_id), state_(grammar_.initial_state()) {}
+    : grammar_(std::move(grammar)), tok_(tok), eos_id_(eos_id), eot_id_(eot_id), state_(grammar_.initial_state()) {
+    if (vocab_size()) cache_ = CrossGrammarCache::acquire(tok_, grammar_);
+    // Read once per process: runners are built per request, never per token.
+    static const bool async_default = env::parse_env_bool("EXTENSA_XGRAMMAR_ASYNC", true);
+    async_enabled_ = async_default;
+}
+
+JsonGrammarRunner::~JsonGrammarRunner() = default;
+JsonGrammarRunner::JsonGrammarRunner(const JsonGrammarRunner&) = default;
+JsonGrammarRunner::JsonGrammarRunner(JsonGrammarRunner&&) noexcept = default;
+JsonGrammarRunner& JsonGrammarRunner::operator=(const JsonGrammarRunner&) = default;
+JsonGrammarRunner& JsonGrammarRunner::operator=(JsonGrammarRunner&&) noexcept = default;
+
+void JsonGrammarRunner::set_async_enabled(bool enabled) {
+    async_enabled_ = enabled;
+    if (!enabled) async_.reset();
+}
+
+uint64_t JsonGrammarRunner::bitmask_cache_hits() const {
+    if (!cache_) return 0;
+    std::lock_guard guard(cache_->mutex);
+    return cache_->hits;
+}
 
 bool JsonGrammarRunner::is_token_allowed(const JsonSchemaGrammar::State& st, int32_t token_id) const {
+    if (!active_) return token_id >= 0 && static_cast<uint32_t>(token_id) < vocab_size();
     if (st.is_complete()) {
         return token_id == eos_id_ || token_id == eot_id_;
     }
@@ -783,9 +1027,9 @@ int32_t JsonGrammarRunner::select_best_allowed_full_vocab_state(const JsonSchema
         return best_id >= 0 ? best_id : eos_id_;
     }
 
-    // Zero-allocation fast path: check greedy argmax token before allocating/sorting 248K candidates.
+    // Greedy argmax is usually legal; one PDA check avoids building any mask.
     int32_t top1_id = -1;
-    float top1_v = -1e30f;
+    float top1_v = -FLT_MAX;
     for (uint32_t i = 0; i < vocab_size; ++i) {
         if (logits[i] > top1_v) {
             top1_v = logits[i];
@@ -794,24 +1038,17 @@ int32_t JsonGrammarRunner::select_best_allowed_full_vocab_state(const JsonSchema
     }
     if (top1_id >= 0 && is_token_allowed(st, top1_id)) return top1_id;
 
-    // Fast pre-filter: check top-512 candidates by logit first, then full scan only if none valid.
-    std::vector<std::pair<float, int32_t>> cand;
-    cand.reserve(vocab_size);
-    for (uint32_t i = 0; i < vocab_size; ++i) {
-        cand.emplace_back(logits[i], static_cast<int32_t>(i));
-    }
-    const uint32_t check_n = std::min<uint32_t>(512u, vocab_size);
-    std::nth_element(cand.begin(), cand.begin() + check_n, cand.end(),
-                     [](const auto& a, const auto& b) { return a.first > b.first; });
-    std::sort(cand.begin(), cand.begin() + check_n,
-              [](const auto& a, const auto& b) { return a.first > b.first; });
-    for (uint32_t i = 0; i < check_n; ++i) {
-        if (is_token_allowed(st, cand[i].second)) return cand[i].second;
-    }
-    for (uint32_t i = check_n; i < vocab_size; ++i) {
-        if (cand[i].first > best_v && is_token_allowed(st, cand[i].second)) {
-            best_v = cand[i].first;
-            best_id = cand[i].second;
+    thread_local Mask words;
+    words.resize(bitmask_words());
+    if (!fill_allowed_bitmask_for_state(st, words.data(), bitmask_words())) return eos_id_;
+    for (uint32_t w = 0; w < words.size(); ++w) {
+        for (auto bits = words[w]; bits; bits &= bits - 1u) {
+            const uint32_t id = w * 32u + std::countr_zero(bits);
+            if (id >= vocab_size) break;
+            if (logits[id] > best_v) {
+                best_v = logits[id];
+                best_id = static_cast<int32_t>(id);
+            }
         }
     }
     return best_id >= 0 ? best_id : eos_id_;
@@ -826,25 +1063,36 @@ uint32_t JsonGrammarRunner::vocab_size() const noexcept {
 }
 
 uint32_t JsonGrammarRunner::bitmask_words() const noexcept {
-    const uint32_t vs = vocab_size();
-    return (vs + 31u) >> 5;
+    return ops::grammar_bitmask_words(vocab_size());
 }
 
 bool JsonGrammarRunner::fill_allowed_bitmask_for_state(const JsonSchemaGrammar::State& st,
-                                                       uint32_t* out_words,
-                                                       uint32_t num_words) const {
-    const uint32_t vs = vocab_size();
-    const uint32_t needed = (vs + 31u) >> 5;
-    if (out_words == nullptr || num_words < needed) return false;
+                                                       uint32_t* out, uint32_t num_words) const {
+    const auto needed = bitmask_words();
+    if (!out || num_words < needed) return false;
+    std::fill(out + needed, out + num_words, 0u);
+    if (!needed) return true;
     if (!active_) {
-        for (uint32_t w = 0; w < needed; ++w) out_words[w] = 0xFFFFFFFFu;
+        std::fill_n(out, needed, UINT32_MAX);
+        if (const auto tail = vocab_size() & 31u) out[needed - 1] = (1u << tail) - 1;
         return true;
     }
-    for (uint32_t w = 0; w < needed; ++w) out_words[w] = 0u;
-    for (uint32_t id = 0; id < vs; ++id) {
-        if (is_token_allowed(st, static_cast<int32_t>(id))) {
-            out_words[id >> 5] |= (1u << (id & 31u));
+    if (st.is_complete() || st.stack.empty() || st.stack.size() > 64 || grammar_.nodes_.empty()) {
+        std::fill_n(out, needed, 0u);
+    } else if (cache_) {
+        if (async_) async_->settle(st);
+        cache_->fill(st, out);
+    } else {
+        // Moved-from runner: exact per-token fallback.
+        std::fill_n(out, needed, 0u);
+        for (uint32_t id = 0; id < vocab_size(); ++id) {
+            if (is_token_allowed(st, static_cast<int32_t>(id))) mark(out, id);
         }
+    }
+    for (int32_t id : {eos_id_, eot_id_}) {
+        if (id < 0 || static_cast<uint32_t>(id) >= vocab_size()) continue;
+        if (st.is_complete()) mark(out, id);
+        else out[id >> 5] &= ~(1u << (id & 31));
     }
     return true;
 }
@@ -853,12 +1101,34 @@ bool JsonGrammarRunner::fill_allowed_bitmask(uint32_t* out_words, uint32_t num_w
     return fill_allowed_bitmask_for_state(state_, out_words, num_words);
 }
 
-void JsonGrammarRunner::prefetch_next_bitmask_async(int32_t /*speculative_token*/) {
-    // Baseline no-op replaced by XGrammar-2 background bitmask worker.
+void JsonGrammarRunner::prefetch_next_bitmask_async(int32_t token) {
+    if (!active_ || !async_enabled_ || !cache_ || state_.is_complete()) return;
+    State next = state_;
+    if (!advance_state(next, token) || next.is_complete()) return;
+    if (!async_) async_ = std::make_shared<AsyncPreparation>(cache_);
+    {
+        std::lock_guard lock(async_->mutex);
+        async_->pending = std::move(next);
+    }
+    async_->changed.notify_one();
 }
 
 std::vector<int32_t> JsonGrammarRunner::jump_forward_tokens(uint32_t max_k) const {
-    return forced_draft_tokens(max_k);
+    std::vector<int32_t> out;
+    if (!active_ || !tok_ || !max_k || grammar_.nodes_.empty()) return out;
+    State sim = state_;
+    while (out.size() < max_k && !sim.is_complete() && !sim.stack.empty()) {
+        auto literal = grammar_.forced_literal(sim);
+        if (literal.empty()) break;
+        const auto ids = tok_->encode(literal, false);
+        if (ids.empty() || tok_->decode(ids) != literal) break;
+        for (auto id : ids) {
+            if (out.size() == max_k || sim.is_complete() || id == eos_id_ || id == eot_id_ ||
+                !advance_state(sim, id)) return out;
+            out.push_back(id);
+        }
+    }
+    return out;
 }
 
 }  // namespace extensa::server

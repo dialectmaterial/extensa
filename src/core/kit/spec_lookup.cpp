@@ -1345,6 +1345,7 @@ bool CrossRequestSuffixCache::is_enabled() const noexcept {
 
 void CrossRequestSuffixCache::clear() {
     std::lock_guard<std::mutex> lock(mu_);
+    groups_.clear();
     ring_.clear();
     pos_ = 0ull;
     for (auto& tbl : tables_) tbl.slots.clear();
@@ -1523,25 +1524,125 @@ uint64_t CrossRequestSuffixCache::total_accepted() const noexcept {
     return total_accepted_;
 }
 
-void CrossRequestSuffixCache::record_group_tokens(uint32_t /*group_id*/,
-                                                  uint32_t /*slot_id*/,
-                                                  const int32_t* tokens,
-                                                  size_t count) {
-    // Baseline fallback forwards to global ring; replaced by SPEC-RL per-group suffix store.
-    record_output(tokens, count);
+void CrossRequestSuffixCache::record_group_tokens(uint32_t group_id, uint32_t slot_id,
+                                                  const int32_t* tokens, size_t count) {
+    // Only completed/public output (group zero) goes into the persistent global ring.
+    if (!group_id) return record_output(tokens, count);
+    if (!tokens || !count) return;
+    std::lock_guard lock(mu_);
+    if (!is_enabled_unlocked()) return;
+    RolloutGroup* found = find_group_unlocked(group_id);
+    if (!found) {
+        if (groups_.size() < kMaxGroups) {
+            groups_.push_back(std::make_unique<RolloutGroup>());
+            found = groups_.back().get();
+        } else {
+            auto oldest = std::min_element(groups_.begin(), groups_.end(),
+                                           [](const auto& x, const auto& y) { return x->used < y->used; });
+            **oldest = RolloutGroup{};
+            found = oldest->get();
+        }
+        found->id = group_id;
+    }
+    auto& group = *found;
+    group.used = ++group_clock_;
+    auto& ring = group.ring;
+    constexpr auto end = RolloutGroup::end;
+    const size_t mask = ring.size() - 1;
+    uint16_t tail = end;
+    for (size_t i = 1; i <= ring.size(); ++i) {
+        const auto idx = static_cast<uint16_t>((group.cursor - i) & mask);
+        if (ring[idx].slot == slot_id) {
+            if (ring[idx].token >= 0) tail = idx;
+            break;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t idx = group.cursor;
+        group.cursor = static_cast<uint16_t>((idx + 1u) & mask);
+        auto& entry = ring[idx];
+        // The overwritten entry is the oldest, so it has no live predecessor.
+        if (entry.next != end) ring[entry.next].prev = end;
+        if (tail == idx || tokens[i] < 0) tail = end;
+        entry = {tokens[i], slot_id, tail, end, 0};
+        if (tail != end) ring[tail].next = idx;
+        tail = tokens[i] < 0 ? end : idx;
+        int32_t suffix[kWindows.back()];
+        auto p = tail;
+        for (size_t j = kWindows.back(); j && p != end; --j) {
+            suffix[j - 1] = ring[p].token;
+            if (j == 1) entry.suffix_hash = static_cast<uint32_t>(window_hash(suffix, kWindows.back()));
+            p = ring[p].prev;
+        }
+    }
 }
 
-CrossRequestSuffixCache::Proposal CrossRequestSuffixCache::propose_for_group(uint32_t /*group_id*/,
-                                                                             const int32_t* context,
-                                                                             size_t length,
-                                                                             int32_t* out_tokens,
-                                                                             uint32_t max_out,
-                                                                             int32_t eos_id,
-                                                                             int32_t eot_id) {
+CrossRequestSuffixCache::Proposal CrossRequestSuffixCache::propose_for_group(
+    uint32_t group_id, const int32_t* context, size_t length, int32_t* out_tokens,
+    uint32_t max_out, int32_t eos_id, int32_t eot_id) {
+    if (group_id && context && length >= kWindows.back() && out_tokens && max_out) {
+        std::lock_guard lock(mu_);
+        if (!is_enabled_unlocked()) return {};
+        if (RolloutGroup* found = find_group_unlocked(group_id)) {
+            auto& group = *found;
+            group.used = ++group_clock_;
+            const auto& ring = group.ring;
+            constexpr auto end = RolloutGroup::end;
+            const auto hash = static_cast<uint32_t>(window_hash(context + length - kWindows.back(), kWindows.back()));
+            size_t best = 0;
+            uint16_t next = end;
+            const size_t limit = std::min(length, kMatchLimit);
+            // Verify every hash hit, newest first. A longer 8+ match wins over
+            // any 4..7 match, including when a newer sibling repeats a suffix.
+            for (size_t i = 1; i <= ring.size(); ++i) {
+                auto p = static_cast<uint16_t>((group.cursor - i) & (ring.size() - 1));
+                const auto& entry = ring[p];
+                if (entry.suffix_hash != hash || entry.next == end) continue;
+                size_t match = 0;
+                while (match < limit && p != end && ring[p].token == context[length - match - 1]) {
+                    ++match;
+                    p = ring[p].prev;
+                }
+                if (match >= kWindows.back() && match > best) {
+                    best = match;
+                    next = entry.next;
+                    if (best == limit) break;
+                }
+            }
+            if (next != end) {
+                last_window_ = -1;
+                Proposal result{};
+                while (result.count < max_out && next != end) {
+                    const auto& entry = ring[next];
+                    if (entry.token < 0 || entry.token == eos_id || entry.token == eot_id) break;
+                    out_tokens[result.count++] = entry.token;
+                    next = entry.next;
+                }
+                if (!result.count) return {};
+                result.match_len = static_cast<uint32_t>(best);
+                result.window_idx = best >= kWindows.front() ? 0 : 1;
+                const auto& estimate = estimates_[result.window_idx];
+                result.token_prob = static_cast<float>(compute_probability(estimate.hits, estimate.misses, best));
+                result.expected_accepted = static_cast<float>(expected_accepted_for(result.token_prob, result.count));
+                ++total_proposals_;
+                return result;
+            }
+        }
+    }
     return propose(context, length, out_tokens, max_out, eos_id, eot_id);
 }
 
-void CrossRequestSuffixCache::clear_group(uint32_t /*group_id*/) {}
+void CrossRequestSuffixCache::clear_group(uint32_t group_id) {
+    std::lock_guard lock(mu_);
+    std::erase_if(groups_, [&](const auto& g) { return g->id == group_id; });
+}
+
+CrossRequestSuffixCache::RolloutGroup* CrossRequestSuffixCache::find_group_unlocked(uint32_t group_id) noexcept {
+    if (!group_id) return nullptr;
+    for (auto& g : groups_) {
+        if (g->id == group_id) return g.get();
+    }
+    return nullptr;
+}
 
 }  // namespace extensa::kit
-
