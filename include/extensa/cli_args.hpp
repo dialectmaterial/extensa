@@ -50,6 +50,9 @@ struct CliOptions {
     uint32_t idle_sleep_sec = 0;
     bool lazy_start = false;
     uint32_t sse_keepalive_ms = 15000;  // ServerConfig default; 0 disables
+    uint32_t max_concurrency = 0;       // serve experimental: 0 = auto (32 all-VRAM / 4 hybrid), 1..32 explicit
+    uint32_t prefill_chunk_tokens = 512;  // serve experimental: 128..8192 chunk-boundary prefill yielding
+    bool lora_hotswap = false;          // serve experimental: opt-in pinned host base shadow for <15 ms hot-swap
     bool direct_ple = true;
     bool ple_mode_explicit = false;  // --buffered-ple / --direct-ple override the high-RAM auto policy
     bool q4_kv = false;

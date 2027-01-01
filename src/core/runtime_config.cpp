@@ -285,6 +285,29 @@ RuntimeConfig RuntimeConfig::from_env() {
     cfg.moe_subprofile = env::parse_env_bool("EXTENSA_MOE_SUBPROFILE", false);
     cfg.qsa_subprofile = env::parse_env_bool("EXTENSA_QSA_SUBPROFILE", false);
 
+    // Continuous Batching & Rollout Engine (Experimental)
+    if (const char* raw = env::get_nonempty_env("EXTENSA_MAX_CONCURRENCY")) {
+        const auto v = env::parse_i64_value(raw);
+        if (v.has_value() && *v >= 0 && *v <= 32) {
+            cfg.max_concurrency_override = static_cast<int32_t>(*v);
+        }
+    }
+    cfg.prefill_chunk_tokens = static_cast<uint32_t>(
+        env::parse_env_i64("EXTENSA_PREFILL_CHUNK_TOKENS", 512, 128, 8192, /*clamp=*/true));
+    if (const char* raw = env::get_nonempty_env("EXTENSA_GDN_FP8_BATCH")) {
+        std::string s(raw);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "auto") {
+            cfg.gdn_fp8_batch_mode = -1;
+        } else if (const auto b = env::parse_bool_value(s); b.has_value()) {
+            cfg.gdn_fp8_batch_mode = *b ? 1 : 0;
+        }
+    }
+    cfg.w4a4_batch_min_m = static_cast<uint32_t>(
+        env::parse_env_i64("EXTENSA_W4A4_BATCH_MIN_M", 16, 2, 64, /*clamp=*/true));
+    cfg.lora_hotswap = env::parse_env_bool("EXTENSA_LORA_HOTSWAP", false);
+    cfg.xgrammar_async = env::parse_env_bool("EXTENSA_XGRAMMAR_ASYNC", true);
+
     // Compact CUDA ops flags
     cfg.ops.pdl = cfg.pdl_enabled;
     cfg.ops.moe_stream8 = env::parse_env_bool("EXTENSA_MOE_STREAM8", true);
@@ -294,6 +317,8 @@ RuntimeConfig RuntimeConfig::from_env() {
     cfg.ops.prefill_fp8_tc = env::parse_env_bool("EXTENSA_PREFILL_FP8_TC", true);
     cfg.ops.prefill_fp8_fast_accum = env::parse_env_bool("EXTENSA_PREFILL_FP8_FAST_ACCUM", true);
     cfg.ops.q6_dp4a = env::parse_env_bool("EXTENSA_Q6_DP4A", false);
+    cfg.ops.w4a4_batch_min_m = cfg.w4a4_batch_min_m;
+    cfg.ops.gdn_fp8_batch_mode = cfg.gdn_fp8_batch_mode;
 
     return cfg;
 }

@@ -403,6 +403,17 @@ public:
         seed_tokens(tokens.data(), tokens.size());
     }
 
+    // SPEC-RL multi-slot shared rollout suffix cache hooks (n=K parallel rollouts sharing group_id).
+    void record_group_tokens(uint32_t group_id, uint32_t slot_id, const int32_t* tokens, size_t count);
+    Proposal propose_for_group(uint32_t group_id,
+                               const int32_t* context,
+                               size_t length,
+                               int32_t* out_tokens,
+                               uint32_t max_out,
+                               int32_t eos_id = -1,
+                               int32_t eot_id = -1);
+    void clear_group(uint32_t group_id);
+
 private:
     struct HistoryTable {
         struct Slot {

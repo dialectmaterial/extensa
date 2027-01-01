@@ -155,6 +155,16 @@ public:
     uint64_t forced_tokens_emitted() const { return forced_tokens_emitted_; }
     void add_forced_tokens_emitted(uint64_t n) { forced_tokens_emitted_ += n; }
 
+    // Batched XGrammar-2 bitmask & zero-rollback Jump-Forward hooks (C=1..32).
+    uint32_t vocab_size() const noexcept;
+    uint32_t bitmask_words() const noexcept;
+    bool fill_allowed_bitmask(uint32_t* out_words, uint32_t num_words) const;
+    bool fill_allowed_bitmask_for_state(const JsonSchemaGrammar::State& st,
+                                        uint32_t* out_words,
+                                        uint32_t num_words) const;
+    void prefetch_next_bitmask_async(int32_t speculative_token);
+    std::vector<int32_t> jump_forward_tokens(uint32_t max_k) const;
+
 private:
     JsonSchemaGrammar grammar_;
     const tokenizer::Qwen4Tokenizer* tok_{nullptr};

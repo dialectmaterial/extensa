@@ -1523,5 +1523,25 @@ uint64_t CrossRequestSuffixCache::total_accepted() const noexcept {
     return total_accepted_;
 }
 
+void CrossRequestSuffixCache::record_group_tokens(uint32_t /*group_id*/,
+                                                  uint32_t /*slot_id*/,
+                                                  const int32_t* tokens,
+                                                  size_t count) {
+    // Baseline fallback forwards to global ring; replaced by SPEC-RL per-group suffix store.
+    record_output(tokens, count);
+}
+
+CrossRequestSuffixCache::Proposal CrossRequestSuffixCache::propose_for_group(uint32_t /*group_id*/,
+                                                                             const int32_t* context,
+                                                                             size_t length,
+                                                                             int32_t* out_tokens,
+                                                                             uint32_t max_out,
+                                                                             int32_t eos_id,
+                                                                             int32_t eot_id) {
+    return propose(context, length, out_tokens, max_out, eos_id, eot_id);
+}
+
+void CrossRequestSuffixCache::clear_group(uint32_t /*group_id*/) {}
+
 }  // namespace extensa::kit
 

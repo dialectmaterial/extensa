@@ -49,6 +49,7 @@ CORE_CXX = [
     "src/cli_args.cpp",
     "src/cli_top.cpp",
     "src/core/guardrails.cpp",
+    "src/core/batch_scheduler.cpp",
     "src/core/json.cpp",
     "src/core/image_codec.cpp",
     "src/core/runtime_config.cpp",
@@ -105,6 +106,8 @@ OPS_GROUPS = {
             "src/ops/gemv_sm61.cu",
             "src/ops/gemm.cu",
             "src/ops/gemm_blackwell.cu",
+            "src/ops/gemm_blackwell_batched.cu",
+            "src/ops/grammar_mask.cu",
         ],
     },
     "nvfp4_moe": {
@@ -163,6 +166,10 @@ TEST_CXX = [
     "tests/cpu/test_static_graph.cpp",
     "tests/cpu/test_thinking_controls.cpp",
     "tests/cpu/test_guardrails_vision_ux.cpp",
+    "tests/cpu/test_batch_scheduler.cpp",
+    "tests/cpu/test_lora_hotswap.cpp",
+    "tests/cpu/test_xgrammar_batch.cpp",
+    "tests/cpu/test_spec_rl_suffix.cpp",
     "tests/gpu/test_quantization.cpp",
     "tests/gpu/test_expert_store.cpp",
     "tests/gpu/test_roofline_calibrate.cpp",
@@ -225,6 +232,8 @@ TEST_CXX_BY_MODEL = {
         "tests/gpu/test_qwen4_speculation.cpp",
         "tests/gpu/test_qwen4_vision_lora.cpp",
         "tests/gpu/test_qwen4_wide_verify.cpp",
+        "tests/gpu/test_batched_w4a4_gdn.cpp",
+        "tests/gpu/test_qwen4_batch_identity.cpp",
     ],
 }
 
@@ -278,6 +287,7 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/engine_decode.cpp",
             "src/models/qwen4_moe/engine_decode_moe.cpp",
             "src/models/qwen4_moe/engine_decode_spec.cpp",
+            "src/models/qwen4_moe/engine_batch.cpp",
             "src/models/qwen4_moe/engine_prefill.cpp",
             "src/models/qwen4_moe/engine_prefill_plan.cpp",
             "src/models/qwen4_moe/engine_prefill_layers.cpp",
@@ -866,6 +876,7 @@ def generate_vulkan(args, target_os):
         targets["extensa"] = [
             "src/main_vulkan.cpp",
             "src/core/guardrails.cpp",
+            "src/core/batch_scheduler.cpp",
             "src/tokenizer/tiktoken_bpe.cpp",
             "src/models/qwen4_moe/vk_engine.cpp",
             *HTTP_SERVER_CXX,
@@ -885,6 +896,7 @@ def generate_vulkan(args, target_os):
         # Explicit headers avoid depending on the localized MSVC /showIncludes prefix.
         headers = (
             "tests/vulkan_test.hpp include/extensa/core/assert.hpp include/extensa/core/compiler.hpp "
+            "include/extensa/core/batch_types.hpp include/extensa/core/batch_scheduler.hpp "
             "include/extensa/core/guardrails.hpp "
             "include/extensa/core/image_codec.hpp include/extensa/core/json.hpp "
             "include/extensa/core/io_uring_store.hpp include/extensa/core/nvme_kv_spill.hpp "

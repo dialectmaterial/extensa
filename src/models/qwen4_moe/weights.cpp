@@ -1139,6 +1139,10 @@ struct Qwen4Weights::PreloadState {
     double preload_sec{0.0};
 };
 
+struct Qwen4Weights::LoraHotswapShadow {
+    uint64_t total_bytes{0};
+};
+
 Qwen4Weights::Qwen4Weights() = default;
 
 Qwen4Weights::~Qwen4Weights() {
@@ -1150,6 +1154,27 @@ Qwen4Weights::~Qwen4Weights() {
         ops::fp8_nvfp4_unregister(lw.mlp_hc.up.data);
     }
     ops::fp8_nvfp4_unregister(final_hc_mixer.up.data);
+}
+
+bool Qwen4Weights::has_lora_hotswap_shadow() const noexcept {
+    return lora_shadow_ != nullptr && lora_shadow_->total_bytes > 0u;
+}
+
+uint64_t Qwen4Weights::lora_hotswap_shadow_bytes() const noexcept {
+    return lora_shadow_ ? lora_shadow_->total_bytes : 0ull;
+}
+
+bool Qwen4Weights::hotswap_lora(const LoraSwapRequest& /*req*/,
+                                LoraSwapResult& out,
+                                void* /*stream*/,
+                                std::string& err) {
+    out = {};
+    if (!has_lora_hotswap_shadow()) {
+        err = "LoRA hot-swap requires --lora-hotswap (or EXTENSA_LORA_HOTSWAP=1) at startup";
+        return false;
+    }
+    err = "Qwen4Weights::hotswap_lora: not yet implemented";
+    return false;
 }
 
 bool Qwen4Weights::preload_host(const std::string& dir,

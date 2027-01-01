@@ -3597,5 +3597,66 @@ bool gdn_conv_silu_preprocess_window(float* hist_dev,
                                  tree);
 }
 
+bool gdn_conv_silu_preprocess_ragged(const RaggedGdnSlotTable& /*slots*/,
+                                     const float* /*qkv_in_dev*/,
+                                     const float* /*conv_w_dev*/,
+                                     float* /*qkv_out_dev*/,
+                                     const float* /*alpha_dev*/,
+                                     const float* /*beta_in_dev*/,
+                                     const float* /*dt_bias_dev*/,
+                                     const float* /*a_negexp_dev*/,
+                                     float* /*gate_out_dev*/,
+                                     float* /*beta_out_dev*/,
+                                     uint32_t /*total_tokens*/,
+                                     uint32_t /*qkv_stride*/,
+                                     uint32_t /*key_dim*/,
+                                     uint32_t /*h_k*/,
+                                     uint32_t /*h_v*/,
+                                     uint32_t /*head_dim*/,
+                                     float /*eps*/,
+                                     void* /*stream*/,
+                                     std::string& err) {
+    err = "gdn_conv_silu_preprocess_ragged: not yet implemented";
+    return false;
+}
+
+bool gdn_recurrent_ragged(const RaggedGdnSlotTable& /*slots*/,
+                          const float* /*qkv_dev*/,
+                          const float* /*gate_dev*/,
+                          const float* /*beta_dev*/,
+                          float* /*out_dev*/,
+                          uint32_t /*total_tokens*/,
+                          uint32_t /*qkv_stride*/,
+                          uint32_t /*key_dim*/,
+                          uint32_t /*h_k*/,
+                          uint32_t /*h_v*/,
+                          void* /*stream*/,
+                          std::string& err,
+                          const float* /*z_dev*/,
+                          const float* /*gamma_dev*/,
+                          float /*eps*/) {
+    err = "gdn_recurrent_ragged: not yet implemented";
+    return false;
+}
+
+bool gdn_state_f16_to_fp8(const uint16_t* /*src_f16_dev*/,
+                          uint8_t* /*dst_fp8_dev*/,
+                          float* /*dst_scales_dev*/,
+                          uint32_t /*h_v*/,
+                          void* /*stream*/,
+                          std::string& err) {
+    err = "gdn_state_f16_to_fp8: not yet implemented";
+    return false;
+}
+
+bool gdn_state_fp8_to_f16(const uint8_t* /*src_fp8_dev*/,
+                          const float* /*src_scales_dev*/,
+                          uint16_t* /*dst_f16_dev*/,
+                          uint32_t /*h_v*/,
+                          void* /*stream*/,
+                          std::string& err) {
+    err = "gdn_state_fp8_to_f16: not yet implemented";
+    return false;
+}
 
 }  // namespace extensa::models::qwen4_moe::kernels

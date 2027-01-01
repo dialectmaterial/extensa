@@ -91,7 +91,7 @@ bool cli_flag_takes_value(std::string_view a) {
         "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
         "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
         "--min-p", "--dense-mode", "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
-        "--suffix-cache-path", "--suffix-seed-dir", "--dump-last-hidden",
+        "--suffix-cache-path", "--suffix-seed-dir", "--dump-last-hidden", "--max-concurrency", "--prefill-chunk",
     };
     for (const auto f : kValueFlags) {
         if (a == f) return true;
@@ -195,9 +195,9 @@ std::string cli_usage() {
         "                      [--suffix-cache-path PATH] [--suffix-seed-dir DIR]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
-        "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
+        "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--lora-hotswap] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
-        "                      [--lazy-start] [--sse-keepalive-ms N]\n"
+        "                      [--lazy-start] [--sse-keepalive-ms N] [--max-concurrency N] [--prefill-chunk N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "                      [--suffix-cache-path PATH] [--suffix-seed-dir DIR]\n"
@@ -274,6 +274,8 @@ CliParseResult parse_cli_args(int argc, const char* const* argv) {
     opts.cmd = argv[1];
     opts.model_dir = argv[2];
     bool sse_keepalive_set = false;
+    bool max_concurrency_set = false;
+    bool prefill_chunk_set = false;
     auto fail = [&](std::string message) {
         result.action = CliAction::Error;
         result.error = std::move(message);
@@ -408,6 +410,18 @@ CliParseResult parse_cli_args(int argc, const char* const* argv) {
                 return fail("invalid --sse-keepalive-ms (expected unsigned integer milliseconds 0..3600000, 0 disables)");
             }
             sse_keepalive_set = true;
+        } else if (a == "--max-concurrency" && i + 1 < argc) {
+            if (!parse_u32_cli(argv[++i], opts.max_concurrency, 0u, 32u)) {
+                return fail("invalid --max-concurrency (expected integer in 0..32, 0 = auto)");
+            }
+            max_concurrency_set = true;
+        } else if (a == "--prefill-chunk" && i + 1 < argc) {
+            if (!parse_u32_cli(argv[++i], opts.prefill_chunk_tokens, 128u, 8192u)) {
+                return fail("invalid --prefill-chunk (expected integer in 128..8192)");
+            }
+            prefill_chunk_set = true;
+        } else if (a == "--lora-hotswap") {
+            opts.lora_hotswap = true;
         } else if (a == "--vram-headroom" && i + 1 < argc) {
             if (!parse_u64_cli(argv[++i], opts.vram_headroom_mib)) {
                 return fail("invalid --vram-headroom (expected unsigned integer MiB)");
@@ -491,6 +505,15 @@ CliParseResult parse_cli_args(int argc, const char* const* argv) {
     }
     if (sse_keepalive_set && opts.cmd != "serve") {
         return fail("error: --sse-keepalive-ms is only valid for serve");
+    }
+    if (max_concurrency_set && opts.cmd != "serve") {
+        return fail("error: --max-concurrency is only valid for serve");
+    }
+    if (prefill_chunk_set && opts.cmd != "serve") {
+        return fail("error: --prefill-chunk is only valid for serve");
+    }
+    if (opts.lora_hotswap && opts.cmd != "serve") {
+        return fail("error: --lora-hotswap is only valid for serve");
     }
     if (opts.prefill_stride != 0 && opts.cmd != "dump-logits") {
         return fail("error: --prefill-stride is only valid for dump-logits");

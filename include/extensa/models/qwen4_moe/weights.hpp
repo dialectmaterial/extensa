@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensa/core/batch_types.hpp"
 #include "extensa/core/expert_store.hpp"
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/core/memory.hpp"
@@ -284,6 +285,12 @@ struct Qwen4Weights : Qwen4HostWeights {
     double lora_merge_sec{0.0};
     std::string lora_base_model;
 
+    // Opt-in pinned host BF16 shadow for <15 ms zero-restart LoRA hot-swap (--lora-hotswap / EXTENSA_LORA_HOTSWAP=1).
+    bool lora_hotswap_enabled{false};
+    bool has_lora_hotswap_shadow() const noexcept;
+    uint64_t lora_hotswap_shadow_bytes() const noexcept;
+    bool hotswap_lora(const LoraSwapRequest& req, LoraSwapResult& out, void* stream, std::string& err);
+
     // Optional pure-CPU/NVMe preload that runs concurrently while the GPU wakes from PCIe D3cold.
     // Opens safetensors headers, initializes PLE io_uring, reserves the 2 MiB THP host arena, and
     // streams embed_tokens + expert-only byte ranges until `stop_early` becomes true.
@@ -313,6 +320,8 @@ struct Qwen4Weights : Qwen4HostWeights {
 private:
     struct PreloadState;
     std::unique_ptr<PreloadState> preload_;
+    struct LoraHotswapShadow;
+    std::unique_ptr<LoraHotswapShadow> lora_shadow_;
 };
 
 // Expert store spec for this model: slot geometry plus the 12 source ranges of each of the 10,240 experts

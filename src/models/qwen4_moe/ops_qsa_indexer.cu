@@ -3259,4 +3259,24 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
     return check_launch("qsa_indexer_select_window", err);
 }
 
+bool qsa_indexer_cascade_select_ragged(const float* /*idx_qk_batch_dev*/,
+                                       uint32_t /*idx_qk_stride*/,
+                                       const float* /*idx_q_ln_dev*/,
+                                       const RaggedQsaSlotDesc& /*slots*/,
+                                       float* /*block_scores_batch_dev*/,
+                                       uint32_t /*scores_stride*/,
+                                       int32_t* /*out_cells_batch_dev*/,
+                                       int32_t /*budget*/,
+                                       uint32_t /*idx_heads*/,
+                                       uint32_t /*idx_dim*/,
+                                       uint32_t /*n_rot*/,
+                                       float /*eps*/,
+                                       double /*rope_theta*/,
+                                       void* /*par_radix_scratch_dev*/,
+                                       void* /*stream*/,
+                                       std::string& err) {
+    err = "qsa_indexer_cascade_select_ragged: not yet implemented";
+    return false;
+}
+
 }  // namespace extensa::models::qwen4_moe::kernels

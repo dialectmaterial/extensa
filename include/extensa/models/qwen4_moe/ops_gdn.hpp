@@ -466,4 +466,77 @@ bool gdn_conv_silu_preprocess_window(float* hist_dev,
                                      uint32_t branch_split = 0u,
                                      TreeSpecDesc tree = {});
 
+// Multi-slot ragged GDN recurrent step & LeapQuant FP8 state compression (C=1..32).
+// Per-sequence FP8 state layout per layer:
+//   state_fp8:    [h_v, 128(dv), 128(dk)] uint8_t FP8-E4M3 (524,288 B/layer -> 15.73 MiB across 30 layers)
+//   state_scales: [h_v, 128(dv)] float per-(head, dv) dynamic amax/448.0f scale (16,384 B/layer -> 0.49 MiB)
+inline constexpr uint64_t gdn_fp8_layer_data_bytes(uint32_t h_v = 32u) {
+    return static_cast<uint64_t>(h_v) * 128ull * 128ull;
+}
+inline constexpr uint64_t gdn_fp8_layer_scale_bytes(uint32_t h_v = 32u) {
+    return static_cast<uint64_t>(h_v) * 128ull * sizeof(float);
+}
+
+struct RaggedGdnSlotTable {
+    void* const* state_ptrs{nullptr};        // [num_slots] FP16 [h_v, 128, 128] or FP8 [h_v, 128, 128] per slot
+    float* const* state_scale_ptrs{nullptr}; // [num_slots] FP8 per-(head, dv) scales (nullptr when !state_is_fp8)
+    float* const* conv_hist_ptrs{nullptr};   // [num_slots] [channels, 3] conv history per slot
+    const uint32_t* slot_token_off{nullptr}; // [num_slots] start token index in packed batch
+    const uint32_t* slot_token_cnt{nullptr}; // [num_slots] token count per slot
+    uint32_t num_slots{0};
+    bool state_is_fp8{false};
+};
+
+// Ragged multi-slot 4-tap causal conv1d + SiLU + Q/K L2-norm + alpha/beta preprocess across independent slots.
+bool gdn_conv_silu_preprocess_ragged(const RaggedGdnSlotTable& slots,
+                                     const float* qkv_in_dev,
+                                     const float* conv_w_dev,
+                                     float* qkv_out_dev,
+                                     const float* alpha_dev,
+                                     const float* beta_in_dev,
+                                     const float* dt_bias_dev,
+                                     const float* a_negexp_dev,
+                                     float* gate_out_dev,
+                                     float* beta_out_dev,
+                                     uint32_t total_tokens,
+                                     uint32_t qkv_stride,
+                                     uint32_t key_dim,
+                                     uint32_t h_k,
+                                     uint32_t h_v,
+                                     uint32_t head_dim,
+                                     float eps,
+                                     void* stream,
+                                     std::string& err);
+
+// Ragged multi-slot GDN recurrent step supporting both FP16 transposed state and LeapQuant FP8 state.
+bool gdn_recurrent_ragged(const RaggedGdnSlotTable& slots,
+                          const float* qkv_dev,
+                          const float* gate_dev,
+                          const float* beta_dev,
+                          float* out_dev,
+                          uint32_t total_tokens,
+                          uint32_t qkv_stride,
+                          uint32_t key_dim,
+                          uint32_t h_k,
+                          uint32_t h_v,
+                          void* stream,
+                          std::string& err,
+                          const float* z_dev = nullptr,
+                          const float* gamma_dev = nullptr,
+                          float eps = 1e-6f);
+
+bool gdn_state_f16_to_fp8(const uint16_t* src_f16_dev,
+                          uint8_t* dst_fp8_dev,
+                          float* dst_scales_dev,
+                          uint32_t h_v,
+                          void* stream,
+                          std::string& err);
+
+bool gdn_state_fp8_to_f16(const uint8_t* src_fp8_dev,
+                          const float* src_scales_dev,
+                          uint16_t* dst_f16_dev,
+                          uint32_t h_v,
+                          void* stream,
+                          std::string& err);
+
 }  // namespace extensa::models::qwen4_moe::kernels

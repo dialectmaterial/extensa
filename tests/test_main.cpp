@@ -46,6 +46,10 @@ void test_server_security_and_protocols();
 void test_static_graph();
 void test_thinking_controls();
 void test_guardrails_vision_ux();
+void test_batch_scheduler();
+void test_lora_hotswap();
+void test_xgrammar_batch();
+void test_spec_rl_suffix();
 namespace extensa::tests { bool test_fp16_scalar_rounding(); }
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_npu_probe_cpu();
@@ -126,6 +130,8 @@ void test_branching_tree_verify();
 void test_stream_aux_overlapped_gdn_commit();
 void test_qwen4_tensor_kernels();
 void test_qwen4_wide_verify();
+void test_batched_w4a4_gdn();
+void test_qwen4_batch_identity();
 void test_dflash2_kernels();
 void test_sm61_moe_tiled_parity();
 void test_dflash2_host_fallback_d2h_gpu();
@@ -208,6 +214,10 @@ constexpr TestCase cases[] = {
     test_case<test_static_graph>("static_graph", TestDomain::Cpu),
     test_case<test_thinking_controls>("thinking_controls", TestDomain::Cpu),
     test_case<test_guardrails_vision_ux>("guardrails_vision_ux", TestDomain::Cpu),
+    test_case<test_batch_scheduler>("batch_scheduler", TestDomain::Cpu),
+    test_case<test_lora_hotswap>("lora_hotswap", TestDomain::Cpu),
+    test_case<test_xgrammar_batch>("xgrammar_batch", TestDomain::Cpu),
+    test_case<test_spec_rl_suffix>("spec_rl_suffix", TestDomain::Cpu),
     test_case<extensa::tests::test_fp16_scalar_rounding>("fp16_scalar_rounding", TestDomain::Cpu),
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_case<test_npu_probe_cpu>("npu_probe_cpu", TestDomain::Cpu),
@@ -287,6 +297,8 @@ constexpr TestCase cases[] = {
     test_case<test_stream_aux_overlapped_gdn_commit>("stream_aux_overlapped_gdn_commit", TestDomain::Gpu),
     test_case<test_qwen4_tensor_kernels>("qwen4_tensor_kernels", TestDomain::Gpu),
     test_case<test_qwen4_wide_verify>("qwen4_wide_verify", TestDomain::Gpu),
+    test_case<test_batched_w4a4_gdn>("batched_w4a4_gdn", TestDomain::Gpu),
+    test_case<test_qwen4_batch_identity>("qwen4_batch_identity", TestDomain::Gpu),
     test_case<test_dflash2_kernels>("dflash2_kernels", TestDomain::Gpu),
     test_case<test_sm61_moe_tiled_parity>("sm61_moe_tiled_parity", TestDomain::Gpu),
     test_case<test_dflash2_host_fallback_d2h_gpu>("dflash2_host_fallback_d2h_gpu", TestDomain::Gpu),

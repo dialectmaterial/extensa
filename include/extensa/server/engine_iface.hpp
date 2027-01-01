@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensa/core/batch_types.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/sampling.hpp"
@@ -196,6 +197,13 @@ struct ServeEngine {
                                 std::string&,
                                 JsonGrammarRunner*,
                                 ToolChoiceRunner*){nullptr};
+    // Optional continuous-batching and zero-restart LoRA hot-swap hooks (null on C=1 / Vulkan / Mistral 5).
+    uint32_t (*max_concurrency_fn)(const void*){nullptr};
+    bool (*batch_acquire_slot_fn)(void*, uint32_t&, std::string&){nullptr};
+    bool (*batch_fork_fn)(void*, uint32_t, uint32_t, std::vector<uint32_t>&, std::string&){nullptr};
+    bool (*batch_step_fn)(void*, const RaggedBatchDesc&, BatchStepOutput&, std::string&){nullptr};
+    bool (*batch_release_slot_fn)(void*, uint32_t, std::string&){nullptr};
+    bool (*lora_hotswap_fn)(void*, const LoraSwapRequest&, LoraSwapResult&, std::string&){nullptr};
 
     bool valid() const { return ctx != nullptr; }
     uint32_t max_ctx() const { return max_ctx_fn(ctx); }
@@ -205,9 +213,55 @@ struct ServeEngine {
     bool supports_fused_decode_step() const { return forward_token_and_sample_fn != nullptr; }
     bool supports_vision() const { return prefill_multimodal_raw_fn != nullptr; }
     bool supports_idle_compact() const { return compact_prefix_fn != nullptr; }
+    bool supports_continuous_batch() const {
+        return batch_step_fn != nullptr && batch_acquire_slot_fn != nullptr && batch_release_slot_fn != nullptr;
+    }
+    bool supports_batch_fork() const { return batch_fork_fn != nullptr; }
+    bool supports_lora_hotswap() const { return lora_hotswap_fn != nullptr; }
+    uint32_t max_concurrency() const { return max_concurrency_fn ? max_concurrency_fn(ctx) : 1u; }
     bool is_cuda_healthy() const { return is_cuda_healthy_fn ? is_cuda_healthy_fn(ctx) : true; }
     bool reset(std::string& err) { return reset_fn ? reset_fn(ctx, err) : true; }
     ServeEngineStats stats() const { return get_stats_fn(ctx); }
+
+    bool batch_acquire_slot(uint32_t& out_slot_id, std::string& err) {
+        if (!batch_acquire_slot_fn) {
+            err = "continuous batching not supported by active model backend";
+            return false;
+        }
+        return batch_acquire_slot_fn(ctx, out_slot_id, err);
+    }
+
+    bool batch_fork(uint32_t src_slot_id, uint32_t count, std::vector<uint32_t>& out_slot_ids, std::string& err) {
+        if (!batch_fork_fn) {
+            err = "batch fork not supported by active model backend";
+            return false;
+        }
+        return batch_fork_fn(ctx, src_slot_id, count, out_slot_ids, err);
+    }
+
+    bool batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out, std::string& err) {
+        if (!batch_step_fn) {
+            err = "continuous batching not supported by active model backend";
+            return false;
+        }
+        return batch_step_fn(ctx, batch, out, err);
+    }
+
+    bool batch_release_slot(uint32_t slot_id, std::string& err) {
+        if (!batch_release_slot_fn) {
+            err = "continuous batching not supported by active model backend";
+            return false;
+        }
+        return batch_release_slot_fn(ctx, slot_id, err);
+    }
+
+    bool lora_hotswap(const LoraSwapRequest& req, LoraSwapResult& out, std::string& err) {
+        if (!lora_hotswap_fn) {
+            err = "LoRA hot-swap not supported by active model backend";
+            return false;
+        }
+        return lora_hotswap_fn(ctx, req, out, err);
+    }
 
     CompactPrefixStatus compact_prefix(const std::vector<int32_t>& base_tokens,
                                        const std::vector<int32_t>& suffix_tokens,
@@ -435,6 +489,40 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
                                     JsonGrammarRunner* gram,
                                     ToolChoiceRunner* tc) {
             return static_cast<EngineT*>(p)->speculative_step(anchor, max_new, sp, recent, out_toks, err, gram, tc);
+        };
+    }
+    if constexpr (requires(const EngineT& e) { e.max_concurrency(); }) {
+        se.max_concurrency_fn = [](const void* p) { return static_cast<const EngineT*>(p)->max_concurrency(); };
+    }
+    if constexpr (requires(EngineT& e, uint32_t& slot_id, std::string& err) { e.batch_acquire_slot(slot_id, err); }) {
+        se.batch_acquire_slot_fn = [](void* p, uint32_t& slot_id, std::string& err) {
+            return static_cast<EngineT*>(p)->batch_acquire_slot(slot_id, err);
+        };
+    }
+    if constexpr (requires(EngineT& e, uint32_t src, uint32_t cnt, std::vector<uint32_t>& out, std::string& err) {
+        e.batch_fork(src, cnt, out, err);
+    }) {
+        se.batch_fork_fn = [](void* p, uint32_t src, uint32_t cnt, std::vector<uint32_t>& out, std::string& err) {
+            return static_cast<EngineT*>(p)->batch_fork(src, cnt, out, err);
+        };
+    }
+    if constexpr (requires(EngineT& e, const RaggedBatchDesc& b, BatchStepOutput& out, std::string& err) {
+        e.batch_step(b, out, err);
+    }) {
+        se.batch_step_fn = [](void* p, const RaggedBatchDesc& b, BatchStepOutput& out, std::string& err) {
+            return static_cast<EngineT*>(p)->batch_step(b, out, err);
+        };
+    }
+    if constexpr (requires(EngineT& e, uint32_t slot_id, std::string& err) { e.batch_release_slot(slot_id, err); }) {
+        se.batch_release_slot_fn = [](void* p, uint32_t slot_id, std::string& err) {
+            return static_cast<EngineT*>(p)->batch_release_slot(slot_id, err);
+        };
+    }
+    if constexpr (requires(EngineT& e, const LoraSwapRequest& req, LoraSwapResult& out, std::string& err) {
+        e.lora_hotswap(req, out, err);
+    }) {
+        se.lora_hotswap_fn = [](void* p, const LoraSwapRequest& req, LoraSwapResult& out, std::string& err) {
+            return static_cast<EngineT*>(p)->lora_hotswap(req, out, err);
         };
     }
     return se;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/batch_types.hpp"
 #include "extensa/core/guardrails.hpp"
 #include "extensa/core/image_codec.hpp"
 #include "extensa/core/json.hpp"
@@ -127,6 +128,9 @@ struct ServerConfig {
     std::vector<std::string> api_keys;  // optional multi-key list (rotation); combined with api_key if non-empty
     std::string cors_origin;          // empty = CORS disabled (no wildcard Access-Control-Allow-Origin)
     uint32_t sse_keepalive_ms{15000};  // SSE ": keepalive" comment period during cold load and streaming prefill; 0 = off
+    uint32_t max_concurrency{0};       // 0 = auto (32 all-VRAM / 4 hybrid), 1 = strict serial C=1
+    uint32_t prefill_chunk_tokens{kDefaultPrefillChunkTokens};  // chunk size for prefill yielding (<0.2s short TTFT)
+    bool lora_hotswap{false};          // opt-in pinned host base shadow for <15 ms loopback POST /internal/lora/swap
 };
 
 struct ServerHooks {
@@ -156,6 +160,8 @@ struct ServerHooks {
     std::function<bool(bool clear_disk, std::string& err)> clear_cache;
     // GPU owner thread only. Invoked at request boundaries when RAM/VRAM guardrails report pressure.
     std::function<void(const GuardrailDecision& decision)> on_guardrails;
+    // GPU owner thread only. Loopback-only zero-restart LoRA hot-swap (POST /internal/lora/swap).
+    std::function<bool(const LoraSwapRequest& req, LoraSwapResult& out, std::string& err)> hotswap_lora;
 };
 
 // `serve --lazy-start` policy, kept pure so the CLI boundary is unit-testable.

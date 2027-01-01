@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensa/core/batch_types.hpp"
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/nvme_kv_spill.hpp"
@@ -201,6 +202,14 @@ public:
 
     // Read current logits [vocab_size] to host (for diagnostics/tests).
     bool copy_logits_to_host(std::vector<float>& out_logits, std::string& err);
+
+    // Continuous-batching and zero-restart LoRA hot-swap hooks (bound automatically by bind_serve_engine).
+    uint32_t max_concurrency() const noexcept;
+    bool batch_acquire_slot(uint32_t& out_slot_id, std::string& err);
+    bool batch_fork(uint32_t src_slot_id, uint32_t count, std::vector<uint32_t>& out_slot_ids, std::string& err);
+    bool batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out, std::string& err);
+    bool batch_release_slot(uint32_t slot_id, std::string& err);
+    bool lora_hotswap(const LoraSwapRequest& req, LoraSwapResult& out, std::string& err);
 
     int32_t live_lcp() const { return live_lcp_; }
     int32_t radix_lcp() const { return radix_lcp_; }

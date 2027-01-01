@@ -49,7 +49,14 @@ namespace extensa::dispatch {
     X(cuda_graph_replay)                     \
     X(cpu_expert_miss)                       \
     X(dflash2_draft)                         \
-    X(mtp_draft)
+    X(mtp_draft)                             \
+    X(w4a4_batched_gemm_4x)                  \
+    X(w4a4_batched_gemm_2x)                  \
+    X(gdn_ragged_fp16)                       \
+    X(gdn_ragged_fp8)                        \
+    X(qwen4_batch_step)                      \
+    X(qwen4_batch_graph_replay)              \
+    X(grammar_mask_gpu)
 
 enum class KernelId : uint16_t {
 #define EXTENSA_DISPATCH_ENUM(name) name,

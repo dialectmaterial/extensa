@@ -347,4 +347,31 @@ bool qsa_prefill_i4_tc_fp8q_bf16_window(const uint8_t* q_fp8_dev,
 bool qsa_qmma_sf_enabled();
 void qsa_qmma_sf_set_override(int mode);
 
+// Cascade Indexer descriptor for shared-prefix ragged multi-slot QSA scoring (C=1..32).
+// Scores the shared prefix KV pages once across all slots sharing a prefix, then per-slot private suffixes.
+struct RaggedQsaSlotDesc {
+    const int32_t* slot_positions{nullptr};      // [num_slots] token position per active slot
+    const int32_t* slot_rope_deltas{nullptr};    // [num_slots] multimodal RoPE delta per slot
+    const uint32_t* slot_shared_blocks{nullptr}; // [num_slots] number of shared-prefix 4-token blocks (0 if unshared)
+    const QsaKvView* slot_kv_views{nullptr};     // [num_slots] per-slot KV views (device or host-marshaled)
+    uint32_t num_slots{0};
+};
+
+bool qsa_indexer_cascade_select_ragged(const float* idx_qk_batch_dev,
+                                       uint32_t idx_qk_stride,
+                                       const float* idx_q_ln_dev,
+                                       const RaggedQsaSlotDesc& slots,
+                                       float* block_scores_batch_dev,
+                                       uint32_t scores_stride,
+                                       int32_t* out_cells_batch_dev,
+                                       int32_t budget,
+                                       uint32_t idx_heads,
+                                       uint32_t idx_dim,
+                                       uint32_t n_rot,
+                                       float eps,
+                                       double rope_theta,
+                                       void* par_radix_scratch_dev,
+                                       void* stream,
+                                       std::string& err);
+
 }  // namespace extensa::models::qwen4_moe::kernels
