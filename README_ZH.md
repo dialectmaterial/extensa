@@ -37,7 +37,7 @@
 [`v1.2.0`](https://github.com/dialectmaterial/extensa/releases/tag/v1.2.0) 提供双模型预编译 Linux 与 Windows 二进制包（`qwen4_moe,mistral5`，覆盖 `sm_86` RTX 30 / `sm_89` RTX 40 / `sm_120a` RTX 50），新增 **共享前缀连续批处理**（`--max-concurrency` 在 RTX 5090 达 `C=32` 合计 **4,059–4,365 tok/s** 贪心 / **3,264–3,370 tok/s** 采样，8 GB 显存自动限制 `C<=4` 弹性借用池，支持 OpenAI `n=K` 分叉与 `logprobs`，32K 预填充下短轮次抢占首字延迟 **71 ms**）、**`< 9 ms` 零重启比特精确 LoRA 热切换**（`--lora-hotswap`）、**Qwen4 `V=16/32` 宽窗口校验**（RTX 5090 代码编辑 **2,480–2,557 tok/s**）、**Mistral 5 `L-1` DMA 预取**、**`extensa setup aider`**，以及源码可选编译的独立 **Vulkan 1.3** 后端（`--vulkan`，无需 CUDA）。
 
 - **Hugging Face 完整合集：** [Extensa v1.0.0 — Local Qwen4-35B-A3B Coding Stack](https://huggingface.co/collections/dialectmaterial/extensa-v100-local-qwen4-35b-a3b-coding-stack-6b364d0c2d943a79cb6232ae)
-- **在线交互体验（零 GPU Space）：** [Extensa Live Speed & Stack Builder](https://huggingface.co/spaces/dialectmaterial/extensa-live-speed) · [extensa.run](https://extensa.run)
+- **项目主页：** [extensa.run](https://extensa.run)
 
 ## 快速开始
 

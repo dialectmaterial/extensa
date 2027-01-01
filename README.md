@@ -326,6 +326,6 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full guide. Two easy ways to he
 - [`AGENTS.md`](AGENTS.md) — architecture principles, build/test commands, and source map
 - [`docs/HISTORY.md`](docs/HISTORY.md) — chronological milestone log and release receipts
 - [`docs/SM61_DP4A_REPORT.md`](docs/SM61_DP4A_REPORT.md) — independent Pascal `sm_61` (GTX 1080) report
-- [Hugging Face Collection](https://huggingface.co/collections/dialectmaterial/extensa-v100-local-qwen4-35b-a3b-coding-stack-6b364d0c2d943a79cb6232ae) · [Live Speed & Setup Builder Space](https://huggingface.co/spaces/dialectmaterial/extensa-live-speed)
+- [Hugging Face Collection](https://huggingface.co/collections/dialectmaterial/extensa-v100-local-qwen4-35b-a3b-coding-stack-6b364d0c2d943a79cb6232ae)
 
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for architectural acknowledgments.
