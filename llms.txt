@@ -40,7 +40,7 @@
 - Binds `http://127.0.0.1:8087`, auto-selects `--kv-mode int4` (NVFP4-g16 + RHT-256 on Qwen4) on `<= 10 GB` GPUs at `--ctx >= 32768` (else `int8`), auto-selects `--dense-mode hybrid` (`>= 20 GiB`) or `selective-s2` (`< 20 GiB`) on Mistral 5, and releases `100%` VRAM on `--idle-sleep`. Pass `--expert-store mmap` on `< 30 GB` RAM Linux hosts.
 - Wire coding agents automatically (dry-run default, atomic `0600` writes, conflict guard unless `--force`; pass `--ctx 131072` to match `serve`):
   - `extensa setup --list`
-  - `extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072 [--apply|--check|--uninstall]`
+  - `extensa setup <pi|omp|claude-code|codex|opencode|aider> --ctx 131072 [--apply|--check|--uninstall]`
 
 ## HTTP API Endpoints
 - OpenAI: `POST /v1/chat/completions` (SSE, `<think>`, streaming tools, JSON Schema grammar), `POST /v1/responses`, `GET /v1/models`

@@ -53,11 +53,11 @@ curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.1.0/inst
   --lora ~/.local/share/extensa/lora \
   --dflash ~/.local/share/extensa/dflash2-b8
 
-# 3. 一键接入编程 Agent（终端 B；支持 pi / opencode / omp / codex / claude-code）
+# 3. 一键接入编程 Agent（终端 B；支持 pi / opencode / omp / codex / claude-code / aider）
 ~/.local/bin/extensa setup pi --ctx 131072 --apply
 ```
 
-默认监听 `http://127.0.0.1:8087`（模型 ID `qwen4-35b-a3b`，单请求串行执行 `c=1`）。可用 `extensa setup <agent> --ctx 131072 --apply` 接入 **Pi、OpenCode、Oh My Pi、Codex CLI、Claude Code**（针对 Claude Code 会自动关闭并剥离导致本地前缀缓存每轮失效的 `x-anthropic-billing-header` 动态头），或运行 `extensa doctor` 诊断环境。
+默认监听 `http://127.0.0.1:8087`（模型 ID `qwen4-35b-a3b`，单请求串行执行 `c=1`）。可用 `extensa setup <agent> --ctx 131072 --apply` 接入 **Pi、OpenCode、Oh My Pi、Codex CLI、Claude Code、Aider**（针对 Claude Code 会自动关闭并剥离导致本地前缀缓存每轮失效的 `x-anthropic-billing-header` 动态头），或运行 `extensa doctor` 诊断环境。
 
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8087" ANTHROPIC_API_KEY="local-extensa"

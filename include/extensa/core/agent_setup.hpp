@@ -1,5 +1,5 @@
 // Module: Zero-dependency coding-agent setup helper (`extensa setup`).
-// Targets: pi, omp, claude-code, codex, opencode (Linux & Windows MSVC).
+// Targets: pi, omp, claude-code, codex, opencode, aider (Linux & Windows MSVC).
 // Supports: --list, --dry-run (default), --apply (atomic 0600 write), --check, --uninstall.
 
 #pragma once

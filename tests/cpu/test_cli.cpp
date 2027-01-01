@@ -323,6 +323,7 @@ void test_cli_flag_parsing() {
     expect({"setup"}, {}, 2, "Usage:", nullptr);
     expect({"setup", "--help"}, {}, 0, "Usage:", nullptr);
     expect({"setup", "--list"}, {}, 0, ".omp/agent/models.yml", nullptr);
+    expect({"setup", "--list"}, {}, 0, ".aider.conf.yml", nullptr);
     expect({"setup", "bogus-agent"}, {}, 2, "unknown agent", nullptr);
     expect({"setup", "pi", "--unknown-flag"}, {}, 2, "unknown option", nullptr);
     expect({"setup", "pi", "--url"}, {}, 2, "missing value", nullptr);
@@ -372,6 +373,26 @@ void test_cli_flag_parsing() {
         EXTENSA_ASSERT(run_with_home(legacy_home, {"setup", "omp", "--apply"}) == 0);
         EXTENSA_ASSERT(!fs::exists(legacy_home / ".omp" / "agent" / "models.yml"));
         EXTENSA_ASSERT(run_with_home(legacy_home, {"setup", "omp", "--check"}) == 0);
+
+        // Isolated HOME round-trip for aider (~/.aider.conf.yml) plus CLI dispatch with --config-path.
+        const fs::path aider_home = setup_tmp / "home_aider";
+        fs::create_directories(aider_home, ec);
+        EXTENSA_ASSERT(run_with_home(aider_home, {"setup", "aider", "--check"}) == 1);
+        EXTENSA_ASSERT(run_with_home(aider_home, {"setup", "aider", "--apply"}) == 0);
+        EXTENSA_ASSERT(fs::exists(aider_home / ".aider.conf.yml"));
+        EXTENSA_ASSERT(run_with_home(aider_home, {"setup", "aider", "--check"}) == 0);
+        EXTENSA_ASSERT(run_with_home(aider_home, {"setup", "aider", "--uninstall"}) == 0);
+        EXTENSA_ASSERT(run_with_home(aider_home, {"setup", "aider", "--check"}) == 1);
+
+        const fs::path aider_cfg = setup_tmp / "aider-cli.yml";
+        expect({"setup", "aider", "--api-key", "cli-secret", "--config-path", aider_cfg.string()},
+               {}, 0, "<REDACTED>", "cli-secret");
+        expect({"setup", "aider", "--apply", "--api-key", "cli-secret", "--config-path", aider_cfg.string()},
+               {}, 0, "Configured aider", nullptr);
+        expect({"setup", "aider", "--check", "--api-key", "cli-secret", "--config-path", aider_cfg.string()},
+               {}, 0, "is configured", nullptr);
+        expect({"setup", "aider", "--uninstall", "--api-key", "cli-secret", "--config-path", aider_cfg.string()},
+               {}, 0, "Removed Extensa entry", nullptr);
     }
     // --host: localhost maps to IPv4 loopback; IPv6 and malformed addresses fail before model load.
     expect(srv, {"--host", "localhost"}, 1, nullptr, "WARNING: binding");

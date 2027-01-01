@@ -107,7 +107,7 @@ extensa.exe generate C:\models\qwen4-nvfp4 ^
   --prompt "Write a C++20 lock-free ring buffer." --effort low --temp 0.0 --max-tokens 256
 ```
 
-Connect coding agents automatically with `extensa.exe setup <pi|omp|claude-code|codex|opencode> --ctx 131072 --apply` (omit `--apply` to preview first).
+Connect coding agents automatically with `extensa.exe setup <pi|omp|claude-code|codex|opencode|aider> --ctx 131072 --apply` (omit `--apply` to preview first).
 
 ## Performance tips & troubleshooting on Windows
 

@@ -786,7 +786,7 @@ void print_setup_usage(FILE* err) {
         "Usage:\n"
         "  extensa setup --list\n"
         "  extensa setup <agent> [options]\n\n"
-        "Agents: pi, omp, claude-code, codex, opencode\n\n"
+        "Agents: pi, omp, claude-code, codex, opencode, aider\n\n"
         "Options:\n"
         "  --dry-run            Preview changes without writing (default; mutually exclusive with other mode flags)\n"
         "  --apply              Write config atomically (0600 on POSIX; refuses to overwrite conflicting entries unless --force)\n"
@@ -827,6 +827,7 @@ std::vector<AgentSpec> list_agents() {
         {"claude-code", "Claude Code",      "Anthropic Messages",      ".claude/settings.json"},
         {"codex",       "Codex CLI",        "OpenAI Responses",        ".codex/config.toml"},
         {"opencode",    "OpenCode",         "OpenAI-Compatible",       ".config/opencode/opencode.json"},
+        {"aider",       "Aider",            "OpenAI Chat Completions", ".aider.conf.yml"},
     };
 }
 
@@ -907,6 +908,9 @@ SetupResult run_agent_setup(const SetupOptions& opts) {
     }
 
     const fs::path target(target_str);
+    if (opts.agent == "aider") {
+        return run_aider_yaml_setup(opts, target);
+    }
     if (opts.agent == "codex") {
         return run_codex_setup(opts, target);
     }

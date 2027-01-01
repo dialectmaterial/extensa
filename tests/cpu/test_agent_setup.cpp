@@ -18,7 +18,7 @@ void test_agent_setup() {
 
     EXTENSA_ASSERT(SetupOptions{}.context_window == 16384u);
     const auto agents = list_agents();
-    EXTENSA_ASSERT(agents.size() == 5u);
+    EXTENSA_ASSERT(agents.size() == 6u);
 
     const extensa::tests::TempDir temp("extensa-setup-test");
     const auto& tmp_dir = temp.path();
@@ -1133,6 +1133,290 @@ void test_agent_setup() {
         }
     }
 
+    // 2b. Aider YAML (~/.aider.conf.yml): fresh install, key redaction, unrelated YAML preservation
+    //     (comments, sequences, block/multiline scalars, document markers), openai/ model prefix,
+    //     conflict refusal without --force, --force in-place update, check/uninstall guards, and
+    //     rejection of malformed/flow/duplicate/complex YAML constructs.
+    {
+        // Fresh install round-trip: missing file -> dry-run -> check(false) -> apply -> idempotent apply ->
+        // check(true) -> uninstall -> check(false).
+        const fs::path fresh = tmp_dir / "aider-fresh.yml";
+        SetupOptions o;
+        o.agent = "aider";
+        o.base_url = "http://127.0.0.1:8087";
+        o.model_id = "qwen4-35b-a3b";
+        o.api_key = "super-secret-aider-key";
+        o.config_path_override = fresh.string();
+
+        o.mode = Mode::DryRun;
+        auto r_dry = run_agent_setup(o);
+        EXTENSA_ASSERT(r_dry.ok);
+        EXTENSA_ASSERT(!fs::exists(fresh));
+        EXTENSA_ASSERT(r_dry.preview.find("super-secret-aider-key") == std::string::npos);
+        EXTENSA_ASSERT(r_dry.preview.find("<REDACTED>") != std::string::npos);
+        EXTENSA_ASSERT(r_dry.preview.find("openai-api-base: \"http://127.0.0.1:8087/v1\"") != std::string::npos);
+        EXTENSA_ASSERT(r_dry.preview.find("model: \"openai/qwen4-35b-a3b\"") != std::string::npos);
+
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);
+
+        // Uninstall on missing file is a clean no-op and must NOT create the file.
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        EXTENSA_ASSERT(!fs::exists(fresh));
+
+        o.mode = Mode::Apply;
+        auto r_app = run_agent_setup(o);
+        EXTENSA_ASSERT(r_app.ok && r_app.configured);
+        for (const auto& de : fs::directory_iterator(tmp_dir)) {
+            EXTENSA_ASSERT(de.path().filename().string().find(".extensa-tmp.") == std::string::npos);
+        }
+#ifndef _WIN32
+        EXTENSA_ASSERT((fs::status(fresh).permissions() & (fs::perms::group_all | fs::perms::others_all)) ==
+                       fs::perms::none);
+#endif
+        std::string applied_once;
+        {
+            std::ifstream in(fresh);
+            applied_once.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        }
+        // Idempotent re-apply produces byte-identical output.
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        {
+            std::ifstream in(fresh);
+            std::string applied_twice((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            EXTENSA_ASSERT(applied_twice == applied_once);
+        }
+
+        // Check passes with both unprefixed and already-prefixed openai/ model IDs, and with /v1 URL.
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(run_agent_setup(o).configured);
+        {
+            SetupOptions o_prefixed = o;
+            o_prefixed.model_id = "openai/qwen4-35b-a3b";
+            o_prefixed.base_url = "http://127.0.0.1:8087/v1/";
+            EXTENSA_ASSERT(run_agent_setup(o_prefixed).configured);
+            // Re-applying with openai/-prefixed model must NOT double-prefix to openai/openai/.
+            o_prefixed.mode = Mode::Apply;
+            EXTENSA_ASSERT(run_agent_setup(o_prefixed).ok);
+            std::ifstream in(fresh);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            EXTENSA_ASSERT(body.find("openai/openai/") == std::string::npos);
+            EXTENSA_ASSERT(body.find("model: \"openai/qwen4-35b-a3b\"") != std::string::npos);
+        }
+        // Explicit --api-key check verifies exact token; wrong model or wrong URL fails --check.
+        {
+            SetupOptions o_chk = o;
+            o_chk.mode = Mode::Check;
+            o_chk.api_key = "wrong-key";
+            o_chk.api_key_explicit = true;
+            EXTENSA_ASSERT(!run_agent_setup(o_chk).configured);
+            o_chk.api_key = "super-secret-aider-key";
+            EXTENSA_ASSERT(run_agent_setup(o_chk).configured);
+            o_chk.model_id = "other-model";
+            EXTENSA_ASSERT(!run_agent_setup(o_chk).configured);
+            o_chk.model_id = "qwen4-35b-a3b";
+            o_chk.base_url = "http://127.0.0.1:9999";
+            EXTENSA_ASSERT(!run_agent_setup(o_chk).configured);
+        }
+
+        // Uninstall removes all three Extensa keys cleanly.
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);
+
+        // Preserve unrelated YAML: BOM, --- / ... markers, comments, indented and zero-indent lists,
+        // block scalar containing spoofed keys, multiline quoted string and flow list with column-0 spoofed keys.
+        const fs::path rich = tmp_dir / "aider-rich.yml";
+        std::ofstream(rich)
+            << "\xEF\xBB\xBF---\n"
+               "# user aider settings\n"
+               "auto-commits: false\n"
+               "read:\n"
+               "- CONVENTIONS.md\n"
+               "  - docs/style.md\n"
+               "set-env:\n"
+               "  - FOO=bar\n"
+               "commit-prompt: |\n"
+               "  model: spoofed-block\n"
+               "  openai-api-base: http://spoofed.example/v1\n"
+               "note: \"line1\n"
+               "model: spoofed-quoted\n"
+               "line3\"\n"
+               "extra-files: [\n"
+               "\"openai-api-base: http://spoofed-flow/v1\",\n"
+               "]\n"
+               "... # end of doc\n";
+        o.config_path_override = rich.string();
+        o.api_key = "local-extensa";
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);  // spoofed keys must NOT fool --check
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        {
+            std::ifstream in(rich);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const size_t p_base = body.find("openai-api-base: \"http://127.0.0.1:8087/v1\"");
+            const size_t p_dots = body.find("... # end of doc");
+            EXTENSA_ASSERT(p_base != std::string::npos && p_dots != std::string::npos && p_base < p_dots);
+            EXTENSA_ASSERT(body.find("auto-commits: false") != std::string::npos);
+            EXTENSA_ASSERT(body.find("- CONVENTIONS.md") != std::string::npos);
+            EXTENSA_ASSERT(body.find("model: spoofed-block") != std::string::npos);
+            EXTENSA_ASSERT(body.find("model: spoofed-quoted") != std::string::npos);
+            EXTENSA_ASSERT(body.find("openai-api-base: http://spoofed-flow/v1") != std::string::npos);
+        }
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(run_agent_setup(o).configured);
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        {
+            std::ifstream in(rich);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            EXTENSA_ASSERT(body.find("auto-commits: false") != std::string::npos);
+            EXTENSA_ASSERT(body.find("- CONVENTIONS.md") != std::string::npos);
+            EXTENSA_ASSERT(body.find("model: spoofed-block") != std::string::npos);
+            EXTENSA_ASSERT(body.find("... # end of doc") != std::string::npos);
+            EXTENSA_ASSERT(body.find("openai-api-base: \"http://127.0.0.1:8087/v1\"") == std::string::npos);
+        }
+
+        // Conflict protection on apply & uninstall (never leaking secrets), plus --force in-place update.
+        const fs::path conflict = tmp_dir / "aider-conflict.yml";
+        const std::string conflict_body =
+            "dark-mode: true\n"
+            "openai-api-base: https://api.example.com/v1\n"
+            "openai-api-key: sk-aider-top-secret\n"
+            "model: gpt-4o\n";
+        std::ofstream(conflict) << conflict_body;
+        o.config_path_override = conflict.string();
+        o.mode = Mode::Apply;
+        o.force = false;
+        auto r_c1 = run_agent_setup(o);
+        EXTENSA_ASSERT(!r_c1.ok && r_c1.error.find("openai-api-base") != std::string::npos);
+        o.mode = Mode::Uninstall;
+        auto r_u1 = run_agent_setup(o);
+        EXTENSA_ASSERT(!r_u1.ok && r_u1.error.find("openai-api-base") != std::string::npos);
+        {
+            std::ifstream in(conflict);
+            std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            EXTENSA_ASSERT(after == conflict_body);
+        }
+
+        // Pre-existing model or openai-api-key without openai-api-base must be refused without leaking secret.
+        {
+            const fs::path only_model = tmp_dir / "aider-only-model.yml";
+            std::ofstream(only_model) << "model: claude-3-7-sonnet\n";
+            o.config_path_override = only_model.string();
+            o.mode = Mode::Apply;
+            auto rm = run_agent_setup(o);
+            EXTENSA_ASSERT(!rm.ok && rm.error.find("model") != std::string::npos);
+            // Uninstall without openai-api-base leaves user's model untouched.
+            o.mode = Mode::Uninstall;
+            EXTENSA_ASSERT(run_agent_setup(o).ok);
+            std::ifstream in(only_model);
+            std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            EXTENSA_ASSERT(after == "model: claude-3-7-sonnet\n");
+        }
+        {
+            const fs::path only_key = tmp_dir / "aider-only-key.yml";
+            std::ofstream(only_key) << "openai-api-key: sk-aider-secret-only\n";
+            o.config_path_override = only_key.string();
+            o.mode = Mode::Apply;
+            auto rk = run_agent_setup(o);
+            EXTENSA_ASSERT(!rk.ok && rk.error.find("openai-api-key") != std::string::npos);
+            EXTENSA_ASSERT(rk.error.find("sk-aider-secret-only") == std::string::npos);
+        }
+
+        // --force overwrites existing conflicting keys in place without duplicates, keeping unrelated keys.
+        o.config_path_override = conflict.string();
+        o.force = true;
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        o.force = false;
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(run_agent_setup(o).configured);
+        {
+            std::ifstream in(conflict);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            EXTENSA_ASSERT(body.find("dark-mode: true") != std::string::npos);
+            EXTENSA_ASSERT(body.find("https://api.example.com/v1") == std::string::npos);
+            EXTENSA_ASSERT(body.find("sk-aider-top-secret") == std::string::npos);
+            EXTENSA_ASSERT(body.find("gpt-4o") == std::string::npos);
+        }
+
+        // Uninstall preserves customized non-matching model/openai-api-key and warns when openai-api-base matches.
+        {
+            const fs::path partial = tmp_dir / "aider-partial.yml";
+            std::ofstream(partial)
+                << "dark-mode: true\n"
+                   "openai-api-base: \"http://127.0.0.1:8087/v1\"\n"
+                   "openai-api-key: \"sk-user-custom\"\n"
+                   "model: \"openai/other-model\"\n";
+            o.config_path_override = partial.string();
+            o.mode = Mode::Uninstall;
+            o.force = false;
+            auto rp = run_agent_setup(o);
+            EXTENSA_ASSERT(rp.ok);
+            EXTENSA_ASSERT(rp.message.find("WARNING: preserved non-matching") != std::string::npos);
+            EXTENSA_ASSERT(rp.message.find("sk-user-custom") == std::string::npos);
+            std::ifstream in(partial);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            EXTENSA_ASSERT(body.find("openai-api-base") == std::string::npos);
+            EXTENSA_ASSERT(body.find("sk-user-custom") != std::string::npos);
+            EXTENSA_ASSERT(body.find("openai/other-model") != std::string::npos);
+            EXTENSA_ASSERT(body.find("dark-mode: true") != std::string::npos);
+        }
+
+        // Quoted scalar with trailing garbage fails --check and is refused on --apply; valid # comment passes.
+        {
+            const fs::path qchk = tmp_dir / "aider-quoted.yml";
+            std::ofstream(qchk)
+                << "openai-api-base: \"http://127.0.0.1:8087/v1\" garbage\n"
+                   "openai-api-key: \"local-extensa\"\n"
+                   "model: \"openai/qwen4-35b-a3b\"\n";
+            o.config_path_override = qchk.string();
+            o.mode = Mode::Check;
+            EXTENSA_ASSERT(!run_agent_setup(o).configured);
+            o.mode = Mode::Apply;
+            o.force = true;
+            EXTENSA_ASSERT(!run_agent_setup(o).ok);
+            o.force = false;
+
+            std::ofstream(qchk)
+                << "openai-api-base: 'http://127.0.0.1:8087/v1' # local server\n"
+                   "openai-api-key: \"local-extensa\" # token\n"
+                   "model: openai/qwen4-35b-a3b # served model\n";
+            o.mode = Mode::Check;
+            EXTENSA_ASSERT(run_agent_setup(o).configured);
+        }
+
+        // Unsupported / malformed YAML documents (root flow, root sequence, multi-doc, duplicate managed key,
+        // complex/multiline managed key) are rejected cleanly without modifying the file.
+        for (const char* bad_yaml : {
+                 "{ openai-api-base: \"http://127.0.0.1:8087/v1\" }\n",
+                 "# comment\n---\n{ model: foo }\n",
+                 "- item1\n- item2\n",
+                 "auto-commits: false\n---\nmodel: foo\n",
+                 "model: openai/a\nmodel: openai/b\n",
+                 "model: |\n  openai/qwen4-35b-a3b\n",
+                 "openai-api-base:\n  - http://127.0.0.1:8087/v1\n",
+                 "openai-api-base:\n- http://127.0.0.1:8087/v1\n",
+                 "openai-api-key: &anchor local-extensa\n",
+                 "  auto-commits: false\n"}) {
+            const fs::path bad = tmp_dir / "aider-bad.yml";
+            std::ofstream(bad) << bad_yaml;
+            SetupOptions ob;
+            ob.agent = "aider";
+            ob.config_path_override = bad.string();
+            ob.mode = Mode::Apply;
+            ob.force = true;
+            EXTENSA_ASSERT(!run_agent_setup(ob).ok);
+            std::ifstream in(bad);
+            std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            EXTENSA_ASSERT(after == bad_yaml);
+        }
+    }
+
 #ifndef _WIN32
     // 3. Symlinked config (dotfile manager): apply/uninstall replace the link target and keep the link.
     //    A stale temp at the old fixed name (here a symlink to a sentinel) is neither followed nor truncated.
@@ -1208,6 +1492,6 @@ void test_agent_setup() {
     }
 #endif
 
-    std::printf("[PASS] agent_setup (pi, omp, claude-code, codex, opencode: dry-run/redaction/apply/check/uninstall, "
+    std::printf("[PASS] agent_setup (pi, omp, claude-code, codex, opencode, aider: dry-run/redaction/apply/check/uninstall, "
                 "symlinked target, stale temp, pre-rename failure)\n");
 }

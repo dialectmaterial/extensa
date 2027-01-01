@@ -22,6 +22,7 @@ std::string_view trim_ascii_ws(std::string_view s);
 std::vector<std::string> split_lines(const std::string& text);
 bool parse_toml_string_value(std::string_view raw, std::string& out);
 
+SetupResult run_aider_yaml_setup(const SetupOptions& opts, const fs::path& target);
 SetupResult run_codex_setup(const SetupOptions& opts, const fs::path& target);
 SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target);
 SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& target);

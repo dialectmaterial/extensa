@@ -24,6 +24,7 @@ def git_revision():
 AGENT_SETUP_CXX = [
     "src/core/setup/config_io.cpp",
     "src/core/setup/toml_codex.cpp",
+    "src/core/setup/yaml_aider.cpp",
     "src/core/setup/yaml_omp.cpp",
     "src/core/setup/agent_setup.cpp",
 ]
