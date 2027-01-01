@@ -108,7 +108,7 @@ bool gemv_q6_lmhead_argmax_b32(const Q6Matrix& w,
 
 // Single-pass B=2..32 persistent Q6_32 lm_head + exact top-K (1 <= top_k <= 64, both standard
 // Q6Block1024Pod and repacked bitplane layout). Reads the vocab matrix ONCE across all batch <= 32 tokens.
-uint64_t gemv_q6_lmhead_topk_b32_scratch_bytes(uint32_t batch, uint32_t top_k, uint32_t cols = 0u);
+uint64_t gemv_q6_lmhead_topk_b32_scratch_bytes(uint32_t cols, uint32_t batch, uint32_t top_k);
 
 bool gemv_q6_lmhead_topk_b32(const Q6Matrix& w,
                              const float* x_dev,

@@ -1389,8 +1389,15 @@ bool chat_batch_wanted(const ServeEngine& engine, const ServerConfig& cfg, const
         return true;
     }
     const uint32_t chunk_cap = cfg.prefill_chunk_tokens ? cfg.prefill_chunk_tokens : kDefaultPrefillChunkTokens;
-    if (first.body.size() >= static_cast<size_t>(chunk_cap) * 8u) {
-        return true;
+    if (first.body.size() >= static_cast<size_t>(chunk_cap) * 8u &&
+        engine.max_concurrency() > kMaxBatchConcurrencyHybrid) {
+        // Only auto-batch a lone long prompt on all-VRAM GPUs when resident VRAM KV can hold it
+        // (verified against exact prompt+gen token count in ChatBatchSession::add before stepping);
+        // very long NVMe-spilled contexts stay on the serial path.
+        const ServeEngineStats st = engine.get_stats_fn ? engine.get_stats_fn(engine.ctx) : ServeEngineStats{};
+        if (!st.kv_vram_cap_pages.has_value() || *st.kv_vram_cap_pages > 0u) {
+            return true;
+        }
     }
     const auto parsed = json::parse(first.body);
     const auto* n = parsed.ok && parsed.value.is_object() ? parsed.value.get("n") : nullptr;
@@ -1492,6 +1499,23 @@ public:
             ctx_.closer.finish(fd);
             return;
         }
+        const uint32_t max_new_toks =
+            std::min<uint32_t>(gen.max_tokens, max_ctx - static_cast<uint32_t>(job->prompt.size()));
+        // If this lone multi-chunk request entered batching only for prefill preemption, keep it on the
+        // serial NVMe-spill-capable path whenever prompt + completion could exceed resident VRAM KV.
+        if (!stepped_any_ && jobs_.empty() && req->n == 1u &&
+            job->prompt.size() > sched_.policy().prefill_chunk_cap && ctx_.gpu_queue.empty_approx()) {
+            const ServeEngineStats st = engine_.get_stats_fn ? engine_.get_stats_fn(engine_.ctx) : ServeEngineStats{};
+            if (st.kv_vram_cap_pages.has_value()) {
+                const uint64_t vram_kv_toks =
+                    static_cast<uint64_t>(*st.kv_vram_cap_pages) * st.kv_page_tokens.value_or(1024u);
+                if (static_cast<uint64_t>(job->prompt.size()) + max_new_toks > vram_kv_toks) {
+                    item.serial_only = true;
+                    deferred_.push_back(std::move(item));
+                    return;
+                }
+            }
+        }
         if (req->stream) {
             if (!send_str(fd, sse_response_headers(cfg_.cors_origin))) {
                 compat::close_socket(fd);
@@ -1513,8 +1537,7 @@ public:
 
         ScheduledRequest sr;
         sr.prompt_tokens = job->prompt;
-        sr.max_new_tokens =
-            std::min<uint32_t>(gen.max_tokens, max_ctx - static_cast<uint32_t>(job->prompt.size()));
+        sr.max_new_tokens = max_new_toks;
         sr.priority_short = job->prompt.size() <= sched_.policy().prefill_chunk_cap;
         sr.want_logprobs = job->want_logprobs;
         sr.top_logprobs_k = job->top_k;

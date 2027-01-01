@@ -2340,16 +2340,15 @@ bool gemv_q6_lmhead_argmax_b32(const Q6Matrix& w,
                                  dim3(batch), dim3(256u), 0, cs, cta_best, out_ids_dev, num_ctas, batch);
 }
 
-uint64_t gemv_q6_lmhead_topk_b32_scratch_bytes(uint32_t batch, uint32_t top_k, uint32_t cols) {
+uint64_t gemv_q6_lmhead_topk_b32_scratch_bytes(uint32_t cols, uint32_t batch, uint32_t top_k) {
     cache_decode_grid_hint();
     const uint32_t max_ctas = large_blackwell_decode() ? 340u : 128u;
     const uint64_t raw = static_cast<uint64_t>(max_ctas) * batch * top_k * sizeof(uint64_t);
     const uint64_t b32_bytes = (raw + 255ull) & ~255ull;
     // Also cover the gemv_q6_lmhead_topk_batch fallback (used for sm_75, batch > 32, or non-Q6 weights),
-    // which stores converted FP16 activations ahead of the per-CTA candidate table.
-    const uint32_t fb_cols = (cols > 0u) ? cols : 8192u;
+    // which stores converted FP16 activations of width `cols` ahead of the per-CTA candidate table.
     const uint32_t fb_batch = (batch > 8u) ? 8u : (batch > 0u ? batch : 1u);
-    const uint64_t fb_bytes = gemv_q6_lmhead_topk_scratch_bytes(fb_cols, fb_batch, top_k);
+    const uint64_t fb_bytes = gemv_q6_lmhead_topk_scratch_bytes(cols, fb_batch, top_k);
     return (b32_bytes > fb_bytes) ? b32_bytes : fb_bytes;
 }
 

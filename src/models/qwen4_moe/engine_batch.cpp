@@ -824,7 +824,7 @@ struct Qwen4Engine::BatchRuntimeState {
         constexpr uint32_t M = kBatchMaxWaveTokens;
         const uint64_t scratch_b = align_up(
             std::max(ops::gemv_q6_lmhead_topk_scratch_bytes(lm_cols, 8u, kBatchTopK),
-                     ops::gemv_q6_lmhead_topk_b32_scratch_bytes(M, kBatchTopK, lm_cols)),
+                     ops::gemv_q6_lmhead_topk_b32_scratch_bytes(lm_cols, M, kBatchTopK)),
             256);
         const uint64_t ids_b = align_up(static_cast<uint64_t>(M) * kBatchTopK * sizeof(int32_t), 256);
         const uint64_t vals_b = align_up(static_cast<uint64_t>(M) * kBatchTopK * sizeof(float), 256);
