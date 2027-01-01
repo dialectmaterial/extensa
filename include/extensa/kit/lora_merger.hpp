@@ -162,6 +162,11 @@ public:
     bool was_applied(std::string_view canonical_weight_name) const;
     bool verify_all_applied(std::string& err) const;
     void reset_applied();
+    // Hot-swap pre-flight: checks every pair against the [rows, cols] of the weights that can be
+    // rewritten and maps both factors, before any in-place write. A pair whose target is not in
+    // `shapes` fails, or is skipped (left unapplied) when `allow_missing` is set.
+    using BaseShapes = std::map<std::string, std::pair<uint32_t, uint32_t>, std::less<>>;
+    bool validate_targets(const BaseShapes& shapes, bool allow_missing, std::string& err);
 
     // Path A (Host FP32 -> fresh requant, zero intermediate BF16 rounding; e.g. Mistral 5 MXFP8/Q6):
     // Untargeted weights are copied to FP32 and are not marked applied.

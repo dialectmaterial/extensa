@@ -62,6 +62,23 @@ public:
         return woke ? PopStatus::Closed : PopStatus::Timeout;
     }
 
+    // Non-blocking pop for the batch loop, which must never stall a running step on an empty queue.
+    bool try_pop(T& out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (q_.empty()) return false;
+        out = std::move(q_.front());
+        q_.pop_front();
+        approx_size_.store(q_.size(), std::memory_order_release);
+        return true;
+    }
+
+    // Tests the oldest queued item without removing it (false when empty).
+    template <typename Fn>
+    bool front_matches(Fn&& fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return !q_.empty() && fn(q_.front());
+    }
+
     void notify_all() {
         std::lock_guard<std::mutex> lk(mu_);
         cv_.notify_all();
@@ -142,6 +159,7 @@ private:
 struct ParsedWorkItem {
     socket_t fd{kInvalidSocket};
     HttpRequest req;
+    bool serial_only{false};  // set when a batch session hands the request back to the serial path
 };
 
 struct MetricsSnapshot {
@@ -193,6 +211,9 @@ struct SampleTrace {
     bool include_prompt{false};
     std::vector<int32_t> prompt;
     std::vector<std::pair<int32_t, double>> samples;
+    // OpenAI top_logprobs: the top_k most likely tokens of the raw next-token distribution, per sample.
+    uint32_t top_k{0};
+    std::vector<std::vector<std::pair<int32_t, double>>> top;
     // Reuse the host row and sampling workspace across decode steps.
     std::vector<float> logits;
     std::vector<int32_t> candidates;
@@ -276,6 +297,99 @@ void run_generation(socket_t fd,
                     const GenerationCallbacks& cb,
                     GenerationResult& res,
                     Metrics& metrics);
+
+// Top-k log-softmax of a raw logit row (ties broken by lower token id), for OpenAI top_logprobs.
+void top_logprobs_of(const std::vector<float>& logits, uint32_t k, std::vector<std::pair<int32_t, double>>& out);
+
+// ---------------------------------------------------------------------------------------------
+// OpenAI /v1/chat/completions, split so the continuous-batching loop and the serial path share one
+// parser and one response format (implemented in openai_handlers.cpp).
+inline constexpr uint32_t kMaxChatCompletionsN = 32u;
+inline constexpr uint32_t kMaxTopLogprobs = 20u;
+
+struct ChatRequest {
+    GenerationParams gen;
+    std::optional<SampleTrace> trace;  // set when "logprobs": true; gen.trace points here
+    bool stream{false};
+    bool include_stream_usage{true};
+    uint32_t n{1};
+    int64_t created{0};
+    uint64_t seq_no{0};
+    std::string req_id;
+    uint64_t seed_used{0};
+};
+
+// One finished choice, in either path.
+struct ChatChoiceOut {
+    uint32_t index{0};
+    std::string content;
+    std::string reasoning;
+    std::vector<ParsedToolCall> tool_calls;
+    std::string finish_reason;
+    const std::vector<std::pair<int32_t, double>>* samples{nullptr};            // non-null = logprobs
+    const std::vector<std::vector<std::pair<int32_t, double>>>* top{nullptr};  // parallel to samples
+};
+
+// Parses and validates a chat request. Returns nullptr after sending the error response.
+std::unique_ptr<ChatRequest> parse_chat_request(InferenceSocket fd,
+                                                const std::string& body,
+                                                const ServeEngine& engine,
+                                                const tokenizer::TiktokenTokenizer& tok,
+                                                const ServerConfig& cfg,
+                                                TurnContinuationTracker* tracker);
+// Runs a parsed request on the single-user path (n > 1 runs the choices one after another).
+void run_chat_request_serial(InferenceSocket fd,
+                             ChatRequest& req,
+                             ServeEngine& engine,
+                             const tokenizer::TiktokenTokenizer& tok,
+                             const ServerConfig& cfg,
+                             bool& out_engine_dirty,
+                             Metrics& metrics,
+                             std::optional<PendingThinkCompact>& out_pending_compact);
+// Plain text chat with no images, tools, grammar or forced decoding can join a batch.
+bool chat_request_batch_eligible(const ChatRequest& req, const tokenizer::TiktokenTokenizer& tok);
+std::string chat_usage_json(uint32_t prompt_tokens, uint32_t completion_tokens, uint32_t reasoning_tokens,
+                            uint32_t cached_tokens);
+// One streaming chunk for choice `index`: `delta_json` is the delta object; finish_reason may be empty.
+std::string chat_chunk_json(const ChatRequest& req, const ServerConfig& cfg, uint32_t index,
+                            std::string_view delta_json, std::string_view finish_reason = {});
+std::string chat_completion_json(const ChatRequest& req, const ServerConfig& cfg,
+                                 const tokenizer::TiktokenTokenizer& tok, const std::vector<ChatChoiceOut>& choices,
+                                 const std::string& usage_json, const std::vector<int32_t>* prompt_ids);
+// OpenAI logprobs.content entry: token, token_id, logprob, bytes, top_logprobs.
+std::string chat_logprob_entry_json(const tokenizer::TiktokenTokenizer& tok, int32_t id, double logprob,
+                                    const std::vector<std::pair<int32_t, double>>* top);
+
+// Continuous batching: serves `first` (a /v1/chat/completions item) together with every chat
+// request that arrives while it runs, through BatchScheduler and the engine's batch hooks on this
+// (GPU owner) thread. Other work popped meanwhile lands in `deferred`, and the session stops taking
+// new requests once something waits there, so nothing starves.
+struct ChatBatchContext {
+    const tokenizer::TiktokenTokenizer& tok;
+    const ServerConfig& cfg;
+    BoundedQueue<ParsedWorkItem>& gpu_queue;
+    Metrics& metrics;
+    LingeringCloser& closer;
+    TurnContinuationTracker* tracker;
+    // Set when the engine refuses its first slot: this server loop then stays serial.
+    bool& batch_unavailable;
+};
+// Effective batch width for this engine and config; <= 1 means serial.
+uint32_t chat_batch_concurrency(const ServeEngine& engine, const ServerConfig& cfg);
+// Whether `first` should start a batch session rather than the untouched single-user path.
+bool chat_batch_wanted(const ServeEngine& engine, const ServerConfig& cfg, const HttpRequest& first,
+                       BoundedQueue<ParsedWorkItem>& gpu_queue, bool batch_unavailable);
+void run_chat_batch_session(ParsedWorkItem first, ServeEngine& engine, const ChatBatchContext& ctx,
+                            std::deque<ParsedWorkItem>& deferred, bool& out_engine_dirty,
+                            std::optional<PendingThinkCompact>& out_pending_compact);
+
+// ---------------------------------------------------------------------------------------------
+// Loopback-only POST /internal/lora/swap.
+bool is_loopback_ipv4(uint32_t addr_host_order) noexcept;
+bool is_loopback_ipv6(const uint8_t (&addr)[16]) noexcept;  // ::1 and ::ffff:127.0.0.0/104
+bool is_loopback_peer(socket_t fd);
+bool parse_lora_swap_body(std::string_view body, LoraSwapRequest& out, std::string& err);
+std::string lora_swap_result_json(const LoraSwapResult& res);
 
 // Protocol HTTP handler entrypoints implemented in anthropic_protocol.cpp and gemini_protocol.cpp.
 enum class GeminiRoute : uint8_t { Other, Invalid, List, Get, Count, Generate, Stream };
