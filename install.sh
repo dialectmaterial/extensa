@@ -138,7 +138,7 @@ if (( binary_only )); then need_gb=1; fi
 (( free_kb * 1024 >= need_gb * 1000000000 )) || die "Free at least $need_gb GB in $models for weights and cache."
 
 pkg=extensa-linux-x86_64-sm_$arch
-tag=${EXTENSA_TAG:-v1.1.0}
+tag=${EXTENSA_TAG:-v1.2.0}
 url=https://github.com/dialectmaterial/extensa/releases/download/$tag
 tmp=$(mktemp -d "$bin/.extensa.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT

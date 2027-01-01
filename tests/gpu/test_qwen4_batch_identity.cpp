@@ -1,3 +1,5 @@
+#include "../support/scoped_env.hpp"
+
 #include "extensa/core/assert.hpp"
 #include "extensa/core/batch_types.hpp"
 #include "extensa/core/dispatch_counters.hpp"
@@ -1204,7 +1206,8 @@ void test_lora_hotswap_live(const std::string& model_dir, const std::string& lor
     EXTENSA_ASSERT_MSG(tok.load(model_dir, err), err.c_str());
     const auto ids = tok.encode("The three primary colors of light are");
     // Repeatable bits (dump-logits mode): fixed-point routed-expert sums, read at engine init.
-    ::setenv("EXTENSA_DETERMINISTIC_PREFILL", "1", /*overwrite=*/0);
+    extensa::tests::ScopedEnv det_prefill("EXTENSA_DETERMINISTIC_PREFILL");
+    if (!std::getenv("EXTENSA_DETERMINISTIC_PREFILL")) det_prefill.set("1");
     EXTENSA_ASSERT(ids.size() >= 4u);
     constexpr uint32_t kCtx = 2048u;
 

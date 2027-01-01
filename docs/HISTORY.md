@@ -9,6 +9,33 @@ This file holds the chronological milestone log and the detailed architecture no
 - "Bit-exact" or "`0.00e+00`" means zero measured divergence from the path it replaces. Only such claims use that wording.
 - Earlier versions of the README quoted `12–16×`, `~165×` and `~189×` speedups over `llama.cpp`. Those were ratios against reference figures (`10–15 tok/s` decode, `~30 tok/s` prefill for `Q4_K_XL`), not controlled same-run comparisons, and the large ratios applied only to cold prefill. They are kept below only where they are part of the historical record, with that qualification.
 
+## `v1.1.0` → `v1.2.0` — 4,000+ tok/s batched rollouts, 2,500+ tok/s wide verify, <9 ms LoRA hot-swap & `extensa-gate`
+
+Shipped changes (`v1.2.0` release tag):
+
+- **Shared-prefix continuous batching (`--max-concurrency N`, `--prefill-chunk N`) & Home RLVR engine (`Qwen4-35B-A3B`):**
+  - Added `BatchScheduler` (`C=1..32` on all-VRAM GPUs; hard-capped `C<=4` Elastic Tail Pool on 8 GB hybrid GPUs borrowing `20` expert cache slots per extra stream with a `128`-slot floor, carve guard, and `0 B` VRAM tax at `C=1`), OpenAI `n`/`logprobs`/`top_logprobs`, `n=K` shared-prefix group fork with copy-on-write refcounted KV pages, multi-family sparse Cascade Indexer, chunk-boundary prefill yielding (`512`-token `forward_batch` chunks), and a resident-KV admission guard keeping NVMe-spilled long contexts on the serial path.
+  - Added Blackwell `sm_120a` unified `W4A4` (`4X` NVFP4 + `SC6` + `2X` MXFP4) batched GEMM kernels (`M>=64`), persistent FP16-TC batched MoE for `C<=32`, ragged multi-slot GDN with `LeapQuant` FP8 recurrent state (`2.04×` faster DRAM-cold on RTX 5090 `42.1 → 20.6 µs`, `1.94×` on RTX 5060 `203.5 → 105.2 µs`, synthetic 32-step `KLD = 0.000067 <= 0.001`, hysteresis `C>=16` on / `C<=8` off, slot-0 always FP16 on `C=1`), single-pass `B<=32` Q6 `lm_head` argmax/top-K, and 4-row-per-CTA exact FP32 wide BF16 router.
+  - Added XGrammar-2 async Jump-Forward structured decoding (token bitmask cache, TagDispatch, bounded ABA-safe CrossGrammarCache, 1-step-ahead async CPU prefetch, zero-rollback Jump-Forward, Vulkan-safe GPU bitmask kernel) and per-group `SPEC-RL` suffix cache.
+  - **Verified RTX 5090 (32 GB) `C=32` & parity receipts (`a85cdfa`):**
+    - Greedy `C=32`: **`4,059–4,365 agg tok/s`** (`127–136 tok/s/slot`, `7.33–7.88 ms/step`, `64/64` bucketed CUDA graph replays, `1,858 MiB` batch VRAM).
+    - Sampled `T=0.7` `C=32`: **`3,264–3,370 agg tok/s`** (`102–105 tok/s/slot`, `9.50–9.80 ms/step`); live HTTP `n=8` group fork returned `8/8` unique completions in **`0.104 s`**.
+    - Batch identity (`C=1` vs ragged `C=8`): engine GPU suite **`100.0%` (`136/136`)**, `mean_kld = 3.04e-04 <= 1e-3`; live HTTP `extensa_gate.py batch-identity` **`100.0%` token parity**, **`mean_kld = 2.86e-05 <= 1e-3`**; sampled teacher-forced logprobs (`T=0.8`, `top_p=0.9`, `top_k=40`) `12/12` matching draws, median `|dlogprob| = 0.000`.
+    - Short-turn prefill preemption under a 32K prompt: **`71.2 ms` TTFT** (`< 200 ms` target).
+    - Paired `A/B/B/A` `C=1` single-user non-regression: **`321.42 vs 320.00 tok/s` (`+0.44%`)**, `0 B` extra batch VRAM at `C=1`, `0` lines changed in `C=1` decode/prefill hot paths.
+  - **Verified 8 GB hybrid `C<=4` receipts:** Yoga RTX 5060 GPU suite PASS (`C<=4` cap, `20` expert slots/extra seq borrow & full restore, carve guard `193 → 153 → 193 → 200`); 8 GB VRAM-capped 35B run on Electra (`--vram-headroom 24576`, `vram_cache=3026/10240`) **`191 ms` TTFT** (`< 500 ms`), `6/6` HTTP 200 under burst load.
+- **Zero-restart LoRA hot-swap (`--lora-hotswap`, loopback-only `POST /internal/lora/swap`):**
+  - Pinned 2 MiB THP host shadow + headroom-gated (`>= 4 GiB`) immutable VRAM base mirror + 2-stream double-buffered merge/pack, plus sticky fail-closed `HTTP 503` protection if a mid-rewrite failure occurs.
+  - **Verified RTX 5090 receipts:** **`8.54 ms`** engine / **`8.76 ms`** live HTTP warm apply, **`1.93 ms`** warm revert, **`0 / 343,203,840 B` (`327.3 MiB`, 100% bit-exact)** device weights vs cold `--lora`, `0.0 ms` decode tax.
+- **Single-user wide-window verify (`V=16/32`) & Mistral 5 `L-1` DMA prefetch:**
+  - Qwen4 wide-window (`9..32`) single-weight-read verify kernels (`gemv_moe_nvfp4_wide.cu`, `gemv_q6_batch32.cu`), captured `V=16/32` graphs, and extended linear `ReplaySSM`: **`2,480–2,557 tok/s`** lossless greedy code editing/copy on RTX 5090 (`+83–88%` vs `V=8`, `100%` byte-exact greedy parity, `KLD = 0.02397 <= 0.025`, `0` new kernel spills).
+  - Mistral 5 / NemoChonk-Nano-95B `L-1` zero-weight cross-layer DMA prefetch on Electra RTX 5090: **`+6.3%`** on warm `tlwu` DFlash2 and **`+11.1%`** on repeated workloads (**`530.4 tok/s`**), `KLD = 0.000000`, strictly OFF on 8 GB `!dma_` paths.
+  - Fixed pre-existing `hc.up` NVFP4 prefill NaN bug.
+- **Verification harness (`extensa-gate`), C++20 Static Model Graph, Aider setup & Windows hardening:**
+  - Added `tools/extensa_gate.py` (`tools/extensa_gate/`, `38/38` self-tests in CI): hardware-checksummed `--calibrate-roofs`, `SOL >= 88%` preflight block, live `batch-identity` gate, 10K-resample paired bootstrap CI + Wilcoxon, Bloat Tax, anti-cheat diff walker, live `--profile` `[dispatch]` proof counters, and `evolve` MAP-Elites loop.
+  - Added header-only zero-vtable C++20 Static Model Graph (`include/extensa/graph/`, 188 LOC, `PagedKv` / `FixedRecurrent` / `BlockCausalKv`).
+  - Added `extensa setup aider` (`#65`, `@yinjiangnanzjj-ui`), fixed Windows `0xC0000005` shard mapping race by delegating Qwen4 span reads to `SafeTensorsArchive::read_spans_parallel()` (`#62`, `@F1LIP3`), and added dual-model `sm_75` (Turing) Linux CI coverage (`#53`).
+
 ## `v1.0.0` → `v1.1.0` — Dual-model Mistral 5 / NemoChonk-95B on 8–32 GB, Blackwell FP4 prefill, 0-KV DFly2, Pixtral vision & Windows releases
 
 Shipped changes (`v1.1.0` release tag):

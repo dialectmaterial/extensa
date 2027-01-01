@@ -1,10 +1,10 @@
 # Extensa
 
-> Local AI inference engine and coding stack for **Qwen4-35B-A3B** and **Mistral 5 / NemoChonk-Nano-95B-A7B** — native C++20/CUDA engine, 45 MiB Qwen4 Coding LoRA, and speculative drafters (DFlash2 + 0-KV DFly2) built as one Apache-2.0 system loading raw Hugging Face safetensors with zero Python at runtime. `v1.1.0` ships prebuilt dual-model Linux (`.tar.gz`) and Windows (`.zip`) binaries (`qwen4_moe,mistral5` for `sm_86`, `sm_89`, `sm_120a`), OpenAI + Anthropic + Gemini `/v1beta` APIs, `extensa top`, NVFP4-g16 + RHT-256 4-bit Qwen4 KV cache, Blackwell FP4 prefill, 512K–1M NVMe KV spill, zero-permanent-VRAM Pixtral 1.67B vision, and opt-in standalone Vulkan 1.3 (`--vulkan` from source).
+> Local AI inference engine and coding stack for **Qwen4-35B-A3B** and **Mistral 5 / NemoChonk-Nano-95B-A7B** — native C++20/CUDA engine, 45 MiB Qwen4 Coding LoRA, and speculative drafters (DFlash2 + 0-KV DFly2) built as one Apache-2.0 system loading raw Hugging Face safetensors with zero Python at runtime. `v1.2.0` ships prebuilt dual-model Linux (`.tar.gz`) and Windows (`.zip`) binaries (`qwen4_moe,mistral5` for `sm_86`, `sm_89`, `sm_120a`), shared-prefix continuous batching (`--max-concurrency` up to `C=32` on 32 GB / `C<=4` Elastic Tail Pool on 8 GB, OpenAI `n=K` group fork + `logprobs`, XGrammar-2 async Jump-Forward, `71.2 ms` short-turn preemption under 32K prefill), `< 9 ms` bit-exact LoRA hot-swap (`--lora-hotswap` + loopback `POST /internal/lora/swap`), Qwen4 `V=16/32` wide verify, Mistral 5 `L-1` DMA prefetch, `extensa setup aider`, `extensa-gate`, OpenAI + Anthropic + Gemini `/v1beta` APIs, `extensa top`, and opt-in standalone Vulkan 1.3 (`--vulkan` from source).
 >
 > Verified lossless (`--spec-relaxed` off) speeds at 131K context:
-> - **Qwen4-35B-A3B:** RTX 5090 (32 GB) `1,481` avg / `1,542` peak code editing, `825–892` coding from scratch, `631–690` chat, `29,482` 15.7K prefill; RTX 5060 Laptop (8 GB) `391` avg / `432` peak code editing, `235–243` coding, `154` chat, `5,947` prefill (`7.3 GB` peak VRAM); `v1.1.0` NVFP4-g16 + RHT-256 4-bit KV KLD `0.02119` (RTX 5090) / `0.02136` (RTX 5060) `<= 0.025`.
-> - **Mistral 5 / NemoChonk-Nano-95B-A7B (`0 B` offline repack):** RTX 5090 (32 GB) `660` tok/s code edits, `320` warm Math (`tlwu` DFlash2), `18,532` tok/s 30K FP4 prefill, `0.01641` decode KLD (`<= 0.025`); RTX 5060 Laptop (8 GB) `43` tok/s warm Math/Text, `2,619` tok/s 30K prefill, `128K` `sharar` 0-KV DFly2 decode.
+> - **Qwen4-35B-A3B:** RTX 5090 (32 GB) **`4,059–4,365` agg tok/s** batched `C=32` greedy (`3,264–3,370` `T=0.7`, `100.0%` batch parity, `mean_kld = 2.86e-05`), **`2,480–2,557` tok/s** `V=16/32` wide-verify code editing (`1,481` avg / `1,542` peak `V=8`), `825–892` coding from scratch, `631–690` chat, `29,482` 15.7K prefill, `8.5–8.8 ms` warm LoRA hot-swap apply (`1.9 ms` revert, bit-exact); RTX 5060 Laptop (8 GB) `391` avg / `432` peak code editing, `235–243` coding, `154` chat, `5,947` prefill (`7.3 GB` peak VRAM), `C<=4` Elastic Tail Pool (`191 ms` TTFT); NVFP4-g16 + RHT-256 4-bit KV KLD `0.02119` (RTX 5090) / `0.02136` (RTX 5060) `<= 0.025`.
+> - **Mistral 5 / NemoChonk-Nano-95B-A7B (`0 B` offline repack):** RTX 5090 (32 GB) `660` tok/s code edits, `320` warm Math (`tlwu` DFlash2; `v1.2.0` `L-1` DMA prefetch `+6.3%` `tlwu` / `+11.1%` repeated to `530.4 tok/s`), `18,532` tok/s 30K FP4 prefill, `0.01641` decode KLD (`<= 0.025`); RTX 5060 Laptop (8 GB) `43` tok/s warm Math/Text, `2,619` tok/s 30K prefill, `128K` `sharar` 0-KV DFly2 decode.
 
 ## Supported Hardware & OS
 - NVIDIA CUDA GPUs: Blackwell (`sm_120a`, `sm_121a`, `sm_100a`/`sm_103a`), Hopper (`sm_90a`), Ada/Ampere (`sm_89`/`sm_86`/`sm_80`), Turing (`sm_75`), Pascal (`sm_61` via `__dp4a`, CUDA 12.x); `>= 8 GB` VRAM (`>= 24 GB` holds all Qwen4 experts in VRAM; `>= 20 GiB` auto-selects `hybrid` dense mode on Mistral 5).
@@ -22,12 +22,12 @@
   - Optional 0-KV long-context DFly2 drafter (~282 MiB VRAM, 0 MiB extra KV): `sharar-project/NemoChonk-Nano-95B-A7B-DFly2`
 
 ## Install & Build
-- One-line Linux `v1.1.0` installer (`sm_86`, `sm_89`, `sm_120a` dual-model binaries + Qwen4 coding stack, Python-free):
-  `curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.1.0/install.sh | bash -s -- --preset coding`
+- One-line Linux `v1.2.0` installer (`sm_86`, `sm_89`, `sm_120a` dual-model binaries + Qwen4 coding stack, Python-free):
+  `curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.2.0/install.sh | bash -s -- --preset coding`
   (Pass `--binary-only` to install the dual-model binary without Qwen4 weights, e.g. for NemoChonk Nano.)
-- Prebuilt Linux (`.tar.gz`) & Windows (`.zip`) `v1.1.0` releases: https://github.com/dialectmaterial/extensa/releases/tag/v1.1.0 (and `/releases/latest`)
+- Prebuilt Linux (`.tar.gz`) & Windows (`.zip`) `v1.2.0` releases: https://github.com/dialectmaterial/extensa/releases/tag/v1.2.0 (and `/releases/latest`)
 - From source (Linux needs `ninja`, `liburing`, `pcre2`, CUDA; Windows needs MSVC + Ninja + PCRE2):
-  - Dual-model `v1.1.0` (`qwen4_moe` + `mistral5`): `git clone --branch v1.1.0 https://github.com/dialectmaterial/extensa.git && cd extensa && python3 configure.py --models=qwen4_moe,mistral5 && ninja` (also `--models=qwen4_moe` or `--models=mistral5`; compile-time selection, zero virtual dispatch in the token loop)
+  - Dual-model `v1.2.0` (`qwen4_moe` + `mistral5`): `git clone --branch v1.2.0 https://github.com/dialectmaterial/extensa.git && cd extensa && python3 configure.py --models=qwen4_moe,mistral5 && ninja` (also `--models=qwen4_moe` or `--models=mistral5`; compile-time selection, zero virtual dispatch in the token loop)
   - No-GPU build & host tests (requires CUDA toolkit for `nvcc`, no GPU hardware): `python3 configure.py --models=qwen4_moe,mistral5 --cuda-arch=89 --portable && ninja && ./build/extensa-test --cpu-only`
   - Experimental opt-in backends (OFF by default, no GPU CI hardware coverage): `--vulkan` / `--vulkan-test-only`, `--enable-npu-vision`, `--enable-vk-igpu`
 - CLI probes: `./build/extensa --help`, `./build/extensa --version`, `./build/extensa doctor`, `./build/extensa top --once`
@@ -37,28 +37,29 @@
   `extensa serve ~/.local/share/extensa/base --ctx 131072 --lazy-start --idle-sleep 300 --lora ~/.local/share/extensa/lora --dflash ~/.local/share/extensa/dflash2-b8`
 - Start server (Mistral 5 / NemoChonk-Nano-95B-A7B):
   `extensa serve ~/.local/share/extensa/nemochonk --dflash ~/.local/share/extensa/nemochonk-dfly2 --ctx 131072 --lazy-start --idle-sleep 300`
-- Binds `http://127.0.0.1:8087`, auto-selects `--kv-mode int4` (NVFP4-g16 + RHT-256 on Qwen4) on `<= 10 GB` GPUs at `--ctx >= 32768` (else `int8`), auto-selects `--dense-mode hybrid` (`>= 20 GiB`) or `selective-s2` (`< 20 GiB`) on Mistral 5, and releases `100%` VRAM on `--idle-sleep`. Pass `--expert-store mmap` on `< 30 GB` RAM Linux hosts.
+- Binds `http://127.0.0.1:8087`, auto-selects `--kv-mode int4` (NVFP4-g16 + RHT-256 on Qwen4) on `<= 10 GB` GPUs at `--ctx >= 32768` (else `int8`), auto-selects `--dense-mode hybrid` (`>= 20 GiB`) or `selective-s2` (`< 20 GiB`) on Mistral 5, and releases `100%` VRAM on `--idle-sleep`. Pass `--expert-store mmap` on `< 30 GB` RAM Linux hosts, `--max-concurrency N` (`--prefill-chunk N`) for experimental continuous batching, and `--lora-hotswap` for `< 9 ms` loopback LoRA swapping.
 - Wire coding agents automatically (dry-run default, atomic `0600` writes, conflict guard unless `--force`; pass `--ctx 131072` to match `serve`):
   - `extensa setup --list`
   - `extensa setup <pi|omp|claude-code|codex|opencode|aider> --ctx 131072 [--apply|--check|--uninstall]`
 
 ## HTTP API Endpoints
-- OpenAI: `POST /v1/chat/completions` (SSE, `<think>`, streaming tools, JSON Schema grammar), `POST /v1/responses`, `GET /v1/models`
+- OpenAI: `POST /v1/chat/completions` (SSE, `<think>`, `n=K` group fork, `logprobs`/`top_logprobs`, streaming tools, JSON Schema XGrammar-2 async Jump-Forward), `POST /v1/responses`, `GET /v1/models`
 - Anthropic: `POST /v1/messages`, `POST /v1/messages/count_tokens`
 - Gemini (`/v1beta`): `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` (`?alt=sse` or JSON array), `:countTokens`, `GET /v1beta/models`, `GET /v1beta/models/{model}` (`x-goog-api-key` or `?key=` auth)
-- Ops & cache: `POST /v1/tokenize`, `POST /v1/cache/flush`, `POST /v1/cache/clear`, `POST /v1/memory`, `GET /metrics` (JSON telemetry + `capabilities`), `GET /health` & `GET /` (non-blocking liveness & sleep state)
+- Ops, cache & hot-swap: `POST /v1/tokenize`, `POST /v1/cache/flush`, `POST /v1/cache/clear`, `POST /v1/memory`, `POST /internal/lora/swap` (loopback-only, opt-in `--lora-hotswap`), `GET /metrics` (JSON telemetry + `capabilities`), `GET /health` & `GET /` (non-blocking liveness & sleep state)
 
 ## Key Repo Entrypoints
-- `configure.py`, `install.sh` — Ninja build generator and Linux `v1.1.0` installer
+- `configure.py`, `install.sh` — Ninja build generator and Linux `v1.2.0` installer
 - `src/main.cpp`, `src/cli_top.cpp` — CUDA CLI (`inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `doctor`, `setup`, `top`)
 - `src/main_vulkan.cpp` — standalone `--vulkan` CLI (`generate`, `dump-logits`, `serve`, `tokenize`, `check`)
-- `src/core/`, `src/core/kit/`, `src/core/setup/agent_setup.cpp` — safetensors loader, memory arenas, expert store, `io_uring`/IOCP, shared NVMe cold-KV spill, radix prefix cache, NVML/RAM guardrails, shared Kit building blocks (LoRA merger, spec core, DFlash2/DFly2 drafters, CUDA graph manager, MoE cache), and `extensa setup`
-- `src/ops/` — shared CUDA/CPU compute (`gemv_*`, `gemm*.cu`, `gemm_blackwell_mxfp4.cu`, `cpu_nvfp4.cpp`, `cpu_mxfp4.cpp`) and Vulkan compute shaders (`src/ops/shaders/`)
-- `src/models/qwen4_moe/` — Qwen4-35B-A3B engine, QSA (NVFP4-g16 + RHT-256 4-bit KV), GDN, DFlash2, vision kernels, and `vk_*` standalone Vulkan layers
-- `src/models/mistral5/` — Mistral 5 / NemoChonk-Nano-95B-A7B engine (GDP, DSA, MXFP4 MoE, 3-tier MXC2 compact RAM arena, MTP/DFlash2/DFly2 drafters, borrowed-VRAM Pixtral 1.67B vision)
-- `src/server/`, `src/tokenizer/` — OpenAI/Anthropic/Gemini HTTP server, BPE + Tekken tokenizers, chat templates, grammar/tool parsers
+- `include/extensa/graph/` — zero-vtable header-only C++20 Static Model Graph (`PagedKv`, `FixedRecurrent`, `BlockCausalKv`)
+- `src/core/`, `src/core/kit/`, `src/core/setup/agent_setup.cpp` — safetensors loader, memory arenas, `BatchScheduler`, `traced_sampler.hpp`, expert store, `io_uring`/IOCP, shared NVMe cold-KV spill, radix prefix cache, NVML/RAM guardrails, shared Kit building blocks (LoRA merger, spec core + `SPEC-RL` suffix cache, DFlash2/DFly2 drafters, CUDA graph manager, MoE cache), and `extensa setup`
+- `src/ops/` — shared CUDA/CPU compute (`gemv_*`, `gemm*.cu`, `gemm_blackwell_batched.cu`, `gemm_blackwell_mxfp4.cu`, `gemv_moe_nvfp4_wide.cu`, `gemv_q6_batch32.cu`, `grammar_mask.cu`, `cpu_nvfp4.cpp`, `cpu_mxfp4.cpp`) and Vulkan compute shaders (`src/ops/shaders/`)
+- `src/models/qwen4_moe/` — Qwen4-35B-A3B engine (`engine_batch.cpp` continuous batching, Cascade Indexer, LeapQuant FP8 GDN, `V=16/32` wide verify, NVFP4-g16 + RHT-256 4-bit KV, DFlash2, vision kernels, `< 9 ms` LoRA hot-swap, and `vk_*` standalone Vulkan layers)
+- `src/models/mistral5/` — Mistral 5 / NemoChonk-Nano-95B-A7B engine (GDP, DSA, MXFP4 MoE, `L-1` DMA prefetch, 3-tier MXC2 compact RAM arena, MTP/DFlash2/DFly2 drafters, borrowed-VRAM Pixtral 1.67B vision)
+- `src/server/`, `src/tokenizer/` — OpenAI/Anthropic/Gemini HTTP server, BPE + Tekken tokenizers, chat templates, XGrammar-2 async Jump-Forward & tool parsers
 - `tests/` — `tests/cpu/`, `tests/gpu/`, `tests/test_vulkan_*.cpp`, `tests/test_configure.py`
-- `tools/` & `scripts/` — `bench_suite.py`, `bench_ab.py`, `bench_vs_nimblechonk.py`, `eval_kld.py`, `lora_eval_gate.py`, `check_env_docs.py`, `check_cli_parity.py`, `check_headers.py`, `check_hygiene.py`, `check_kernel_resources.py`
+- `tools/` & `scripts/` — `extensa_gate.py`, `bench_suite.py`, `bench_ab.py`, `bench_vs_nimblechonk.py`, `eval_kld.py`, `lora_eval_gate.py`, `check_env_docs.py`, `check_cli_parity.py`, `check_headers.py`, `check_hygiene.py`, `check_kernel_resources.py`
 
 ## Verification & Documentation
 - Unit tests: `./build/extensa-test` (`--cpu-only` for GPU-less CI; `./build/extensa-vulkan-test` for `--vulkan`)

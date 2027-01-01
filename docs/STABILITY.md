@@ -39,7 +39,7 @@ Human-readable output on stdout and stderr (progress lines, warnings, `inspect` 
 
 ### HTTP API (`serve`)
 
-v1.0.0 is single-client for inference. Concurrent requests queue and the server processes them one at a time.
+v1.0.0 is single-client for inference by default: concurrent requests queue and the server processes them one at a time. Opt-in continuous batching (`--max-concurrency N`) was added as Experimental in `v1.2.0` without changing default `C=1` behavior.
 
 `--lazy-start` defers model loading until the first inference POST. During that load or a wake after `--idle-sleep`, streaming clients receive early SSE headers and keepalive comments at the configured interval. After headers are sent, errors arrive in the stream. Non-streaming clients receive HTTP 503 on load failure.
 
@@ -120,7 +120,7 @@ These may change or disappear in any release, with no deprecation period:
 
 ### Reserved namespaces
 
-The `extensa.*` name prefix (in request and response JSON, such as an `extensa` extension object or `extensa.`-prefixed fields) and the `X-Extensa-*` HTTP header prefix are reserved for future Extensa extensions (DeLaForge). Neither `v1.0.0` nor `v1.1.0` defines keys in them. Clients must not send fields or headers in these namespaces, because their meaning will be assigned later.
+The `extensa.*` name prefix (in request and response JSON, such as an `extensa` extension object or `extensa.`-prefixed fields) and the `X-Extensa-*` HTTP header prefix are reserved for future Extensa extensions (DeLaForge). Neither `v1.0.0`, `v1.1.0`, nor `v1.2.0` defines keys in them. Clients must not send fields or headers in these namespaces, because their meaning will be assigned later.
 
 ## Prefill fidelity
 

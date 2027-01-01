@@ -23,6 +23,7 @@ python3 -B tools/eval_kld.py --self-test
 python3 -B tools/lora_eval_gate.py --self-test
 python3 -B tools/bench_ab.py --self-test
 python3 -B tools/bench_suite.py --self-test
+python3 -B tools/test_extensa_gate.py
 python3 -B scripts/check_kernel_resources.py --self-test
 python3 -B scripts/check_headers.py --self-test
 python3 -B scripts/check_headers.py

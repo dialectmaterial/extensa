@@ -2,7 +2,7 @@
 
 Extensa builds and runs **natively on Windows 10/11 (x64)** using MSVC, NVCC, Ninja, and native Windows IOCP async I/O. Windows and Linux share the same C++20/CUDA engine and get every update together.
 
-Prebuilt Windows x64 static (`/MT`) dual-model (`qwen4_moe,mistral5`) `.zip` archives (`sm_86` RTX 30, `sm_89` RTX 40, `sm_120a` RTX 50) are built by `.github/workflows/release.yml` and published on [GitHub Releases](https://github.com/dialectmaterial/extensa/releases/tag/v1.1.0). Older GPUs (`sm_61` Pascal, `sm_75` Turing, `sm_80` Ampere) and custom builds compile from source below.
+Prebuilt Windows x64 static (`/MT`) dual-model (`qwen4_moe,mistral5`) `.zip` archives (`sm_86` RTX 30, `sm_89` RTX 40, `sm_120a` RTX 50) are built by `.github/workflows/release.yml` and published on [GitHub Releases](https://github.com/dialectmaterial/extensa/releases/tag/v1.2.0). Older GPUs (`sm_61` Pascal, `sm_75` Turing, `sm_80` Ampere) and custom builds compile from source below.
 
 > **Avoid WSL2 for inference.** Running the Linux binary inside WSL2 adds paravirtualized CUDA/WDDM overhead and much higher disk latency (especially across `/mnt/c`, where `O_DIRECT` is unavailable), which heavily throttles the 19.1 GiB per-layer embedding (PLE) stream and CPU↔GPU MoE overlap. Build natively on Windows instead.
 
@@ -45,7 +45,7 @@ Open an **x64 Native Tools Command Prompt for VS 2022** (from the Start Menu) an
 ```bat
 C:\vcpkg\vcpkg.exe install pcre2:x64-windows-static
 
-git clone --branch v1.1.0 https://github.com/dialectmaterial/extensa.git
+git clone --branch v1.2.0 https://github.com/dialectmaterial/extensa.git
 cd extensa
 python configure.py --models=qwen4_moe,mistral5 --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
 ninja

@@ -23,7 +23,7 @@
   <a href="README_ZH.md">中文</a>
 </p>
 
-**Extensa** is a local AI coding stack for **Qwen4-35B-A3B** and **Mistral 5 / NemoChonk-Nano-95B-A7B**: native C++/CUDA engine, coding LoRA, and speculative drafters built to run locally from raw Hugging Face safetensors. Up to **1,542 tok/s** on an RTX 5090 and **432 tok/s** on an 8 GB laptop GPU on Qwen4-35B-A3B at 131K context, plus **NemoChonk-Nano-95B-A7B** on 8–32 GB GPUs with zero repacking.
+**Extensa** is a local AI coding stack for **Qwen4-35B-A3B** and **Mistral 5 / NemoChonk-Nano-95B-A7B**: native C++/CUDA engine, coding LoRA, and speculative drafters built to run locally from raw Hugging Face safetensors. Up to **2,557 tok/s** single-user code editing and **4,365 tok/s** combined across 32 parallel streams on an RTX 5090, **432 tok/s** on an 8 GB laptop GPU on Qwen4-35B-A3B at 131K context, plus **NemoChonk-Nano-95B-A7B** on 8–32 GB GPUs with zero repacking.
 
 <a id="components"></a>
 
@@ -33,15 +33,15 @@
 - **02 · [Extensa Coding LoRA](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA):** A 45 MiB coding adapter trained from scratch to keep long agent sessions on track, cutting 30-turn coding loops and finishing tasks 22% faster at zero extra VRAM.
 - **03 · [Extensa Drafter](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2):** A quantization-aware speculative drafter verified losslessly against the target model, nearly tripling 8 GB laptop decode speed (`2.73×`) and tuned to pair with the Coding LoRA.
 
-[`v1.1.0`](https://github.com/dialectmaterial/extensa/releases/tag/v1.1.0) ships prebuilt dual-model Linux and Windows binaries (`qwen4_moe,mistral5` for `sm_86`, `sm_89`, `sm_120a`) supporting both Qwen4-35B-A3B and Mistral 5 / NemoChonk-Nano-95B-A7B, Gemini `/v1beta`, `extensa top`, and opt-in standalone Vulkan (`--vulkan` from source).
+[`v1.2.0`](https://github.com/dialectmaterial/extensa/releases/tag/v1.2.0) ships prebuilt dual-model Linux and Windows binaries (`qwen4_moe,mistral5` for `sm_86`, `sm_89`, `sm_120a`) adding **continuous batching** (`--max-concurrency` up to `C=32` at **4,059–4,365 tok/s** greedy / **3,264–3,370 tok/s** sampled on RTX 5090, `C<=4` Elastic Tail Pool on 8 GB GPUs, OpenAI `n=K` group fork + `logprobs`, and **71 ms** short-turn prefill preemption), **`< 9 ms` bit-exact LoRA hot-swap** (`--lora-hotswap`), **Qwen4 `V=16/32` wide verify** (**2,480–2,557 tok/s** greedy code edits on RTX 5090), **Mistral 5 `L-1` DMA prefetch**, **`extensa setup aider`**, and opt-in standalone Vulkan (`--vulkan` from source).
 
 ## Quick Start
 
 Linux x86_64 · NVIDIA RTX 30, 40, or 50 GPU with 8 GB+ VRAM · 16 GB+ RAM (32 GB recommended) · ~56 GB free disk
 
 ```bash
-# 1. Install Extensa v1.1.0, base model, Coding LoRA, and Drafter
-curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.1.0/install.sh | bash -s -- --preset coding
+# 1. Install Extensa v1.2.0, base model, Coding LoRA, and Drafter
+curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.2.0/install.sh | bash -s -- --preset coding
 
 # 2. Start the server (in terminal A)
 ~/.local/bin/extensa serve ~/.local/share/extensa/base \
@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.1.0/inst
 ~/.local/bin/extensa setup pi --ctx 131072 --apply
 ```
 
-Serves on `http://127.0.0.1:8087` (`qwen4-35b-a3b`) one request at a time. Connect OpenCode, Oh My Pi, Codex CLI, or Claude Code with `extensa setup <agent> --ctx 131072 --apply`, monitor live telemetry with `extensa top`, or run `extensa doctor` to check your setup.
+Serves on `http://127.0.0.1:8087` (`qwen4-35b-a3b`) one request at a time by default; pass `--max-concurrency 32` (32 GB GPUs) or `--max-concurrency 4` (8 GB GPUs) for shared-prefix continuous batching, and `--lora-hotswap` for `< 9 ms` live adapter swapping. Connect Pi, OpenCode, Oh My Pi, Codex CLI, Claude Code, or Aider with `extensa setup <agent> --ctx 131072 --apply`, monitor live telemetry with `extensa top`, or run `extensa doctor` to check your setup.
 
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8087" ANTHROPIC_API_KEY="local-extensa"
@@ -63,11 +63,11 @@ export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8087" GEMINI_API_KEY="local-exte
 
 ### Quick Start — Mistral 5 / NemoChonk-Nano-95B-A7B
 
-The same `v1.1.0` binary (Linux `.tar.gz` or Windows `.zip`) runs **NemoChonk-Nano-95B-A7B** straight from raw Hugging Face safetensors with zero offline repacking:
+The same `v1.2.0` binary (Linux `.tar.gz` or Windows `.zip`) runs **NemoChonk-Nano-95B-A7B** straight from raw Hugging Face safetensors with zero offline repacking:
 
 ```bash
-# 1. Install the dual-model v1.1.0 binary only (skip Qwen4 weights)
-curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.1.0/install.sh | bash -s -- --binary-only
+# 1. Install the dual-model v1.2.0 binary only (skip Qwen4 weights)
+curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.2.0/install.sh | bash -s -- --binary-only
 
 # 2. Download raw Hugging Face safetensors (plus optional 0-KV DFly2 drafter)
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview    --local-dir ~/.local/share/extensa/nemochonk
@@ -79,22 +79,22 @@ hf download sharar-project/NemoChonk-Nano-95B-A7B-DFly2 --local-dir ~/.local/sha
   --ctx 131072 --lazy-start --idle-sleep 300
 ```
 
-`--dense-mode auto` automatically chooses `hybrid` on `>= 20 GiB` GPUs (`KLD <= 0.025` vs BF16 gold) and `selective-s2` on `< 20 GiB` GPUs (pass `--dense-mode hybrid` to override). On Windows, unpack `extensa-windows-x86_64-sm_<arch>.zip` from [GitHub Releases](https://github.com/dialectmaterial/extensa/releases/tag/v1.1.0) and run `extensa.exe serve` with the same flags.
+`--dense-mode auto` automatically chooses `hybrid` on `>= 20 GiB` GPUs (`KLD <= 0.025` vs BF16 gold) and `selective-s2` on `< 20 GiB` GPUs (pass `--dense-mode hybrid` to override). On Windows, unpack `extensa-windows-x86_64-sm_<arch>.zip` from [GitHub Releases](https://github.com/dialectmaterial/extensa/releases/tag/v1.2.0) and run `extensa.exe serve` with the same flags.
 
 ### Build from source
 
 For older or datacenter NVIDIA GPUs (`sm_61`–`sm_80`, `sm_90a`/`sm_100a`/`sm_121a`), native [Windows](docs/WINDOWS.md), or standalone Vulkan (`--vulkan`):
 
 ```bash
-# Exact v1.1.0 release source (dual-model Qwen4 + Mistral 5 / NemoChonk Nano)
-git clone --branch v1.1.0 https://github.com/dialectmaterial/extensa.git && cd extensa
+# Exact v1.2.0 release source (dual-model Qwen4 + Mistral 5 / NemoChonk Nano)
+git clone --branch v1.2.0 https://github.com/dialectmaterial/extensa.git && cd extensa
 python3 configure.py --models=qwen4_moe,mistral5 && ninja   # or --models=qwen4_moe / --models=mistral5 / --vulkan
 ```
 
 <details>
 <summary>Exact system requirements, manual downloads, setup details &amp; Windows MSVC</summary>
 
-- **Prebuilt `v1.1.0` binaries (Linux `.tar.gz` &amp; Windows `.zip`, `sm_86`, `sm_89`, `sm_120a`, dual-model `qwen4_moe,mistral5`):**
+- **Prebuilt `v1.2.0` binaries (Linux `.tar.gz` &amp; Windows `.zip`, `sm_86`, `sm_89`, `sm_120a`, dual-model `qwen4_moe,mistral5`):**
   - **OS & CPU:** Linux x86_64 (`glibc 2.39+`, Ubuntu 24.04+), CPU with `AVX2`, `FMA`, and `F16C` (`AVX-VNNI` auto-detected).
   - **System libraries:** `liburing2` and `libpcre2-8-0`.
   - **RTX 30 (`sm_86`) & RTX 40 (`sm_89`):** NVIDIA driver **570+** with **CUDA 12.8 runtime & cuBLAS**.
@@ -124,16 +124,19 @@ python3 configure.py --models=qwen4_moe,mistral5 && ninja   # or --models=qwen4_
 
 ## Benchmarks
 
-**Qwen4-35B-A3B** at 131K context (4-bit KV, `7.3 GB` peak VRAM on the 8 GB laptop; `v1.0.0` sweeps, `v1.1.0` non-regression verified and 4-bit KV upgraded to **NVFP4-g16 + RHT-256** lowering decode KLD to `0.02119` on RTX 5090 / `0.02136` on RTX 5060 and prefill KLD `-27%` to `0.05669`):
+**Qwen4-35B-A3B** (`131K` context, 4-bit `NVFP4-g16 + RHT-256` KV, `7.3 GB` peak VRAM on the 8 GB laptop; `v1.2.0` adds `V=16/32` wide verify, `C=1..32` continuous batching with `100.0%` batch parity at `mean_kld = 2.86e-05`, `71.2 ms` short-turn preemption under 32K prefill, and `8.5–8.8 ms` bit-exact LoRA hot-swap):
 
 | Qwen4-35B-A3B Workload | RTX 5090 (32 GB) | RTX 5060 Laptop (8 GB) |
 |---|---:|---:|
-| **Code editing** | **1,481 tok/s** *(peak 1,542)* | **391 tok/s** *(peak 432)* |
+| **Batched rollouts (`C=32` greedy / `T=0.7`)** | **4,059–4,365 tok/s** *(3,264–3,370 `T=0.7`)* | **`C<=4` Elastic Pool** *(191 ms TTFT)* |
+| **Code editing (`V=16/32` wide verify, `T=0`)** | **2,480–2,557 tok/s** *(+83–88% vs `V=8`)* | **391 tok/s** *(peak 432, `V=8`)* |
+| **Code editing (`V=8`, `T=0` / `T=0.7`)** | **1,481 tok/s** *(peak 1,542)* | **391 tok/s** *(peak 432)* |
 | **Coding from scratch** | **825–892 tok/s** | **235–243 tok/s** |
 | **General chat** | **631–690 tok/s** | **154 tok/s** *(peak 208)* |
 | **Long-context prefill (15.7K)** | **29,482 tok/s** *(peak 29,641)* | **5,947 tok/s** *(peak 5,973)* |
+| **Live LoRA hot-swap (`--lora-hotswap`)** | **8.5–8.8 ms apply / 1.9 ms revert** *(bit-exact)* | Supported (`0 ms` decode tax) |
 
-**Mistral 5 / NemoChonk-Nano-95B-A7B (`v1.1.0`)** directly from raw Hugging Face safetensors (`0 B` offline repack, Blackwell `sm_120a` FP4 prefill, zero-permanent-VRAM Pixtral 1.67B vision):
+**Mistral 5 / NemoChonk-Nano-95B-A7B (`v1.1.0`–`v1.2.0`)** directly from raw Hugging Face safetensors (`0 B` offline repack, Blackwell `sm_120a` FP4 prefill, `v1.2.0` `L-1` zero-weight DMA prefetch `+6.3%` `tlwu` / `+11.1%` repeated to `530.4 tok/s` on RTX 5090, zero-permanent-VRAM Pixtral 1.67B vision):
 
 | NemoChonk-Nano-95B-A7B Workload | RTX 5090 (32 GB) | RTX 5060 Laptop (8 GB) |
 |---|---:|---:|
@@ -204,7 +207,7 @@ Measured on RTX 5090 (pre-`v1.0.0` 5-tap build, 60 held-out coding tasks across 
 - **CUDA 13.5 local build vs CUDA 13.1 release tarball:** All `v1.0.0` GPU receipts above were measured on local **CUDA 13.5 source builds** of `v1.0.0`. Prebuilt `sm_120a` GitHub Release tarballs compile on CUDA 13.1, where optional Blackwell MoE L2 hints (`EXTENSA_L2_HINTS`, requiring CUDA 13.4+) stay compiled out; build `v1.0.0` from source on CUDA 13.4+ to enable them.
 - **What lossless & KLD mean:** With `--spec-relaxed` off, speculative verification preserves the exact output distribution of the deployed quantized model (individual sampled runs can still differ at `T>0`). The KLD row measures engine dense-weight and INT4 KV quantization drift against a reference pass (`EXTENSA_DENSE_BF16=1`, BF16 dense weights + INT8 KV, with routed MoE experts kept in NVFP4), not drafter error.
 - **Determinism scope:** Determinism applies specifically to `dump-logits` all-VRAM batched prefill. Hybrid layouts, decode, and speculative verification can vary between runs.
-- **Reproducible tools & prefill checks:** The `extensa` inference binary itself has no Python runtime; KLD scoring in `reproduce_v1.sh` uses `python3`. On `v1.1.0` (Linux or Windows CUDA), use [`tools/bench_suite.py`](tools/bench_suite.py) (`--frozen-profile`), [`tools/bench_ab.py`](tools/bench_ab.py) (`A/B/B/A` with `--dflash-a/-b` and `--extra-args-a/-b`), [`tools/eval_kld.py`](tools/eval_kld.py) (`mean`/`p95`/`max` + `mean_tv`/`cvar1_tv`/`flips_1nat`/`flips_p90`), [`tools/bench_vs_nimblechonk.py`](tools/bench_vs_nimblechonk.py), and [`tools/lora_eval_gate.py`](tools/lora_eval_gate.py). Prefill checks in `./build/extensa-test` compare batched INT8 attention against FP64 and decode outputs; see the [KLD release gate](docs/STABILITY.md#numerical-fidelity-gate) and two-part [prefill fidelity gate](docs/STABILITY.md#prefill-fidelity).
+- **Reproducible tools & prefill checks:** The `extensa` inference binary itself has no Python runtime; KLD scoring in `reproduce_v1.sh` uses `python3`. On `v1.2.0` (Linux or Windows CUDA), use [`tools/extensa_gate.py`](tools/extensa_gate.py) (`--calibrate-roofs`, `batch-identity`, `evolve`), [`tools/bench_suite.py`](tools/bench_suite.py) (`--frozen-profile`), [`tools/bench_ab.py`](tools/bench_ab.py) (`A/B/B/A` with `--dflash-a/-b` and `--extra-args-a/-b`), [`tools/eval_kld.py`](tools/eval_kld.py) (`mean`/`p95`/`max` + `mean_tv`/`cvar1_tv`/`flips_1nat`/`flips_p90`), [`tools/bench_vs_nimblechonk.py`](tools/bench_vs_nimblechonk.py), and [`tools/lora_eval_gate.py`](tools/lora_eval_gate.py). Prefill checks in `./build/extensa-test` compare batched INT8 attention against FP64 and decode outputs; see the [KLD release gate](docs/STABILITY.md#numerical-fidelity-gate) and two-part [prefill fidelity gate](docs/STABILITY.md#prefill-fidelity).
 - **CI & local hardware disclosure:** CI compiles Linux CUDA 12.8 `sm_75`/`sm_86` (dual `qwen4_moe,mistral5`) and `sm_89` (`qwen4_moe`, `mistral5`, dual `qwen4_moe,mistral5`, plus `--enable-npu-vision` and `--enable-vk-igpu`), CUDA 13.1 `sm_120a` (`qwen4_moe,mistral5`), and standalone `--vulkan` with shader validation, and runs CPU/loopback tests on Linux (including ASan/UBSan/TSan) and Windows (4 CUDA MSVC configs including dual `qwen4_moe,mistral5`, plus standalone `--vulkan`). There is no GPU CI runner yet — all GPU receipts above and in [`docs/HISTORY.md`](docs/HISTORY.md) were measured on two local machines (RTX 5060 Laptop 8 GB and RTX 5090 32 GB).
 
 </details>
@@ -252,6 +255,8 @@ Measured on RTX 5090 (pre-`v1.0.0` 5-tap build, 60 held-out coding tasks across 
 | `--rows-from <N>` | `0` | Write logit rows `>= N` only in `dump-logits` (shrinks long-context dumps) |
 | `--temp` / `--top-p` / `--top-k` / `--rep-penalty` / `--seed` | `0.0` (`0.7` serve) / `0.95` / `40` / `1.0` / `42` | On-GPU sampling and deterministic Philox4x32-10 RNG controls |
 | `--json-object` / `--json-schema <PATH>` | off | Compiled PDA grammar enforcement with forced-token speculation (`generate`) |
+| `--max-concurrency <N>` / `--prefill-chunk <N>` | `1` / `512` | Experimental (`v1.2.0`): shared-prefix continuous batching (`C=1..32` on all-VRAM GPUs, hard-capped `C<=4` Elastic Tail Pool on 8 GB GPUs) and chunked prefill yield size (`serve`) |
+| `--lora-hotswap` | off | Experimental (`v1.2.0`): enable loopback-only `POST /internal/lora/swap` for `< 9 ms` bit-exact live LoRA swapping without restarting (`serve`) |
 | `--host` / `--port` / `--model-name` | `127.0.0.1` / `8087` / `qwen4-35b-a3b` | Server bind address, port, and advertised `/v1/models` ID (`serve`) |
 | `--api-key-file <PATH>` / `--cors-origin <ORIGIN>` | none / off | Constant-time Bearer / `x-api-key` auth on `/v1/*` and `/metrics` (plus `x-goog-api-key` / `?key=` on `/v1beta/*`); opt-in CORS |
 | `--lazy-start` | off | Listen immediately and load on the first inference request |
@@ -268,13 +273,14 @@ Qwen4 automatically uses buffered PLE reads with RAM-backed experts when the hos
 
 ### HTTP Endpoints (`extensa serve`)
 
-- `POST /v1/chat/completions` — OpenAI Chat Completions (SSE streaming with prefill `: keepalive` comments, `<think>` separation, `reasoning_effort`, streaming `tool_calls`, forced `tool_choice`, `response_format` JSON / JSON Schema, exact SSE `stop` sequences).
+- `POST /v1/chat/completions` — OpenAI Chat Completions (SSE streaming with prefill `: keepalive` comments, `<think>` separation, `reasoning_effort`, `n=K` group fork, `logprobs` / `top_logprobs`, streaming `tool_calls`, forced `tool_choice`, `response_format` JSON / JSON Schema with XGrammar-2 async Jump-Forward, exact SSE `stop` sequences).
 - `POST /v1/responses` — OpenAI Responses API (used by Codex CLI).
 - `POST /v1/messages` & `POST /v1/messages/count_tokens` — Anthropic Messages API (SSE event stream with prefill `: keepalive` comments, `thinking`, `output_config.effort`, streaming `tool_use` / `tool_result`, multimodal inputs, `x-api-key` auth).
 - **Gemini (`/v1beta`):** `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `GET /v1beta/models`, and `GET /v1beta/models/{model}` — Gemini content, inline images, function calls, and JSON schemas (`?alt=sse` for SSE or streamed JSON array; `x-goog-api-key` or `?key=` auth; point Gemini CLI at the server root with `GOOGLE_GEMINI_BASE_URL`; `thinkingLevel` overrides `thinkingBudget`: `-1` server default, `0` off, `1–1024` low, `1025–4096` medium, larger high; Qwen4 folds medium into high).
 - `POST /v1/tokenize` — Tokenize a `prompt` or `messages` payload (returns token IDs and count).
 - `POST /v1/cache/flush` & `POST /v1/cache/clear` — Flush dirty Radix Prefix Cache leaves to NVMe v3 disk cache, or clear RAM (and optional `{"disk": true}`) prefix caches.
 - `POST /v1/memory` — Cooperative VRAM lending (`{"lend_mib": N}`; enabled on backends wiring `hooks.lend_memory`, currently standalone `--vulkan`).
+- `POST /internal/lora/swap` — Experimental (`v1.2.0`, opt-in `--lora-hotswap`, loopback-only): hot-swap or revert a PEFT LoRA adapter in `< 9 ms` without restarting the server (bit-exact vs cold `--lora`).
 - `GET /v1/models` — Non-blocking model metadata plus `capabilities` (`version: 1`, `kv_vram_cap_pages`, `kv_page_tokens`; the two KV fields are `null` while asleep/unhealthy).
 - `GET /metrics` — Live JSON telemetry (VRAM slots, hit rates, speculation stats, prefix-cache dedup, `capabilities`).
 - `GET /health` · `GET /` — Non-blocking liveness and sleep-state probe.
@@ -311,7 +317,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full guide. Two easy ways to he
 
 - [`EXTENSA_STYLE.md`](EXTENSA_STYLE.md) — engineering principles, roofline rules, and verification discipline
 - [`README_ZH.md`](README_ZH.md) — 简体中文文档 (Simplified Chinese README)
-- [`docs/STABILITY.md`](docs/STABILITY.md) — frozen `v1.0.0` CLI/HTTP/fidelity contract plus `v1.1.0` Mistral 5 & experimental features
+- [`docs/STABILITY.md`](docs/STABILITY.md) — frozen `v1.0.0` CLI/HTTP/fidelity contract plus `v1.1.0` Mistral 5 & `v1.2.0` experimental batching/hot-swap features
 - [`docs/WINDOWS.md`](docs/WINDOWS.md) — native Windows (MSVC + Ninja + IOCP) build, run, and tuning guide
 - [`docs/ENV.md`](docs/ENV.md) — full `EXTENSA_*` environment variable reference
 - [`SECURITY.md`](SECURITY.md) — trust model, network exposure, and vulnerability reporting
