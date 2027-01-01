@@ -288,6 +288,7 @@ void Qwen4Engine::release() {
         std::string ignore_err;
         (void) cuda_stream_sync(dev_.moe_aux_stream, ignore_err);
     }
+    release_batch_pool();
     // Wave 5C unified spec graph teardown: destroy cached tail graphs + free the switch-only slots.
     if (unified_spec_graph_enabled() && (w5c_unified_rounds_ != 0u || w5c_graph_captures_ != 0u)) {
         std::fprintf(stderr, "[extensa] unified spec graph: rounds=%llu captures=%llu\n",
@@ -1466,6 +1467,7 @@ bool Qwen4Engine::reset(std::string& err) {
     assert_gpu_owner_thread();
     MutationGuard guard(seq_.engine_state, EngineState::Clean);
     if (!sync_commit_stream(err)) return false;
+    if (!release_all_batch_slots(err)) return false;
     if (!flush_deferred_borrowed_slots(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     promo_wait_recorded_ = false;
