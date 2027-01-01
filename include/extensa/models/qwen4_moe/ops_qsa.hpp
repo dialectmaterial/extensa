@@ -374,4 +374,62 @@ bool qsa_indexer_cascade_select_ragged(const float* idx_qk_batch_dev,
                                        void* stream,
                                        std::string& err);
 
+// Ragged multi-slot QSA prep across independent slots/positions in ONE launch (CUDA-graph safe).
+// Tokens with tok_positions_dev[t] < 0 are skipped as padded no-ops without touching any KV page.
+bool qsa_prep_qkv_rope_i8_ragged(const float* q_full_all_dev,
+                                 const float* k_in_all_dev,
+                                 const float* v_in_all_dev,
+                                 const float* q_norm_dev,
+                                 const float* k_norm_dev,
+                                 float* q_out_all_dev,
+                                 const int32_t* tok_positions_dev,
+                                 const int32_t* tok_rope_deltas_dev,
+                                 const QsaKvView* tok_kv_views_dev,
+                                 uint32_t total_tokens,
+                                 uint32_t h_q,
+                                 uint32_t h_kv,
+                                 uint32_t head_dim,
+                                 uint32_t n_rot,
+                                 float eps,
+                                 double rope_theta,
+                                 void* stream,
+                                 std::string& err);
+
+// Ragged multi-slot QSA MQA indexer key append across independent slots in ONE launch (CUDA-graph safe).
+// Slots with slot_positions_dev[s] < 0 or slot_tok_cnt_dev[s] == 0 are skipped as padded no-ops.
+bool qsa_indexer_append_k_ragged(const float* idx_qk_dev,
+                                 uint32_t idx_qk_stride,
+                                 uint32_t idx_k_off,
+                                 const float* idx_k_ln_dev,
+                                 float* const* slot_idx_tail_ptrs_dev,
+                                 const QsaKvView* slot_kv_views_dev,
+                                 const int32_t* slot_positions_dev,
+                                 const int32_t* slot_rope_deltas_dev,
+                                 const uint32_t* slot_tok_off_dev,
+                                 const uint32_t* slot_tok_cnt_dev,
+                                 uint32_t num_slots,
+                                 uint32_t idx_dim,
+                                 uint32_t n_rot,
+                                 float eps,
+                                 double rope_theta,
+                                 void* stream,
+                                 std::string& err);
+
+// Ragged multi-slot causal GQA decode + fused sigmoid gate across independent slots/positions in ONE launch.
+// Supports dense (pos + 1 <= budget) and sparse (pos + 1 > budget) per token, INT8 & INT4/NVFP4 KV.
+// Tokens with tok_positions_dev[t] < 0 are skipped as padded no-ops.
+bool qsa_gqa_decode_i8_gated_ragged(const float* q_all_dev,
+                                    const float* q_full_all_dev,
+                                    float* out_all_dev,
+                                    const int32_t* tok_positions_dev,
+                                    const QsaKvView* tok_kv_views_dev,
+                                    const int32_t* selected_cells_batch_dev,
+                                    int32_t budget,
+                                    uint32_t total_tokens,
+                                    uint32_t h_q,
+                                    uint32_t h_kv,
+                                    uint32_t head_dim,
+                                    void* stream,
+                                    std::string& err);
+
 }  // namespace extensa::models::qwen4_moe::kernels

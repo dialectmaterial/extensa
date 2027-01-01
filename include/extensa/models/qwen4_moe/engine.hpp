@@ -205,6 +205,15 @@ public:
 
     // Continuous-batching and zero-restart LoRA hot-swap hooks (bound automatically by bind_serve_engine).
     uint32_t max_concurrency() const noexcept;
+    uint32_t AdaptiveDraftWidth(uint32_t active_c) const noexcept {
+        return BatchPolicy::adaptive_draft_width(active_c, spec_window_);
+    }
+    uint32_t adaptive_draft_width(uint32_t active_c) const noexcept {
+        return AdaptiveDraftWidth(active_c);
+    }
+    uint32_t active_batch_slots() const noexcept;
+    uint64_t batch_vram_bytes() const noexcept;
+    int32_t slot_pos(uint32_t slot_id) const noexcept;
     bool batch_acquire_slot(uint32_t& out_slot_id, std::string& err);
     bool batch_fork(uint32_t src_slot_id, uint32_t count, std::vector<uint32_t>& out_slot_ids, std::string& err);
     bool batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out, std::string& err);
@@ -1075,6 +1084,16 @@ private:
 
     // Reusable host logits buffer (only used when temperature > 0)
     std::vector<float> h_logits_;
+
+    // Lazy multi-slot continuous-batching state (nullptr at init() -> 0 extra VRAM at C=1).
+    struct BatchRuntimeState;
+    struct BatchRuntimeDeleter {
+        void operator()(BatchRuntimeState* p) const noexcept;
+    };
+    std::unique_ptr<BatchRuntimeState, BatchRuntimeDeleter> batch_;
+    void release_batch_pool();
+    bool release_all_batch_slots(std::string& err);
+    bool is_all_vram_batch_eligible() const noexcept;
 
     bool ensure_device_join_arena(std::string& err);
 };
