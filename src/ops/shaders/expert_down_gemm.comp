@@ -1,11 +1,14 @@
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifndef VK_NO_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#include "compat.glsl"
 #include "layer_refs.glsl"
 #include "nvfp4_common.glsl"
 layout(local_size_x = 128) in;
@@ -15,8 +18,8 @@ layout(push_constant) uniform Push { Vec4s x; F32s y; Plan plan; } pc;
 #include "gemm_common.glsl"
 
 void main() {
-    uint u = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
-    uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * ROWS;
+    uint u = gl_WorkGroupID.y, lane = SG_LANE;
+    uint row0 = (gl_WorkGroupID.x * 4u + SG_GROUP) * ROWS;
     uvec2 addr = pc.plan.experts[u];
     U32s w = U32s(addr);  // Qwen4A3BShape expert slot, in words
     float down_scale = uintBitsToFloat(w.v[442368u + 5u]) * HIDDEN_UP;
@@ -27,7 +30,7 @@ void main() {
         [[unroll]] for (uint p = 0u; p < 2u; ++p) {
             uint g = 16u * p + (lane >> 1);
             words[2u * r + p] = w.v[294912u + (row0 + r) * 64u + p * 32u + lane];
-            scale[2u * r + p] = decode_ue4m3((subgroupShuffle(scales, g >> 2) >> ((g & 3u) << 3)) & 255u) * down_scale;
+            scale[2u * r + p] = decode_ue4m3((sgShuffle(scales, g >> 2) >> ((g & 3u) << 3)) & 255u) * down_scale;
         }
     }
     uint first = pc.plan.first[u], count = pc.plan.count[u];

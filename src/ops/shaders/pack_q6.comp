@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 #include "q6_common.glsl"
 
 layout(local_size_x = 32) in;
@@ -28,7 +29,7 @@ uint encode_scale(float s) {
 
 void main() {
     uint row = gl_WorkGroupID.x;
-    uint lane = gl_SubgroupInvocationID;
+    uint lane = SG_LANE;
     uint first = row * pairs;
     uint count = pairs / 512u;
     float peak = 0.0;
@@ -36,7 +37,7 @@ void main() {
         vec2 a = abs(bf16_pair(weights[first + j]));
         peak = max(peak, max(a.x, a.y));
     }
-    peak = subgroupMax(peak);
+    peak = sgMax(peak);
     float scale = peak > 0.0 ? max(peak / (31.0 * 256.0), 1e-30) : 1.0;
     if (lane == 0u) {
         if (row == 0u) blocks_per_row = count;
@@ -57,7 +58,7 @@ void main() {
         float group_scale = decode_scale(code);
         uint scales = 0u;
         for (uint i = 0; i < 4; ++i)
-            scales |= subgroupShuffle(code, (lane & ~3u) + i) << (8u * i);
+            scales |= sgShuffle(code, (lane & ~3u) + i) << (8u * i);
         if ((lane & 3u) == 0u) data[base + SCALE_OFFSET + lane / 4u] = scales;
 
         for (uint h = 0; h < 2; ++h) {

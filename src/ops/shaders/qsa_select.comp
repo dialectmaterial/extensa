@@ -2,6 +2,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 #define LOCAL_SIZE 256
 #include "qsa_common.glsl"
 
@@ -16,7 +17,7 @@ uint total_above() {
 // Keep exactly the highest scores for one token. Equal scores favour the lower
 // block, and the output is ascending.
 void main() {
-    uint t = gl_WorkGroupID.x, len = position + t + 1u, group = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint t = gl_WorkGroupID.x, len = position + t + 1u, group = SG_GROUP, lane = SG_LANE;
     if (len <= BUDGET) return;
     uint blocks = len >> 2, need = (BUDGET - (len & 3u)) >> 2;
     // Each subgroup owns one contiguous range of blocks.
@@ -30,7 +31,7 @@ void main() {
     for (int bit = 30; bit >= 0; --bit) {
         uint candidate = threshold | (1u << bit), n = 0u;
         for (uint r = 0; r < rows; ++r) n += uint(SCORE_BITS(first + r * 32u) >= candidate);
-        n = subgroupAdd(n);
+        n = sgAdd(n);
         if (lane == 0u) above[group] = n;
         barrier();
         if (total_above() >= need) threshold = candidate;
@@ -43,8 +44,8 @@ void main() {
         gt += uint(s > threshold);
         eq += uint(b < blocks && s == threshold);
     }
-    gt = subgroupAdd(gt);
-    eq = subgroupAdd(eq);
+    gt = sgAdd(gt);
+    eq = sgAdd(eq);
     if (lane == 0u) {
         above[group] = gt;
         equal[group] = eq;
@@ -59,9 +60,9 @@ void main() {
     for (uint r = 0; r < rows; ++r) {
         uint b = first + r * 32u, s = SCORE_BITS(b);
         bool tie = b < blocks && s == threshold;
-        uint ties = subgroupAdd(uint(tie)), tie_rank = subgroupExclusiveAdd(uint(tie));
+        uint ties = sgAdd(uint(tie)), tie_rank = sgExclusiveAdd(uint(tie));
         bool take = s > threshold || (tie && tie_rank < quota);
-        uint rank = subgroupExclusiveAdd(uint(take)), taken = subgroupAdd(uint(take));
+        uint rank = sgExclusiveAdd(uint(take)), taken = sgAdd(uint(take));
         if (take) pc.selected.v[t * BLOCKS + at + rank] = b;
         quota -= min(ties, quota);
         at += taken;

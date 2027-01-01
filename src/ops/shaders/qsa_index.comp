@@ -3,12 +3,13 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 #include "qsa_common.glsl"
 
 vec4 normalize_rotate(vec4 v, vec4 gain, uvec3 place) {
-    uint lane = gl_SubgroupInvocationID;
-    v *= inversesqrt(subgroupAdd(dot(v, v)) / 128.0 + eps) * gain;
-    vec4 partner = subgroupShuffle(v, lane ^ 8u);
+    uint lane = SG_LANE;
+    v *= inversesqrt(sgAdd(dot(v, v)) / 128.0 + eps) * gain;
+    vec4 partner = sgShuffle(v, lane ^ 8u);
     if (lane < 16u) {
         vec4 angle = rope_angle(place, lane & 7u);
         v = v * cos(angle) + (lane < 8u ? -partner : partner) * sin(angle);
@@ -19,7 +20,7 @@ vec4 normalize_rotate(vec4 v, vec4 gain, uvec3 place) {
 // Workgroup 0 appends the window's index keys. The others prepare one index
 // query head each.
 void main() {
-    uint lane = gl_SubgroupInvocationID;
+    uint lane = SG_LANE;
     if (gl_WorkGroupID.x > 0u) {
         uint i = gl_WorkGroupID.x - 1u, t = i / 4u, head = i & 3u;
         vec4 q = pc.index_qk.v[t * 160u + head * 32u + lane];

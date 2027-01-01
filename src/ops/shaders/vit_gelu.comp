@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 // x = gelu(x + bias), on rows of `dim` vec4. The blocks use the tanh form of
 // GELU, the merger the exact one.
 layout(local_size_x = 32) in;

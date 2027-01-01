@@ -1,11 +1,14 @@
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifndef VK_NO_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#include "compat.glsl"
 #include "layer_refs.glsl"
 #include "nvfp4_common.glsl"
 layout(local_size_x = 128) in;
@@ -16,8 +19,8 @@ layout(push_constant) uniform Push { Vec4s x; F32s y; Plan plan; } pc;
 #include "gemm_common.glsl"
 
 void main() {
-    uint u = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
-    uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * (ROWS / 2u);
+    uint u = gl_WorkGroupID.y, lane = SG_LANE;
+    uint row0 = (gl_WorkGroupID.x * 4u + SG_GROUP) * (ROWS / 2u);
     uvec2 addr = pc.plan.experts[u];
     U32s w = U32s(addr);  // Qwen4A3BShape expert slot, in words
     float gate_scale = uintBitsToFloat(w.v[442368u + 1u]), up_scale = uintBitsToFloat(w.v[442368u + 3u]);
@@ -43,7 +46,7 @@ void main() {
             [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
                 uint word = w.v[data[r] + p * 32u];
                 f16vec4 wa = decode_e2m1x4(word), wb = decode_e2m1x4(word >> 16);
-                float scale = decode_ue4m3((subgroupShuffle(scales[r], g >> 2) >> shift) & 255u);
+                float scale = decode_ue4m3((sgShuffle(scales[r], g >> 2) >> shift) & 255u);
                 [[unroll]] for (uint t = 0u; t < TOKENS; ++t)
                     sum[r * TOKENS + t] = fma(dot8(wa, wb, xa[t], xb[t]), scale, sum[r * TOKENS + t]);
             }

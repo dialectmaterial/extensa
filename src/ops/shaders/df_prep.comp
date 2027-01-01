@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 #include "df_common.glsl"
 layout(local_size_x = 32) in;
 
@@ -15,13 +16,13 @@ uvec2 to_bf16(vec4 v) {
 // Normalize and rotate one query head, or one key head which then goes to the
 // ring with its values.
 void main() {
-    uint lane = gl_SubgroupInvocationID, head = gl_WorkGroupID.x + pc.first_head, t = gl_WorkGroupID.y;
+    uint lane = SG_LANE, head = gl_WorkGroupID.x + pc.first_head, t = gl_WorkGroupID.y;
     uint pos = pc.position + t;
     bool is_q = head < 16u;
     vec4 a = is_q ? pc.q.v[(t * 16u + head) * 32u + lane] : pc.kv.v[(t * 4u + head - 16u) * 32u + lane];
-    a *= inversesqrt(subgroupAdd(dot(a, a)) / 128.0 + pc.eps) * (is_q ? pc.params.q_gain[lane] : pc.params.k_gain[lane]);
+    a *= inversesqrt(sgAdd(dot(a, a)) / 128.0 + pc.eps) * (is_q ? pc.params.q_gain[lane] : pc.params.k_gain[lane]);
     // RoPE pairs dimensions [0, 64) with [64, 128).
-    vec4 partner = subgroupShuffle(a, lane ^ 16u);
+    vec4 partner = sgShuffle(a, lane ^ 16u);
     uvec4 carry, low;
     umulExtended(uvec4(pos), pc.params.turn_lo[lane & 15u], carry, low);
     vec4 angle = vec4(ivec4(pos * pc.params.turn_hi[lane & 15u] + carry)) * (6.283185307179586 / 4294967296.0);

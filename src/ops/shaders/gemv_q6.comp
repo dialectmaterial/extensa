@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#include "compat.glsl"
 #include "q6_common.glsl"
 
 layout(local_size_x = 32) in;
@@ -30,7 +31,7 @@ void main() {
     uint row = gl_WorkGroupID.x;
     uint token = gl_WorkGroupID.y;
     uint rows = gl_NumWorkGroups.x;
-    uint lane = gl_SubgroupInvocationID;
+    uint lane = SG_LANE;
     float sum = 0.0;
     // All loads of a block are issued at once, see gemv_bf16.
     for (uint b = 0; b < blocks_per_row; ++b) {
@@ -53,7 +54,7 @@ void main() {
             }
         }
     }
-    float total = subgroupAdd(sum);
+    float total = sgAdd(sum);
     if (lane == 0u)
         ys[token * rows + row] = total * uintBitsToFloat(data[rows * blocks_per_row * BLOCK_WORDS + row]);
 }
