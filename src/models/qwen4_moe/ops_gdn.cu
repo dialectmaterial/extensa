@@ -1,5 +1,6 @@
 #include "ops_common.cuh"
 #include "../../ops/gemv_common.cuh"
+#include "extensa/core/dispatch_counters.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
@@ -3597,66 +3598,547 @@ bool gdn_conv_silu_preprocess_window(float* hist_dev,
                                  tree);
 }
 
-bool gdn_conv_silu_preprocess_ragged(const RaggedGdnSlotTable& /*slots*/,
-                                     const float* /*qkv_in_dev*/,
-                                     const float* /*conv_w_dev*/,
-                                     float* /*qkv_out_dev*/,
-                                     const float* /*alpha_dev*/,
-                                     const float* /*beta_in_dev*/,
-                                     const float* /*dt_bias_dev*/,
-                                     const float* /*a_negexp_dev*/,
-                                     float* /*gate_out_dev*/,
-                                     float* /*beta_out_dev*/,
-                                     uint32_t /*total_tokens*/,
-                                     uint32_t /*qkv_stride*/,
-                                     uint32_t /*key_dim*/,
-                                     uint32_t /*h_k*/,
-                                     uint32_t /*h_v*/,
-                                     uint32_t /*head_dim*/,
-                                     float /*eps*/,
-                                     void* /*stream*/,
+namespace {
+
+// Multi-slot ragged 4-tap causal conv1d + SiLU + Q/K L2-norm + alpha/beta preprocess.
+// Grid: dim3(n_total_heads + 1u, num_slots), Block: 32 (1 warp per (head, slot)).
+// Matches gdn_conv_silu_preprocess_warp_kernel bit-for-bit; safe for in-place qkv/gate/beta aliasing.
+__global__ void __launch_bounds__(32)
+gdn_conv_silu_preprocess_ragged_kernel(float* const* __restrict__ conv_hist_ptrs,
+                                       const uint32_t* __restrict__ slot_token_off,
+                                       const uint32_t* __restrict__ slot_token_cnt,
+                                       const float* qkv_in,
+                                       const float* __restrict__ conv_w,
+                                       float* qkv_out,
+                                       const float* alpha,
+                                       const float* beta_in,
+                                       const float* __restrict__ dt_bias,
+                                       const float* __restrict__ a_negexp,
+                                       float* gate_out,
+                                       float* beta_out,
+                                       uint32_t qkv_stride,
+                                       uint32_t n_qk_heads,
+                                       uint32_t n_total_heads,
+                                       uint32_t h_v,
+                                       float eps) {
+    const uint32_t wid = blockIdx.x;
+    const uint32_t slot = blockIdx.y;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t tok_cnt = slot_token_cnt[slot];
+    if (tok_cnt == 0u) return;
+    const uint32_t tok_off = slot_token_off[slot];
+
+    if (wid == n_total_heads) {
+        if (h_v <= 32u) {
+            if (lane < h_v) {
+                const float dtb = dt_bias[lane];
+                const float aneg = a_negexp[lane];
+                for (uint32_t i = 0u; i < tok_cnt; ++i) {
+                    const size_t idx = static_cast<size_t>(tok_off + i) * h_v + lane;
+                    const float a = alpha[idx];
+                    const float b = beta_in[idx];
+                    beta_out[idx] = sigmoidf(b);
+                    const float v = a + dtb;
+                    const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+                    gate_out[idx] = sp * aneg;
+                }
+            }
+        } else {
+            for (uint32_t i = 0u; i < tok_cnt; ++i) {
+                const size_t base = static_cast<size_t>(tok_off + i) * h_v;
+                for (uint32_t hv = lane; hv < h_v; hv += 32u) {
+                    const size_t idx = base + hv;
+                    const float a = alpha[idx];
+                    const float b = beta_in[idx];
+                    beta_out[idx] = sigmoidf(b);
+                    const float v = a + dt_bias[hv];
+                    const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+                    gate_out[idx] = sp * a_negexp[hv];
+                }
+            }
+        }
+        return;
+    }
+
+    const uint32_t c0 = wid * 128u + lane;
+    const float* wp0 = conv_w + static_cast<size_t>(c0 + 0u) * 4u;
+    const float* wp1 = conv_w + static_cast<size_t>(c0 + 32u) * 4u;
+    const float* wp2 = conv_w + static_cast<size_t>(c0 + 64u) * 4u;
+    const float* wp3 = conv_w + static_cast<size_t>(c0 + 96u) * 4u;
+    const float cw0x = wp0[0], cw0y = wp0[1], cw0z = wp0[2], cw0w = wp0[3];
+    const float cw1x = wp1[0], cw1y = wp1[1], cw1z = wp1[2], cw1w = wp1[3];
+    const float cw2x = wp2[0], cw2y = wp2[1], cw2z = wp2[2], cw2w = wp2[3];
+    const float cw3x = wp3[0], cw3y = wp3[1], cw3z = wp3[2], cw3w = wp3[3];
+
+    float* hist = conv_hist_ptrs[slot];
+    float* hp0 = hist + static_cast<size_t>(c0 + 0u) * 3u;
+    float* hp1 = hist + static_cast<size_t>(c0 + 32u) * 3u;
+    float* hp2 = hist + static_cast<size_t>(c0 + 64u) * 3u;
+    float* hp3 = hist + static_cast<size_t>(c0 + 96u) * 3u;
+    float h0_0 = hp0[0], h0_1 = hp0[1], h0_2 = hp0[2];
+    float h1_0 = hp1[0], h1_1 = hp1[1], h1_2 = hp1[2];
+    float h2_0 = hp2[0], h2_1 = hp2[1], h2_2 = hp2[2];
+    float h3_0 = hp3[0], h3_1 = hp3[1], h3_2 = hp3[2];
+
+    const bool do_l2 = (wid < n_qk_heads);
+
+    for (uint32_t i = 0u; i < tok_cnt; ++i) {
+        const size_t off = static_cast<size_t>(tok_off + i) * qkv_stride + c0;
+        const float v0 = qkv_in[off + 0u];
+        const float v1 = qkv_in[off + 32u];
+        const float v2 = qkv_in[off + 64u];
+        const float v3 = qkv_in[off + 96u];
+
+        const float s0 = fmaf(h0_0, cw0x, fmaf(h0_1, cw0y, fmaf(h0_2, cw0z, v0 * cw0w)));
+        const float s1 = fmaf(h1_0, cw1x, fmaf(h1_1, cw1y, fmaf(h1_2, cw1z, v1 * cw1w)));
+        const float s2 = fmaf(h2_0, cw2x, fmaf(h2_1, cw2y, fmaf(h2_2, cw2z, v2 * cw2w)));
+        const float s3 = fmaf(h3_0, cw3x, fmaf(h3_1, cw3y, fmaf(h3_2, cw3z, v3 * cw3w)));
+
+        float y0 = s0 * sigmoidf(s0);
+        float y1 = s1 * sigmoidf(s1);
+        float y2 = s2 * sigmoidf(s2);
+        float y3 = s3 * sigmoidf(s3);
+
+        h0_0 = h0_1; h0_1 = h0_2; h0_2 = v0;
+        h1_0 = h1_1; h1_1 = h1_2; h1_2 = v1;
+        h2_0 = h2_1; h2_1 = h2_2; h2_2 = v2;
+        h3_0 = h3_1; h3_1 = h3_2; h3_2 = v3;
+
+        if (do_l2) {
+            float sq = fmaf(y0, y0, fmaf(y1, y1, fmaf(y2, y2, y3 * y3)));
+            sq = warp_sum(sq);
+            const float inv = rsqrtf(sq + eps);
+            y0 *= inv;
+            y1 *= inv;
+            y2 *= inv;
+            y3 *= inv;
+        }
+        qkv_out[off + 0u] = y0;
+        qkv_out[off + 32u] = y1;
+        qkv_out[off + 64u] = y2;
+        qkv_out[off + 96u] = y3;
+    }
+
+    hp0[0] = h0_0; hp0[1] = h0_1; hp0[2] = h0_2;
+    hp1[0] = h1_0; hp1[1] = h1_1; hp1[2] = h1_2;
+    hp2[0] = h2_0; hp2[1] = h2_1; hp2[2] = h2_2;
+    hp3[0] = h3_0; hp3[1] = h3_1; hp3[2] = h3_2;
+}
+
+// Multi-slot ragged GDN recurrent step supporting both transposed FP16 state and LeapQuant FP8 state.
+// Grid: dim3(h_v, num_slots), Block: 512 (32 half-warps x 4 dv rows = all 128 dv rows in 1 CTA).
+// All recurrence arithmetic runs in FP32 registers; optional fused RMSNorm * gamma * sigmoid(z) is in-place safe.
+template <bool IsFp8, bool FuseNormGate>
+__global__ void __launch_bounds__(512, 1)
+gdn_recurrent_ragged_kernel(void* const* __restrict__ state_ptrs,
+                            float* const* __restrict__ state_scale_ptrs,
+                            const uint32_t* __restrict__ slot_token_off,
+                            const uint32_t* __restrict__ slot_token_cnt,
+                            const float* __restrict__ qkv,
+                            const float* __restrict__ gate,
+                            const float* __restrict__ beta,
+                            float* out,
+                            const float* z,
+                            const float* __restrict__ gamma,
+                            float eps,
+                            uint32_t qkv_stride,
+                            uint32_t key_dim,
+                            uint32_t h_v,
+                            uint32_t ratio_v_per_k) {
+    constexpr uint32_t S = 128u;
+    constexpr float kQScale = 0.08838834764831844f;
+    const uint32_t head = blockIdx.x;
+    const uint32_t slot = blockIdx.y;
+    const uint32_t tok_cnt = slot_token_cnt[slot];
+    if (tok_cnt == 0u) return;
+    const uint32_t tok_off = slot_token_off[slot];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t hwid = tid >> 4;       // 0..31 -> 4 dv rows/half-warp
+    const uint32_t lane = tid & 31u;
+    const uint32_t hw_base = lane & 16u;  // 0 or 16
+    const uint32_t l16 = lane & 15u;      // 0..15 -> 8 dk elements/lane
+    const uint32_t dv0 = hwid * 4u;
+    const uint32_t dk0 = l16 * 8u;
+    const uint32_t qh = head / ratio_v_per_k;
+
+    __shared__ alignas(16) float s_o[FuseNormGate ? S : 1];
+
+    float4 g_w = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const bool z_aligned16 = FuseNormGate &&
+                             (((reinterpret_cast<uintptr_t>(z) | reinterpret_cast<uintptr_t>(gamma) |
+                                reinterpret_cast<uintptr_t>(out)) & 15u) == 0u);
+    if constexpr (FuseNormGate) {
+        if (tid < 32u) {
+            if (z_aligned16) {
+                g_w = reinterpret_cast<const float4*>(gamma)[tid];
+            } else {
+                const float* gp = gamma + tid * 4u;
+                g_w = make_float4(gp[0], gp[1], gp[2], gp[3]);
+            }
+        }
+    }
+
+    float4 s0[4], s1[4];
+    uint8_t* row_base_fp8 = nullptr;
+    float* sc_base_fp8 = nullptr;
+    uint16_t* row_base_f16 = nullptr;
+
+    if constexpr (IsFp8) {
+        uint8_t* state_fp8 = static_cast<uint8_t*>(state_ptrs[slot]);
+        float* state_sc = state_scale_ptrs[slot];
+        row_base_fp8 = state_fp8 + (static_cast<size_t>(head) * S + dv0) * S;
+        sc_base_fp8 = state_sc + static_cast<size_t>(head) * S + dv0;
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const float sc = sc_base_fp8[r];
+            const uint2 raw = reinterpret_cast<const uint2*>(row_base_fp8 + static_cast<size_t>(r) * S)[l16];
+            const float2 f0 = ::extensa::ops::detail::fp8x2_to_f32x2(static_cast<uint16_t>(raw.x & 0xFFFFu));
+            const float2 f1 = ::extensa::ops::detail::fp8x2_to_f32x2(static_cast<uint16_t>(raw.x >> 16));
+            const float2 f2 = ::extensa::ops::detail::fp8x2_to_f32x2(static_cast<uint16_t>(raw.y & 0xFFFFu));
+            const float2 f3 = ::extensa::ops::detail::fp8x2_to_f32x2(static_cast<uint16_t>(raw.y >> 16));
+            s0[r] = make_float4(f0.x * sc, f0.y * sc, f1.x * sc, f1.y * sc);
+            s1[r] = make_float4(f2.x * sc, f2.y * sc, f3.x * sc, f3.y * sc);
+        }
+    } else {
+        uint16_t* state_f16 = static_cast<uint16_t*>(state_ptrs[slot]);
+        row_base_f16 = state_f16 + (static_cast<size_t>(head) * S + dv0) * S;
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint4 raw = reinterpret_cast<const uint4*>(row_base_f16 + static_cast<size_t>(r) * S)[l16];
+            s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+            s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+        }
+    }
+
+    for (uint32_t i = 0u; i < tok_cnt; ++i) {
+        const uint32_t t = tok_off + i;
+        const float* qt = qkv + static_cast<size_t>(t) * qkv_stride;
+        const float* kp = qt + key_dim + static_cast<size_t>(qh) * S + dk0;
+        const float4 k0 = *reinterpret_cast<const float4*>(kp);
+        const float4 k1 = *reinterpret_cast<const float4*>(kp + 4u);
+        const float v_mine = qt[2u * key_dim + static_cast<size_t>(head) * S + dv0 + (l16 >> 2)];
+        float4 q0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 q1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (out != nullptr) {
+            const float* qp = qt + static_cast<size_t>(qh) * S + dk0;
+            q0 = *reinterpret_cast<const float4*>(qp);
+            q1 = *reinterpret_cast<const float4*>(qp + 4u);
+        }
+
+        const float g_val = expf(gate[static_cast<size_t>(t) * h_v + head]);
+        const float b_val = beta[static_cast<size_t>(t) * h_v + head];
+
+        float kv_p[4];
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            kv_p[r] = fmaf(s0[r].x, k0.x, fmaf(s0[r].y, k0.y, fmaf(s0[r].z, k0.z, fmaf(s0[r].w, k0.w,
+                      fmaf(s1[r].x, k1.x, fmaf(s1[r].y, k1.y, fmaf(s1[r].z, k1.z, s1[r].w * k1.w)))))));
+        }
+        const float kv_mine = reduce4_halfwarp(kv_p[0], kv_p[1], kv_p[2], kv_p[3], l16);
+        const float d_mine = (v_mine - g_val * kv_mine) * b_val;
+        float d_arr[4];
+        d_arr[0] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 0u));
+        d_arr[1] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 4u));
+        d_arr[2] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 8u));
+        d_arr[3] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 12u));
+
+        float o_p[4];
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const float dr = d_arr[r];
+            s0[r].x = fmaf(k0.x, dr, s0[r].x * g_val);
+            s0[r].y = fmaf(k0.y, dr, s0[r].y * g_val);
+            s0[r].z = fmaf(k0.z, dr, s0[r].z * g_val);
+            s0[r].w = fmaf(k0.w, dr, s0[r].w * g_val);
+            s1[r].x = fmaf(k1.x, dr, s1[r].x * g_val);
+            s1[r].y = fmaf(k1.y, dr, s1[r].y * g_val);
+            s1[r].z = fmaf(k1.z, dr, s1[r].z * g_val);
+            s1[r].w = fmaf(k1.w, dr, s1[r].w * g_val);
+            if (out != nullptr) {
+                o_p[r] = fmaf(s0[r].x, q0.x, fmaf(s0[r].y, q0.y, fmaf(s0[r].z, q0.z, fmaf(s0[r].w, q0.w,
+                         fmaf(s1[r].x, q1.x, fmaf(s1[r].y, q1.y, fmaf(s1[r].z, q1.z, s1[r].w * q1.w)))))));
+            }
+        }
+
+        if (out != nullptr) {
+            const float o_mine = reduce4_halfwarp(o_p[0], o_p[1], o_p[2], o_p[3], l16);
+            if constexpr (FuseNormGate) {
+                if ((l16 & 3u) == 0u) {
+                    s_o[dv0 + (l16 >> 2)] = o_mine * kQScale;
+                }
+                __syncthreads();
+                if (tid < 32u) {
+                    const float4 a = reinterpret_cast<const float4*>(s_o)[tid];
+                    float sum_sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, a.w * a.w)));
+                    sum_sq = warp_sum(sum_sq);
+                    const float inv_rms = rsqrtf(sum_sq * (1.0f / 128.0f) + eps);
+                    const size_t base = (static_cast<size_t>(t) * h_v + head) * S;
+                    if (z_aligned16) {
+                        const float4 zv = reinterpret_cast<const float4*>(z + base)[tid];
+                        float4 ov;
+                        ov.x = (a.x * inv_rms * g_w.x) * sigmoidf(zv.x);
+                        ov.y = (a.y * inv_rms * g_w.y) * sigmoidf(zv.y);
+                        ov.z = (a.z * inv_rms * g_w.z) * sigmoidf(zv.z);
+                        ov.w = (a.w * inv_rms * g_w.w) * sigmoidf(zv.w);
+                        reinterpret_cast<float4*>(out + base)[tid] = ov;
+                    } else {
+                        const float* zp = z + base + tid * 4u;
+                        float* op = out + base + tid * 4u;
+                        op[0] = (a.x * inv_rms * g_w.x) * sigmoidf(zp[0]);
+                        op[1] = (a.y * inv_rms * g_w.y) * sigmoidf(zp[1]);
+                        op[2] = (a.z * inv_rms * g_w.z) * sigmoidf(zp[2]);
+                        op[3] = (a.w * inv_rms * g_w.w) * sigmoidf(zp[3]);
+                    }
+                }
+                if (i + 1u < tok_cnt) __syncthreads();
+            } else {
+                if ((l16 & 3u) == 0u) {
+                    out[(static_cast<size_t>(t) * h_v + head) * S + dv0 + (l16 >> 2)] = o_mine * kQScale;
+                }
+            }
+        }
+    }
+
+    if constexpr (IsFp8) {
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            float amax = fmaxf(fmaxf(fmaxf(fabsf(s0[r].x), fabsf(s0[r].y)), fmaxf(fabsf(s0[r].z), fabsf(s0[r].w))),
+                               fmaxf(fmaxf(fabsf(s1[r].x), fabsf(s1[r].y)), fmaxf(fabsf(s1[r].z), fabsf(s1[r].w))));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            const float new_sc = fmaxf(amax / 448.0f, 1e-12f);
+            const float inv_sc = 1.0f / new_sc;
+            const uint32_t p0 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s0[r].x * inv_sc, s0[r].y * inv_sc));
+            const uint32_t p1 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s0[r].z * inv_sc, s0[r].w * inv_sc));
+            const uint32_t p2 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s1[r].x * inv_sc, s1[r].y * inv_sc));
+            const uint32_t p3 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s1[r].z * inv_sc, s1[r].w * inv_sc));
+            reinterpret_cast<uint2*>(row_base_fp8 + static_cast<size_t>(r) * S)[l16] =
+                make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));
+            if (l16 == 0u) {
+                sc_base_fp8[r] = new_sc;
+            }
+        }
+    } else {
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
+            const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
+            reinterpret_cast<uint4*>(row_base_f16 + static_cast<size_t>(r) * S)[l16] =
+                make_uint4(lo.x, lo.y, hi.x, hi.y);
+        }
+    }
+}
+
+// Coalesced zero-spill FP16 -> LeapQuant FP8-E4M3 GDN state conversion (8 rows/CTA, 1 half-warp/row).
+__global__ void __launch_bounds__(128)
+gdn_state_f16_to_fp8_kernel(const uint16_t* __restrict__ src_f16,
+                            uint8_t* __restrict__ dst_fp8,
+                            float* __restrict__ dst_scales,
+                            uint32_t total_rows) {
+    constexpr uint32_t S = 128u;
+    const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 4);
+    if (row >= total_rows) return;
+    const uint32_t l16 = threadIdx.x & 15u;
+
+    const uint4 raw = reinterpret_cast<const uint4*>(src_f16 + static_cast<size_t>(row) * S)[l16];
+    const float4 s0 = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+    const float4 s1 = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(s0.x), fabsf(s0.y)), fmaxf(fabsf(s0.z), fabsf(s0.w))),
+                       fmaxf(fmaxf(fabsf(s1.x), fabsf(s1.y)), fmaxf(fabsf(s1.z), fabsf(s1.w))));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+
+    const float scale = fmaxf(amax / 448.0f, 1e-12f);
+    const float inv_scale = 1.0f / scale;
+    const uint32_t p0 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s0.x * inv_scale, s0.y * inv_scale));
+    const uint32_t p1 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s0.z * inv_scale, s0.w * inv_scale));
+    const uint32_t p2 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s1.x * inv_scale, s1.y * inv_scale));
+    const uint32_t p3 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s1.z * inv_scale, s1.w * inv_scale));
+
+    reinterpret_cast<uint2*>(dst_fp8 + static_cast<size_t>(row) * S)[l16] =
+        make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));
+    if (l16 == 0u) {
+        dst_scales[row] = scale;
+    }
+}
+
+// Coalesced zero-spill LeapQuant FP8-E4M3 -> FP16 GDN state conversion (8 rows/CTA, 1 half-warp/row).
+__global__ void __launch_bounds__(128)
+gdn_state_fp8_to_f16_kernel(const uint8_t* __restrict__ src_fp8,
+                            const float* __restrict__ src_scales,
+                            uint16_t* __restrict__ dst_f16,
+                            uint32_t total_rows) {
+    constexpr uint32_t S = 128u;
+    const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 4);
+    if (row >= total_rows) return;
+    const uint32_t l16 = threadIdx.x & 15u;
+
+    const float sc = src_scales[row];
+    const uint2 raw = reinterpret_cast<const uint2*>(src_fp8 + static_cast<size_t>(row) * S)[l16];
+    const float2 f0 = ::extensa::ops::detail::fp8x2_to_f32x2(static_cast<uint16_t>(raw.x & 0xFFFFu));
+    const float2 f1 = ::extensa::ops::detail::fp8x2_to_f32x2(static_cast<uint16_t>(raw.x >> 16));
+    const float2 f2 = ::extensa::ops::detail::fp8x2_to_f32x2(static_cast<uint16_t>(raw.y & 0xFFFFu));
+    const float2 f3 = ::extensa::ops::detail::fp8x2_to_f32x2(static_cast<uint16_t>(raw.y >> 16));
+    const float4 s0 = make_float4(f0.x * sc, f0.y * sc, f1.x * sc, f1.y * sc);
+    const float4 s1 = make_float4(f2.x * sc, f2.y * sc, f3.x * sc, f3.y * sc);
+
+    const uint2 lo = pack_f32x4_f16x4_u2(s0);
+    const uint2 hi = pack_f32x4_f16x4_u2(s1);
+    reinterpret_cast<uint4*>(dst_f16 + static_cast<size_t>(row) * S)[l16] =
+        make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
+}  // namespace
+
+bool gdn_conv_silu_preprocess_ragged(const RaggedGdnSlotTable& slots,
+                                     const float* qkv_in_dev,
+                                     const float* conv_w_dev,
+                                     float* qkv_out_dev,
+                                     const float* alpha_dev,
+                                     const float* beta_in_dev,
+                                     const float* dt_bias_dev,
+                                     const float* a_negexp_dev,
+                                     float* gate_out_dev,
+                                     float* beta_out_dev,
+                                     uint32_t total_tokens,
+                                     uint32_t qkv_stride,
+                                     uint32_t key_dim,
+                                     uint32_t h_k,
+                                     uint32_t h_v,
+                                     uint32_t head_dim,
+                                     float eps,
+                                     void* stream,
                                      std::string& err) {
-    err = "gdn_conv_silu_preprocess_ragged: not yet implemented";
-    return false;
+    if (slots.num_slots == 0u || total_tokens == 0u) return true;
+    if (head_dim != 128u || key_dim != h_k * head_dim || (qkv_stride % head_dim) != 0u) {
+        err = "gdn_conv_silu_preprocess_ragged requires head_dim==128, key_dim==h_k*128, qkv_stride%128==0";
+        return false;
+    }
+    if (!slots.conv_hist_ptrs || !slots.slot_token_off || !slots.slot_token_cnt ||
+        !qkv_in_dev || !conv_w_dev || !qkv_out_dev || !alpha_dev || !beta_in_dev ||
+        !dt_bias_dev || !a_negexp_dev || !gate_out_dev || !beta_out_dev) {
+        err = "gdn_conv_silu_preprocess_ragged: null pointer argument";
+        return false;
+    }
+    const uint32_t n_total_heads = qkv_stride / head_dim;
+    const uint32_t n_qk_heads = 2u * h_k;
+    const dim3 grid(n_total_heads + 1u, slots.num_slots);
+    gdn_conv_silu_preprocess_ragged_kernel<<<grid, 32u, 0, static_cast<cudaStream_t>(stream)>>>(
+        slots.conv_hist_ptrs, slots.slot_token_off, slots.slot_token_cnt,
+        qkv_in_dev, conv_w_dev, qkv_out_dev,
+        alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev, gate_out_dev, beta_out_dev,
+        qkv_stride, n_qk_heads, n_total_heads, h_v, eps);
+    return check_launch("gdn_conv_silu_preprocess_ragged", err);
 }
 
-bool gdn_recurrent_ragged(const RaggedGdnSlotTable& /*slots*/,
-                          const float* /*qkv_dev*/,
-                          const float* /*gate_dev*/,
-                          const float* /*beta_dev*/,
-                          float* /*out_dev*/,
-                          uint32_t /*total_tokens*/,
-                          uint32_t /*qkv_stride*/,
-                          uint32_t /*key_dim*/,
-                          uint32_t /*h_k*/,
-                          uint32_t /*h_v*/,
-                          void* /*stream*/,
+bool gdn_recurrent_ragged(const RaggedGdnSlotTable& slots,
+                          const float* qkv_dev,
+                          const float* gate_dev,
+                          const float* beta_dev,
+                          float* out_dev,
+                          uint32_t total_tokens,
+                          uint32_t qkv_stride,
+                          uint32_t key_dim,
+                          uint32_t h_k,
+                          uint32_t h_v,
+                          void* stream,
                           std::string& err,
-                          const float* /*z_dev*/,
-                          const float* /*gamma_dev*/,
-                          float /*eps*/) {
-    err = "gdn_recurrent_ragged: not yet implemented";
-    return false;
+                          const float* z_dev,
+                          const float* gamma_dev,
+                          float eps) {
+    if (slots.num_slots == 0u || total_tokens == 0u || h_v == 0u) return true;
+    if (h_k == 0u || (h_v % h_k) != 0u || (qkv_stride & 3u) != 0u || (key_dim & 3u) != 0u) {
+        err = "gdn_recurrent_ragged: invalid h_k/h_v or qkv alignment";
+        return false;
+    }
+    if (!slots.state_ptrs || !slots.slot_token_off || !slots.slot_token_cnt ||
+        !qkv_dev || !gate_dev || !beta_dev) {
+        err = "gdn_recurrent_ragged: null pointer argument";
+        return false;
+    }
+    if (slots.state_is_fp8 && !slots.state_scale_ptrs) {
+        err = "gdn_recurrent_ragged: state_scale_ptrs required when state_is_fp8 is true";
+        return false;
+    }
+
+    auto cs = static_cast<cudaStream_t>(stream);
+    const dim3 grid(h_v, slots.num_slots);
+    const uint32_t ratio = h_v / h_k;
+    const bool fuse_norm_gate = (out_dev != nullptr && z_dev != nullptr && gamma_dev != nullptr);
+
+    if (slots.state_is_fp8) {
+        if (fuse_norm_gate) {
+            gdn_recurrent_ragged_kernel<true, true><<<grid, 512u, 0, cs>>>(
+                slots.state_ptrs, slots.state_scale_ptrs, slots.slot_token_off, slots.slot_token_cnt,
+                qkv_dev, gate_dev, beta_dev, out_dev, z_dev, gamma_dev, eps,
+                qkv_stride, key_dim, h_v, ratio);
+        } else {
+            gdn_recurrent_ragged_kernel<true, false><<<grid, 512u, 0, cs>>>(
+                slots.state_ptrs, slots.state_scale_ptrs, slots.slot_token_off, slots.slot_token_cnt,
+                qkv_dev, gate_dev, beta_dev, out_dev, nullptr, nullptr, eps,
+                qkv_stride, key_dim, h_v, ratio);
+        }
+        if (!check_launch("gdn_recurrent_ragged_fp8", err)) return false;
+        extensa::dispatch::record_dispatch(extensa::dispatch::KernelId::gdn_ragged_fp8);
+        return true;
+    }
+
+    if (fuse_norm_gate) {
+        gdn_recurrent_ragged_kernel<false, true><<<grid, 512u, 0, cs>>>(
+            slots.state_ptrs, nullptr, slots.slot_token_off, slots.slot_token_cnt,
+            qkv_dev, gate_dev, beta_dev, out_dev, z_dev, gamma_dev, eps,
+            qkv_stride, key_dim, h_v, ratio);
+    } else {
+        gdn_recurrent_ragged_kernel<false, false><<<grid, 512u, 0, cs>>>(
+            slots.state_ptrs, nullptr, slots.slot_token_off, slots.slot_token_cnt,
+            qkv_dev, gate_dev, beta_dev, out_dev, nullptr, nullptr, eps,
+            qkv_stride, key_dim, h_v, ratio);
+    }
+    if (!check_launch("gdn_recurrent_ragged_fp16", err)) return false;
+    extensa::dispatch::record_dispatch(extensa::dispatch::KernelId::gdn_ragged_fp16);
+    return true;
 }
 
-bool gdn_state_f16_to_fp8(const uint16_t* /*src_f16_dev*/,
-                          uint8_t* /*dst_fp8_dev*/,
-                          float* /*dst_scales_dev*/,
-                          uint32_t /*h_v*/,
-                          void* /*stream*/,
+bool gdn_state_f16_to_fp8(const uint16_t* src_f16_dev,
+                          uint8_t* dst_fp8_dev,
+                          float* dst_scales_dev,
+                          uint32_t h_v,
+                          void* stream,
                           std::string& err) {
-    err = "gdn_state_f16_to_fp8: not yet implemented";
-    return false;
+    if (h_v == 0u) return true;
+    if (!src_f16_dev || !dst_fp8_dev || !dst_scales_dev) {
+        err = "gdn_state_f16_to_fp8: null pointer argument";
+        return false;
+    }
+    const uint32_t total_rows = h_v * 128u;
+    const uint32_t grid = (total_rows + 7u) >> 3;
+    gdn_state_f16_to_fp8_kernel<<<grid, 128u, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_f16_dev, dst_fp8_dev, dst_scales_dev, total_rows);
+    return check_launch("gdn_state_f16_to_fp8", err);
 }
 
-bool gdn_state_fp8_to_f16(const uint8_t* /*src_fp8_dev*/,
-                          const float* /*src_scales_dev*/,
-                          uint16_t* /*dst_f16_dev*/,
-                          uint32_t /*h_v*/,
-                          void* /*stream*/,
+bool gdn_state_fp8_to_f16(const uint8_t* src_fp8_dev,
+                          const float* src_scales_dev,
+                          uint16_t* dst_f16_dev,
+                          uint32_t h_v,
+                          void* stream,
                           std::string& err) {
-    err = "gdn_state_fp8_to_f16: not yet implemented";
-    return false;
+    if (h_v == 0u) return true;
+    if (!src_fp8_dev || !src_scales_dev || !dst_f16_dev) {
+        err = "gdn_state_fp8_to_f16: null pointer argument";
+        return false;
+    }
+    const uint32_t total_rows = h_v * 128u;
+    const uint32_t grid = (total_rows + 7u) >> 3;
+    gdn_state_fp8_to_f16_kernel<<<grid, 128u, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_fp8_dev, src_scales_dev, dst_f16_dev, total_rows);
+    return check_launch("gdn_state_fp8_to_f16", err);
 }
 
 }  // namespace extensa::models::qwen4_moe::kernels
