@@ -32,12 +32,14 @@ public:
     };
 
     struct PropSpec {
+        bool operator==(const PropSpec&) const = default;
         std::string name;
         int32_t schema_idx{-1};
         bool required{false};
     };
 
     struct SchemaNode {
+        bool operator==(const SchemaNode&) const = default;
         Kind kind{Kind::AnyValue};
         bool nullable{false};
         bool allow_additional{true};
@@ -73,6 +75,7 @@ public:
     };
 
     struct Frame {
+        bool operator==(const Frame&) const = default;
         int32_t schema_idx{0};
         FramePhase phase{FramePhase::ExpectValue};
         uint16_t prop_idx{0};
@@ -107,6 +110,7 @@ public:
     std::string forced_literal(const State& st) const;
 
 private:
+    friend class JsonGrammarRunner;
     static constexpr int kMaxSchemaDepth = 32;
     static constexpr size_t kMaxGrammarNodes = 4096;
 
@@ -162,10 +166,32 @@ public:
     bool fill_allowed_bitmask_for_state(const JsonSchemaGrammar::State& st,
                                         uint32_t* out_words,
                                         uint32_t num_words) const;
+    // Bitmask output is bit-exact with is_token_allowed() for every id in [0, vocab_size());
+    // padding bits above vocab_size are zero. Masks are built from a per-tokenizer token
+    // classification (shared by all runners of one tokenizer) plus a per-schema LRU of
+    // masks keyed by the exact PDA stack.
+    ~JsonGrammarRunner();
+    JsonGrammarRunner(const JsonGrammarRunner&);
+    JsonGrammarRunner(JsonGrammarRunner&&) noexcept;
+    JsonGrammarRunner& operator=(const JsonGrammarRunner&);
+    JsonGrammarRunner& operator=(JsonGrammarRunner&&) noexcept;
+    // Enables 1-step-ahead background mask preparation (default: EXTENSA_XGRAMMAR_ASYNC).
+    void set_async_enabled(bool enabled);
+    bool async_enabled() const noexcept { return async_enabled_; }
+    // Number of bitmask requests served from the cross-grammar mask cache for this schema.
+    uint64_t bitmask_cache_hits() const;
+    // Starts building the mask for the state after `speculative_token` on a worker thread.
+    // A later fill for that state copies the prepared mask; any other state is built inline.
     void prefetch_next_bitmask_async(int32_t speculative_token);
+    // Longest grammar-forced token run from the current state, never including EOS/EOT.
     std::vector<int32_t> jump_forward_tokens(uint32_t max_k) const;
 
 private:
+    struct CrossGrammarCache;
+    struct AsyncPreparation;
+    std::shared_ptr<CrossGrammarCache> cache_;
+    std::shared_ptr<AsyncPreparation> async_;
+    bool async_enabled_{true};
     JsonSchemaGrammar grammar_;
     const tokenizer::Qwen4Tokenizer* tok_{nullptr};
     int32_t eos_id_{248046};

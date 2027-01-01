@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -415,6 +416,27 @@ public:
     void clear_group(uint32_t group_id);
 
 private:
+    // Interleaved slots share ring space, but each has its own chain. A null link
+    // is a hard boundary even when siblings alternate one token at a time.
+    struct RolloutGroup {
+        static constexpr uint16_t end = UINT16_MAX;
+        struct Entry {
+            int32_t token{kSentinel};
+            uint32_t slot{};
+            uint16_t prev{end}, next{end};
+            uint32_t suffix_hash{};
+        };
+        std::array<Entry, 4096> ring{};  // 64 KiB per group
+        uint32_t id{};
+        uint16_t cursor{};
+        uint64_t used{};
+    };
+    static constexpr size_t kMaxGroups = 64u;
+    RolloutGroup* find_group_unlocked(uint32_t group_id) noexcept;
+    // At most kMaxGroups live groups (4 MiB), least recently used evicted first.
+    std::vector<std::unique_ptr<RolloutGroup>> groups_;
+    uint64_t group_clock_{};
+
     struct HistoryTable {
         struct Slot {
             uint64_t key{0ull};
