@@ -968,6 +968,23 @@ def generate_vulkan(args, target_os):
     return rules, f"Configured {args.out}: {', '.join(binaries)} (Vulkan, no CUDA)"
 
 
+def check_dashboard_literal_sizes():
+    """MSVC warns/errors on string literals past ~16 KB (C2026 territory); keep each
+    R"EXTDASH(...)" chunk in src/server/dashboard_html.hpp safely below that."""
+    path = Path("src/server/dashboard_html.hpp")
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8")
+    chunks = re.findall(r'R"EXTDASH\((.*?)\)EXTDASH"', text, flags=re.DOTALL)
+    if not chunks:
+        sys.exit("src/server/dashboard_html.hpp: no R\"EXTDASH(...)\" literals found")
+    for i, chunk in enumerate(chunks):
+        n = len(chunk.encode("utf-8"))
+        if n >= 16380:
+            sys.exit(f"src/server/dashboard_html.hpp: EXTDASH literal #{i} is {n} UTF-8 bytes "
+                     f"(limit 16380) — split it into more literals (MSVC string-literal limit)")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Configure Extensa ninja build")
     ap.add_argument("--models", default="qwen4_moe", help="Comma-separated model modules (default: qwen4_moe)")
@@ -1002,6 +1019,7 @@ def main():
     ap.add_argument("--vulkan-test-only", action="store_true",
                     help="Build only the standalone Vulkan kernel and Qwen4 layer tests (no CUDA)")
     args = ap.parse_args()
+    check_dashboard_literal_sizes()
 
     target_os = ("windows" if _is_windows_host() else "linux") if args.target_os == "auto" else args.target_os
     if args.launcher == "ccache":

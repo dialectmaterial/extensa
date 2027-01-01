@@ -1585,6 +1585,7 @@ void test_server_security_and_protocols() {
         cfg.max_ctx = mock.max_ctx = 16384;
         cfg.api_keys = {"key-one", "key-two"};
         cfg.cors_origin = "";  // default: CORS disabled
+        cfg.dashboard = true;
 
         ServerHooks hooks;
         bool awake = false;
@@ -1732,6 +1733,17 @@ void test_server_security_and_protocols() {
             mock.fail_prefill = false;
             const auto failed = extensa::json::parse(metrics());
             EXTENSA_ASSERT(failed.ok && failed.value.get("prefix_cache_hit_ratio")->is_null());
+
+            // recent_requests carries per-request prefill speed (dashboard PF TOK/S ledger).
+            {
+                const auto m = extensa::json::parse(metrics());
+                const auto* rr = m.value.get("recent_requests");
+                EXTENSA_ASSERT(rr && rr->is_array() && !rr->as_array().empty());
+                for (const auto& rec : rr->as_array()) {
+                    const auto* pf = rec.get("prefill_tps");
+                    EXTENSA_ASSERT(pf && pf->is_number());
+                }
+            }
         }
 
         // 9a. GET /health: nosniff present, NO Access-Control-Allow-Origin by default
@@ -1742,6 +1754,21 @@ void test_server_security_and_protocols() {
             EXTENSA_ASSERT(h.find("200 OK") != std::string::npos);
             EXTENSA_ASSERT(h.find("X-Content-Type-Options: nosniff") != std::string::npos);
             EXTENSA_ASSERT(h.find("Access-Control-Allow-Origin") == std::string::npos);
+        }
+
+        // 9a-dash. GET /dashboard: public static shell (no key needed even with auth configured),
+        // HTML content type, version placeholder substituted; /metrics stays auth-gated.
+        {
+            const std::string r = send_loopback_http(
+                port, "GET /dashboard HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            const auto h = http_headers_of(r);
+            EXTENSA_ASSERT(h.find("200 OK") != std::string::npos);
+            EXTENSA_ASSERT(h.find("Content-Type: text/html; charset=utf-8") != std::string::npos);
+            const std::string_view body = http_body_of(r);
+            EXTENSA_ASSERT(body.find("EXTENSA") != std::string::npos);
+            EXTENSA_ASSERT(body.find("@@VER@@") == std::string::npos);
+            EXTENSA_ASSERT(send_loopback_http(port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                               .find("401 Unauthorized") != std::string::npos);
         }
 
         // 9a-2. An over-limit body that the server never reads: a client that starts reading late still gets the
@@ -2516,6 +2543,8 @@ void test_server_security_and_protocols() {
             }
             EXTENSA_ASSERT(post(false).find("401 Unauthorized") != std::string::npos);
             EXTENSA_ASSERT(loads.load() == 0);
+            // /dashboard is only served with serve --dashboard; otherwise a plain 404 (public path, flag off).
+            EXTENSA_ASSERT(http_headers_of(get("/dashboard", false)).find("404 Not Found") != std::string::npos);
 
             auto health_sleeping = [&](const char* want_status, bool want_sleeping) {
                 const std::string r = get("/health", false);

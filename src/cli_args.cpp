@@ -197,7 +197,7 @@ std::string cli_usage() {
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
-        "                      [--lazy-start] [--sse-keepalive-ms N]\n"
+        "                      [--lazy-start] [--dashboard] [--sse-keepalive-ms N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "                      [--suffix-cache-path PATH] [--suffix-seed-dir DIR]\n"
@@ -225,6 +225,7 @@ std::string cli_usage() {
         "  serve --sse-keepalive-ms N: SSE keepalive comment period during cold load and streaming prefill (default 15000, 0 disables).\n"
         "  serve --lazy-start: listen (READY) with 0 MiB VRAM and load on the first inference POST; that request pays the\n"
         "  cold load. Load errors return HTTP 503 or an in-stream error after SSE opens. Combine with --idle-sleep.\n"
+        "  serve --dashboard: enable the embedded real-time web dashboard at http://HOST:PORT/dashboard (off by default).\n"
         "  --host takes an IPv4 address or 'localhost'; serve warns when it binds a non-loopback address without --api-key-file.\n";
 }
 
@@ -399,6 +400,8 @@ CliParseResult parse_cli_args(int argc, const char* const* argv) {
             opts.cors_origin = argv[++i];
         } else if (a == "--lazy-start") {
             opts.lazy_start = true;
+        } else if (a == "--dashboard") {
+            opts.dashboard = true;
         } else if (a == "--idle-sleep" && i + 1 < argc) {
             if (!parse_u32_cli(argv[++i], opts.idle_sleep_sec, 0u, UINT32_MAX)) {
                 return fail("invalid --idle-sleep (expected unsigned integer seconds)");
@@ -488,6 +491,9 @@ CliParseResult parse_cli_args(int argc, const char* const* argv) {
     }
     if (opts.lazy_start && opts.cmd != "serve") {
         return fail("error: --lazy-start is only valid for serve");
+    }
+    if (opts.dashboard && opts.cmd != "serve") {
+        return fail("error: --dashboard is only valid for serve");
     }
     if (sse_keepalive_set && opts.cmd != "serve") {
         return fail("error: --sse-keepalive-ms is only valid for serve");

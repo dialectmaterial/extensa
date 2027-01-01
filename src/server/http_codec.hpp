@@ -46,6 +46,9 @@ bool send_str(socket_t fd, std::string_view s);
 void send_json_response(socket_t fd, int status, const char* status_text, const std::string& body,
                         std::string_view cors_origin = {});
 
+void send_html_response(socket_t fd, int status, const char* status_text, std::string_view body,
+                        std::string_view cors_origin = {});
+
 // `param`/`code` are OpenAI-only structured error fields (empty = JSON null).
 // Anthropic, Gemini, and Responses `response.failed` shapes ignore them.
 void send_error_response(socket_t fd,

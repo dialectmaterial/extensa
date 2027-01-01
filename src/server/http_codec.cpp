@@ -405,6 +405,18 @@ void send_json_response(socket_t fd, int status, const char* status_text, const 
     send_str(fd, body);
 }
 
+void send_html_response(socket_t fd, int status, const char* status_text, std::string_view body,
+                        std::string_view cors_origin) {
+    std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + status_text +
+                      "\r\nContent-Type: text/html; charset=utf-8\r\n" +
+                      build_security_and_cors_headers(cors_origin) +
+                      "Connection: close\r\n"
+                      "Content-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n";
+    send_str(fd, hdr);
+    send_str(fd, body);
+}
+
 static std::string format_openai_error(std::string_view err_type,
                                        std::string_view msg,
                                        std::string_view param,

@@ -49,6 +49,7 @@ struct CliOptions {
     std::string cors_origin;
     uint32_t idle_sleep_sec = 0;
     bool lazy_start = false;
+    bool dashboard = false;
     uint32_t sse_keepalive_ms = 15000;  // ServerConfig default; 0 disables
     bool direct_ple = true;
     bool ple_mode_explicit = false;  // --buffered-ple / --direct-ple override the high-RAM auto policy

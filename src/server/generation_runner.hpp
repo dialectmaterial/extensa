@@ -160,6 +160,7 @@ struct RecentRequestRecord {
     uint32_t gen_toks{0};
     double ttft_ms{0.0};
     double decode_tps{0.0};
+    double prefill_tps{0.0};
 };
 
 // Only the GPU owner formats snapshots or touches engine state. Readers hold a

@@ -257,6 +257,7 @@ Measured on RTX 5090 (pre-`v1.0.0` 5-tap build, 60 held-out coding tasks across 
 | `--lazy-start` | off | Listen immediately and load on the first inference request |
 | `--idle-sleep <SEC>` | `0` (off) | Release `100%` of VRAM after `SEC` idle seconds (retains host expert RAM by default for fast wake; `EXTENSA_SLEEP_RETAIN_RAM=0` in `v1.1.0` or `EXTENSA_FAST_LOAD=0` in `v1.0.0` frees host RAM on sleep); auto-wake on request |
 | `--sse-keepalive-ms <N>` | `15000` | SSE `: keepalive` comment period during cold load and streaming prefill (`0` disables, `serve`) |
+| `--dashboard` | off | Embedded real-time web dashboard at `http://HOST:PORT/dashboard` (`serve`; static shell that polls the auth-gated `/metrics` every 1 s; prompts for the API key on `401`) |
 | `--prefix-cache-disk-mib <N>` / `--prefix-cache-dir <PATH>` | auto (`2048` in `serve` if `>= 16 GiB` free) | Lazy page-deduped NVMe Radix Prefix Cache (`0` to disable; `$XDG_CACHE_HOME/extensa/prefix-cache`) |
 | `--expert-store ram\|mmap` / `--expert-store-path <PATH>` | `ram` | Linux-only `mmap` fallback for `< 30 GB` RAM hosts (e.g. 16 GB laptops; `MADV_WILLNEED` prefetched) |
 | `--vram-headroom <MiB>` / `--ple-cache-mb <N>` | `64` / auto | VRAM desktop reserve and in-RAM PLE row cache (1–256 MiB) |
@@ -278,6 +279,7 @@ Qwen4 automatically uses buffered PLE reads with RAM-backed experts when the hos
 - `GET /v1/models` — Non-blocking model metadata plus `capabilities` (`version: 1`, `kv_vram_cap_pages`, `kv_page_tokens`; the two KV fields are `null` while asleep/unhealthy).
 - `GET /metrics` — Live JSON telemetry (VRAM slots, hit rates, speculation stats, prefix-cache dedup, `capabilities`).
 - `GET /health` · `GET /` — Non-blocking liveness and sleep-state probe.
+- `GET /dashboard` — Embedded web dashboard (only with `serve --dashboard`); static shell, no telemetry of its own, prompts for the API key when `/metrics` is auth-gated.
 
 ### Key Environment Overrides & Experimental Backends
 

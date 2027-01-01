@@ -1198,6 +1198,7 @@ void run_generation(socket_t fd,
         rec.decode_tps = (res.decode_sec > 1e-6 && res.completion_tokens > 0u)
                              ? (static_cast<double>(res.completion_tokens) / res.decode_sec)
                              : 0.0;
+        rec.prefill_tps = (res.prefill_sec > 1e-6) ? (double(new_pf_tokens) / res.prefill_sec) : 0.0;
         metrics.record_request(std::move(rec));
     }
     std::fprintf(stderr,

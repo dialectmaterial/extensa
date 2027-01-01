@@ -2,6 +2,8 @@
 #include "extensa/core/guardrails.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/server/http_server.hpp"
+#include "extensa/version.hpp"
+#include "dashboard_html.hpp"
 #include "generation_runner.hpp"
 #include "http_auth.hpp"
 #include "http_codec.hpp"
@@ -147,7 +149,7 @@ std::string format_guardrail_and_gpu_fields(const GuardrailSnapshot& gs) {
 
 std::string format_recent_requests_json(const std::deque<RecentRequestRecord>& recent) {
     std::string out;
-    out.reserve(64 + recent.size() * 140);
+    out.reserve(64 + recent.size() * 160);
     out += ",\"recent_requests\":[";
     for (size_t i = 0; i < recent.size(); ++i) {
         if (i) out.push_back(',');
@@ -168,6 +170,8 @@ std::string format_recent_requests_json(const std::deque<RecentRequestRecord>& r
         out += format_double_fixed(r.ttft_ms, 1);
         out += ",\"decode_tps\":";
         out += format_double_fixed(r.decode_tps, 2);
+        out += ",\"prefill_tps\":";
+        out += format_double_fixed(r.prefill_tps, 2);
         out.push_back('}');
     }
     out.push_back(']');
@@ -606,6 +610,17 @@ int run_openai_server(const ServerHooks& hooks,
                                                "\",\"max_ctx\":" + std::to_string(cfg.max_ctx) + "}",
                                            cfg.cors_origin);
                     }
+                    closer.finish(cfd);
+                    continue;
+                }
+                if (req.method == "GET" && req.path == "/dashboard" && cfg.dashboard) {
+                    static const std::string dashboard_html = [] {
+                        std::string s(kDashboardHtml);
+                        const size_t p = s.find("@@VER@@");
+                        if (p != std::string::npos) s.replace(p, 7, std::string("v") + extensa::kExtensaVersion);
+                        return s;
+                    }();
+                    send_html_response(cfd, 200, "OK", dashboard_html, cfg.cors_origin);
                     closer.finish(cfd);
                     continue;
                 }

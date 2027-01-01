@@ -861,6 +861,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     const std::string& cors_origin,
                     uint32_t idle_sleep_sec,
                     bool lazy_start,
+                    bool dashboard,
                     uint32_t sse_keepalive_ms,
                     float default_temp,
                     float default_top_p,
@@ -1195,6 +1196,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
     scfg.max_ctx = ctx_tokens;
     scfg.idle_sleep_sec = idle_sleep_sec;
     scfg.sse_keepalive_ms = sse_keepalive_ms;
+    scfg.dashboard = dashboard;
     scfg.default_temperature = default_temp;
     scfg.default_top_p = default_top_p;
     scfg.default_top_k = default_top_k;
@@ -1855,7 +1857,7 @@ int main(int argc, char** argv) {
             return cmd_serve_qwen4(opts.model_dir, opts.lora_dir, opts.lora_scale, opts.lora_allow_unapplied, opts.dflash_dir, opts.spec_window,
                                    opts.spec_relaxed_set, opts.spec_relaxed_tau, opts.spec_relaxed_entropy,
                                    opts.expert_profile, opts.host, opts.port,
-                                   eff_name, opts.api_key_file, opts.cors_origin, opts.idle_sleep_sec, opts.lazy_start, opts.sse_keepalive_ms, serve_temp, opts.top_p, opts.top_k, opts.effort,
+                                   eff_name, opts.api_key_file, opts.cors_origin, opts.idle_sleep_sec, opts.lazy_start, opts.dashboard, opts.sse_keepalive_ms, serve_temp, opts.top_p, opts.top_k, opts.effort,
                                    opts.ctx_tokens, opts.q4_kv, opts.kv_mode_explicit, opts.direct_ple, opts.vram_headroom_mib, opts.vram_headroom_explicit, opts.ple_cache_mb,
                                    expert_store, prefix_cache_opts, prefix_cache_explicit, opts.suffix_cache_path, opts.suffix_seed_dir);
         }

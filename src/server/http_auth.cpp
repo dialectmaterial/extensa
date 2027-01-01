@@ -101,6 +101,7 @@ bool allowed_loopback_host(std::string_view value) {
 bool is_public_unauthenticated_endpoint(const HttpRequest& req) {
     if (req.method == "OPTIONS") return true;
     if (req.method == "GET" && (req.path == "/health" || req.path == "/")) return true;
+    if (req.method == "GET" && req.path == "/dashboard") return true;
     return false;
 }
 
