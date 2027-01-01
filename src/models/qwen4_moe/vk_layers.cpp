@@ -8,6 +8,7 @@
 #include "extensa/models/qwen4_moe/lora.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 #include "../../ops/vk_api.hpp"
+#include "vk_layers_compat_spv.hpp"
 #include "vk_layers_spv.hpp"
 #include "vk_read_ahead.hpp"
 
@@ -1539,6 +1540,8 @@ bool VkLayers::init(Gpu& gpu, std::string& err, float eps, double rope_theta, ui
     const VkPipelineLayoutCreateInfo pl{30, nullptr, 0, 0, nullptr, 1, &range};
     if (m.vkCreatePipelineLayout(m.ctx.device, &pl, nullptr, &m.layout) != 0) return fail("Vulkan pipeline layout failed");
     const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg32{1000225001, nullptr, 32u};
+#define VK_SPV(id, name) \
+    (m.ctx.compat_shaders ? pipeline(id, vk_spv_compat::name) : pipeline(id, vk_spv::name))
     auto pipeline = [&](Pipe id, const auto& spv) {
         const VkShaderModuleCreateInfo info{16, nullptr, 0, sizeof(spv), spv};
         VkShaderModule shader{};
@@ -1550,24 +1553,25 @@ bool VkLayers::init(Gpu& gpu, std::string& err, float eps, double rope_theta, ui
         m.vkDestroyShaderModule(m.ctx.device, shader, nullptr);
         return ok;
     };
-    if (!pipeline(kBf16, vk_spv::kSpvGemvBf16) || !pipeline(kRouter, vk_spv::kSpvRouterTop8) ||
-        !pipeline(kQ6, vk_spv::kSpvGemvQ6) || !pipeline(kRms, vk_spv::kSpvRmsNorm) ||
-        !pipeline(kQsaPrep, vk_spv::kSpvQsaPrep) || !pipeline(kQsaDecode, vk_spv::kSpvQsaDecode) ||
-        !pipeline(kGdnPrep, vk_spv::kSpvGdnPrep) || !pipeline(kGdnRecurrent, vk_spv::kSpvGdnRecurrent) ||
-        !pipeline(kGdnOutput, vk_spv::kSpvGdnOutput) || !pipeline(kExpertUp, vk_spv::kSpvExpertUp) ||
-        !pipeline(kExpertDown, vk_spv::kSpvExpertDown) || !pipeline(kSilu, vk_spv::kSpvHcSilu) ||
-        !pipeline(kMix, vk_spv::kSpvHcMix) || !pipeline(kResidual, vk_spv::kSpvHcResidual) ||
-        !pipeline(kSwiglu, vk_spv::kSpvSwiglu) || !pipeline(kPlan, vk_spv::kSpvMoePlan) ||
-        !pipeline(kShared, vk_spv::kSpvMoeShared) || !pipeline(kPleGate, vk_spv::kSpvPleGate) ||
-        !pipeline(kPleConv, vk_spv::kSpvPleConv) || !pipeline(kQsaIndex, vk_spv::kSpvQsaIndex) ||
-        !pipeline(kQsaScore, vk_spv::kSpvQsaScore) || !pipeline(kQsaSelect, vk_spv::kSpvQsaSelect) ||
-        !pipeline(kGemmQ6, vk_spv::kSpvGemmQ6) || !pipeline(kGemmQ6Small, vk_spv::kSpvGemmQ6Small) || !pipeline(kGemmBf16, vk_spv::kSpvGemmBf16) ||
-        !pipeline(kExpertUpGemm, vk_spv::kSpvExpertUpGemm) || !pipeline(kExpertDownGemm, vk_spv::kSpvExpertDownGemm) ||
-        !pipeline(kExpertCopy, vk_spv::kSpvExpertCopy) || !pipeline(kDfConv, vk_spv::kSpvDfConv) ||
-        !pipeline(kDfPrep, vk_spv::kSpvDfPrep) || !pipeline(kDfAttention, vk_spv::kSpvDfAttention) ||
-        !pipeline(kVitNorm, vk_spv::kSpvVitNorm) || !pipeline(kVitPrep, vk_spv::kSpvVitPrep) ||
-        !pipeline(kVitAttention, vk_spv::kSpvVitAttention) || !pipeline(kVitGelu, vk_spv::kSpvVitGelu) ||
-        !pipeline(kVitAdd, vk_spv::kSpvVitAdd)) return fail("Vulkan layer pipeline creation failed");
+    if (!VK_SPV(kBf16, kSpvGemvBf16) || !VK_SPV(kRouter, kSpvRouterTop8) ||
+        !VK_SPV(kQ6, kSpvGemvQ6) || !VK_SPV(kRms, kSpvRmsNorm) ||
+        !VK_SPV(kQsaPrep, kSpvQsaPrep) || !VK_SPV(kQsaDecode, kSpvQsaDecode) ||
+        !VK_SPV(kGdnPrep, kSpvGdnPrep) || !VK_SPV(kGdnRecurrent, kSpvGdnRecurrent) ||
+        !VK_SPV(kGdnOutput, kSpvGdnOutput) || !VK_SPV(kExpertUp, kSpvExpertUp) ||
+        !VK_SPV(kExpertDown, kSpvExpertDown) || !VK_SPV(kSilu, kSpvHcSilu) ||
+        !VK_SPV(kMix, kSpvHcMix) || !VK_SPV(kResidual, kSpvHcResidual) ||
+        !VK_SPV(kSwiglu, kSpvSwiglu) || !VK_SPV(kPlan, kSpvMoePlan) ||
+        !VK_SPV(kShared, kSpvMoeShared) || !VK_SPV(kPleGate, kSpvPleGate) ||
+        !VK_SPV(kPleConv, kSpvPleConv) || !VK_SPV(kQsaIndex, kSpvQsaIndex) ||
+        !VK_SPV(kQsaScore, kSpvQsaScore) || !VK_SPV(kQsaSelect, kSpvQsaSelect) ||
+        !VK_SPV(kGemmQ6, kSpvGemmQ6) || !VK_SPV(kGemmQ6Small, kSpvGemmQ6Small) || !VK_SPV(kGemmBf16, kSpvGemmBf16) ||
+        !VK_SPV(kExpertUpGemm, kSpvExpertUpGemm) || !VK_SPV(kExpertDownGemm, kSpvExpertDownGemm) ||
+        !VK_SPV(kExpertCopy, kSpvExpertCopy) || !VK_SPV(kDfConv, kSpvDfConv) ||
+        !VK_SPV(kDfPrep, kSpvDfPrep) || !VK_SPV(kDfAttention, kSpvDfAttention) ||
+        !VK_SPV(kVitNorm, kSpvVitNorm) || !VK_SPV(kVitPrep, kSpvVitPrep) ||
+        !VK_SPV(kVitAttention, kSpvVitAttention) || !VK_SPV(kVitGelu, kSpvVitGelu) ||
+        !VK_SPV(kVitAdd, kSpvVitAdd)) return fail("Vulkan layer pipeline creation failed");
+#undef VK_SPV
 
     const VkCommandPoolCreateInfo cp{39, nullptr, 0x2u, m.ctx.queue_family};  // resettable buffers
     if (m.vkCreateCommandPool(m.ctx.device, &cp, nullptr, &m.cpool) != 0) return fail("Vulkan command pool failed");

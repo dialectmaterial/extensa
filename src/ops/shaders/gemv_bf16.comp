@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#include "compat.glsl"
 
 // One 32-lane subgroup per (row, token). BF16 is stored as pairs in
 // little-endian safetensors order and expanded exactly before FP32 FMA.
@@ -43,10 +44,10 @@ void main() {
     uint row = gl_WorkGroupID.x;
     uint token = gl_WorkGroupID.y;
     float sum = 0.0;
-    uint j = gl_SubgroupInvocationID;
+    uint j = SG_LANE;
     ADD_COLUMNS(16u)
     ADD_COLUMNS(4u)
     ADD_COLUMNS(1u)
-    float total = subgroupAdd(sum);
-    if (gl_SubgroupInvocationID == 0u) ys[token * gl_NumWorkGroups.x + row] = total;
+    float total = sgAdd(sum);
+    if (SG_LANE == 0u) ys[token * gl_NumWorkGroups.x + row] = total;
 }

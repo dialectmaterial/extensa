@@ -2,6 +2,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 #include "gdn_common.glsl"
 #include "half_rn.glsl"
 
@@ -13,7 +14,7 @@ vec4 unpack_state(uvec2 bits) { return vec4(unpackHalf2x16(bits.x), unpackHalf2x
 void main() {
     // One subgroup updates a complete 128-element state row. Each pair
     // of value heads shares a query/key head.
-    uint lane = gl_SubgroupInvocationID;
+    uint lane = SG_LANE;
     uint col = gl_WorkGroupID.x;
     uint head = col / 128u;
     uint index = (layer * 4096u + col) * 32u + lane;
@@ -25,10 +26,10 @@ void main() {
         vec4 k = prepared[q + 512u];
         float v = prepared[base + 1024u + col / 4u][col % 4u];
         vec2 g = factors[t * 32u + head];
-        float delta = (v - g.x * subgroupAdd(dot(s, k))) * g.y;
+        float delta = (v - g.x * sgAdd(dot(s, k))) * g.y;
         s = fma(k, vec4(delta), g.x * s);
         if ((flags & 8u) == 0u) {
-            float result = subgroupAdd(dot(s, prepared[q])) * inversesqrt(128.0);
+            float result = sgAdd(dot(s, prepared[q])) * inversesqrt(128.0);
             if (lane == 0u) gdn_y[t * 4096u + col] = result;
         }
         // As if the token had its own window.

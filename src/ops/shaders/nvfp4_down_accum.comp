@@ -1,10 +1,14 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifndef VK_NO_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -74,8 +78,8 @@ void main() {
         float s2 = emeta.d[5];
         uint g0 = lane >> 1;
         uint g1 = 16u + (lane >> 1);
-        float ds0 = decode_ue4m3((subgroupShuffle(sc_word, g0 >> 2) >> ((g0 & 3u) << 3)) & 255u) * s2;
-        float ds1 = decode_ue4m3((subgroupShuffle(sc_word, g1 >> 2) >> ((g1 & 3u) << 3)) & 255u) * s2;
+        float ds0 = decode_ue4m3((sgShuffle(sc_word, g0 >> 2) >> ((g0 & 3u) << 3)) & 255u) * s2;
+        float ds1 = decode_ue4m3((sgShuffle(sc_word, g1 >> 2) >> ((g1 & 3u) << 3)) & 255u) * s2;
 
         f16vec4 dv00 = f16vec4(decode_e2m1_f16(w0), decode_e2m1_f16(w0 >> 4), decode_e2m1_f16(w0 >> 8), decode_e2m1_f16(w0 >> 12));
         f16vec4 dv01 = f16vec4(decode_e2m1_f16(w0 >> 16), decode_e2m1_f16(w0 >> 20), decode_e2m1_f16(w0 >> 24), decode_e2m1_f16(w0 >> 28));
@@ -90,7 +94,7 @@ void main() {
             uint ib1 = ib0 + 64u;
             float d0 = float(dot(dv00, f16vec4(inter_in4[ib0])) + dot(dv01, f16vec4(inter_in4[ib0 + 1u]))) * ds0;
             float d1 = float(dot(dv10, f16vec4(inter_in4[ib1])) + dot(dv11, f16vec4(inter_in4[ib1 + 1u]))) * ds1;
-            float sum = subgroupAdd(d0 + d1);
+            float sum = sgAdd(d0 + d1);
             if (lane == 0u) {
                 acc[ptok[p]] += sum * pw[p];
             }

@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 // Queries, keys and values of the vision encoder: add the bias, rotate queries
 // and keys by the place of their patch, and group them by head.
 layout(local_size_x = 32) in;

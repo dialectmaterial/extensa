@@ -1,11 +1,14 @@
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifndef VK_NO_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#include "compat.glsl"
 #include "layer_refs.glsl"
 #include "nvfp4_common.glsl"
 layout(local_size_x = 128) in;
@@ -26,14 +29,14 @@ void main() {
         uint a = w.v[294912u + row * 64u + p * 32u + lane], g = 16u * p + (lane >> 1);
         dw[2u * p] = decode_e2m1x4(a);
         dw[2u * p + 1u] = decode_e2m1x4(a >> 16);
-        ds[p] = decode_ue4m3((subgroupShuffle(scales, g >> 2) >> ((g & 3u) << 3)) & 255u) * scale;
+        ds[p] = decode_ue4m3((sgShuffle(scales, g >> 2) >> ((g & 3u) << 3)) & 255u) * scale;
     }
     uint first = pc.plan.first[u], count = pc.plan.count[u];
     for (uint k = 0u; k < count; ++k) {
         uint pair = pc.plan.pairs[first + k], at = pair * 128u + (lane << 1);
         // Rounded like the sums of expert_down_gemm.
         float a = fma(dot8(dw[0], dw[1], f16vec4(pc.x.v[at]), f16vec4(pc.x.v[at + 1u])), ds[0], 0.0);
-        float sum = subgroupAdd(fma(dot8(dw[2], dw[3], f16vec4(pc.x.v[at + 64u]), f16vec4(pc.x.v[at + 65u])), ds[1], a));
+        float sum = sgAdd(fma(dot8(dw[2], dw[3], f16vec4(pc.x.v[at + 64u]), f16vec4(pc.x.v[at + 65u])), ds[1], a));
         if (lane == 0u) pc.y.v[pair * 2048u + row] = sum;
     }
 }

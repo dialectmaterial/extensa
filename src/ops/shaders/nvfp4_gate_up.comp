@@ -1,10 +1,14 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifndef VK_NO_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -88,8 +92,8 @@ void main() {
             uint uw = u_data.d[wrow + p * 32u + lane];
 
             uint g = (p << 4) + (lane >> 1);
-            float gs = decode_ue4m3((subgroupShuffle(gs_all, g >> 2) >> ((g & 3u) << 3)) & 255u);
-            float us = decode_ue4m3((subgroupShuffle(us_all, g >> 2) >> ((g & 3u) << 3)) & 255u);
+            float gs = decode_ue4m3((sgShuffle(gs_all, g >> 2) >> ((g & 3u) << 3)) & 255u);
+            float us = decode_ue4m3((sgShuffle(us_all, g >> 2) >> ((g & 3u) << 3)) & 255u);
 
             f16vec4 gv0 = f16vec4(decode_e2m1_f16(gw), decode_e2m1_f16(gw >> 4), decode_e2m1_f16(gw >> 8), decode_e2m1_f16(gw >> 12));
             f16vec4 gv1 = f16vec4(decode_e2m1_f16(gw >> 16), decode_e2m1_f16(gw >> 20), decode_e2m1_f16(gw >> 24), decode_e2m1_f16(gw >> 28));
@@ -109,10 +113,10 @@ void main() {
                 uacc1 += float(dot(uv0, ya) + dot(uv1, yb)) * us;
             }
         }
-        float g0 = subgroupAdd(gacc0) * s2_g, u0 = subgroupAdd(uacc0) * s2_u;
+        float g0 = sgAdd(gacc0) * s2_g, u0 = sgAdd(uacc0) * s2_u;
         if (lane == 0u) inter_out[(off + k0) * 512u + r] = (g0 / (1.0 + exp(-g0))) * u0;
         if (kc > 1u) {
-            float g1 = subgroupAdd(gacc1) * s2_g, u1 = subgroupAdd(uacc1) * s2_u;
+            float g1 = sgAdd(gacc1) * s2_g, u1 = sgAdd(uacc1) * s2_u;
             if (lane == 0u) inter_out[(off + k0 + 1u) * 512u + r] = (g1 / (1.0 + exp(-g1))) * u1;
         }
     }

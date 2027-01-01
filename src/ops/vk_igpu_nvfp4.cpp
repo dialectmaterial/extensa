@@ -2,6 +2,7 @@
 #include "extensa/core/win_compat.hpp"
 #include "vk_api.hpp"
 #include "vk_igpu_nvfp4_spv.hpp"
+#include "vk_router_compat_spv.hpp"
 #include "vk_router_spv.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 
@@ -227,6 +228,7 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     uint64_t min_host_align = 4096;
     uint64_t max_alloc_bytes = 0;
     bool use_req_sg32 = false;
+    bool use_compat = false;
     std::string dev_name;
 
     for (VkPhysicalDevice pd : pdevs) {
@@ -249,11 +251,16 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
         VkPhysicalDeviceFeatures2 supported{1000059000, &fp16, {}};
         vkGetPhysicalDeviceFeatures2(pd, &supported);
         if (!supported.features.shaderInt64 || !supported.features.shaderInt16 ||
-            !fp16.shaderFloat16 || !addr.bufferDeviceAddress) continue;
+            !addr.bufferDeviceAddress) continue;
         const bool can_req_sg32 = sg.subgroupSizeControl && sg_ctrl.minSubgroupSize <= 32u &&
                                   sg_ctrl.maxSubgroupSize >= 32u &&
                                   (sg_ctrl.requiredSubgroupSizeStages & 0x20u) != 0u;
-        if (!can_req_sg32 && sg_props.subgroupSize != 32u) continue;
+        const bool native = fp16.shaderFloat16 && (can_req_sg32 || sg_props.subgroupSize == 32u);
+        // AMD cards before RDNA only have 64-lane subgroups and no 16-bit float arithmetic.
+        // The compat shaders treat each half of a subgroup as one 32-lane group and compute
+        // in 32-bit floats: slower, same results.
+        const bool compat = !native && discrete && sg_props.subgroupSize == 64u;
+        if (!native && !compat) continue;
 
         if (!discrete) {
             uint32_t n_ext = 0;
@@ -294,7 +301,8 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
         comp_qf = static_cast<uint32_t>(found_qf);
         n_queues = discrete && qfs[comp_qf].queueCount > 1 ? 2 : 1;
         max_alloc_bytes = m3.maxMemoryAllocationSize;
-        use_req_sg32 = can_req_sg32;
+        use_req_sg32 = native && can_req_sg32;
+        use_compat = compat;
         dev_name = p2.deviceName;
         break;
     }
@@ -302,7 +310,7 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     if (!gpu) {
         vkDestroyInstance(inst, nullptr);
         extensa::compat::dl_close(lib);
-        info = discrete ? "no discrete Vulkan 1.3 GPU with FP16, INT16/64, BDA and subgroupSize=32"
+        info = discrete ? "no discrete Vulkan 1.3 GPU with INT16/64, BDA and either FP16 with subgroupSize=32 or subgroupSize=64"
                         : "no compatible Vulkan 1.3 iGPU with external host memory and subgroupSize=32";
         return false;
     }
@@ -333,7 +341,7 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline{1000207000, nullptr, 1};  // required since Vulkan 1.2
     VkPhysicalDeviceSubgroupSizeControlFeatures sg_feat{1000225002, &timeline, 1, 0};
     VkPhysicalDeviceBufferDeviceAddressFeatures addr{1000257000, use_req_sg32 ? static_cast<void*>(&sg_feat) : &timeline, 1, 0, 0};
-    VkPhysicalDeviceShaderFloat16Int8Features fp16{1000082000, &addr, 1, 0};
+    VkPhysicalDeviceShaderFloat16Int8Features fp16{1000082000, &addr, use_compat ? 0u : 1u, 0};
     const char* host_ext = "VK_EXT_external_memory_host";
     VkDeviceCreateInfo dci{3, &fp16, 0, 1, &qci, 0, nullptr, discrete ? 0u : 1u, discrete ? nullptr : &host_ext, &feats};
     VkDevice dev = nullptr;
@@ -566,6 +574,8 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
 
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg32{1000225001, nullptr, 32u};
     const void* stage_pnext = use_req_sg32 ? static_cast<const void*>(&req_sg32) : nullptr;
+#define VK_SPV(pipe, name) \
+    (use_compat ? make_pipeline(pipe, vk_spv_compat::name) : make_pipeline(pipe, vk_spv::name))
     auto make_pipeline = [&](VkPipeline& pipeline, const auto& spv) {
         VkShaderModuleCreateInfo sm_ci{16, nullptr, 0, sizeof(spv), spv};
         VkShaderModule shader{};
@@ -576,22 +586,23 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
         impl_->vkDestroyShaderModule(dev, shader, nullptr);
         return result == 0;
     };
-    if (!make_pipeline(impl_->pipe_gu, vk_spv::kSpvNvfp4GateUp) ||
-        !make_pipeline(impl_->pipe_da, vk_spv::kSpvNvfp4DownAccum) ||
-        (discrete && (!make_pipeline(impl_->pipe_bf16, vk_spv::kSpvGemvBf16) ||
-                      !make_pipeline(impl_->pipe_pack, vk_spv::kSpvPackQ6) ||
-                      !make_pipeline(impl_->pipe_q6, vk_spv::kSpvGemvQ6) ||
-                      !make_pipeline(impl_->pipe_rms, vk_spv::kSpvRmsNorm) ||
-                      !make_pipeline(impl_->pipe_prep, vk_spv::kSpvQsaPrep) ||
-                      !make_pipeline(impl_->pipe_attention, vk_spv::kSpvQsaDecode) ||
-                      !make_pipeline(impl_->pipe_gdn_prep, vk_spv::kSpvGdnPrep) ||
-                      !make_pipeline(impl_->pipe_gdn_recurrent, vk_spv::kSpvGdnRecurrent) ||
-                      !make_pipeline(impl_->pipe_gdn_output, vk_spv::kSpvGdnOutput) ||
-                      !make_pipeline(impl_->pipe_router, vk_spv::kSpvRouterTop8)))) {
+    if (!VK_SPV(impl_->pipe_gu, kSpvNvfp4GateUp) ||
+        !VK_SPV(impl_->pipe_da, kSpvNvfp4DownAccum) ||
+        (discrete && (!VK_SPV(impl_->pipe_bf16, kSpvGemvBf16) ||
+                      !VK_SPV(impl_->pipe_pack, kSpvPackQ6) ||
+                      !VK_SPV(impl_->pipe_q6, kSpvGemvQ6) ||
+                      !VK_SPV(impl_->pipe_rms, kSpvRmsNorm) ||
+                      !VK_SPV(impl_->pipe_prep, kSpvQsaPrep) ||
+                      !VK_SPV(impl_->pipe_attention, kSpvQsaDecode) ||
+                      !VK_SPV(impl_->pipe_gdn_prep, kSpvGdnPrep) ||
+                      !VK_SPV(impl_->pipe_gdn_recurrent, kSpvGdnRecurrent) ||
+                      !VK_SPV(impl_->pipe_gdn_output, kSpvGdnOutput) ||
+                      !VK_SPV(impl_->pipe_router, kSpvRouterTop8)))) {
         release();
         info = "failed to create Vulkan compute pipelines on " + dev_name;
         return false;
     }
+#undef VK_SPV
 
     const uint32_t sets = discrete ? kDiscreteSets : 2u;
     VkDescriptorPoolSize dps{7, 3 * sets};
@@ -710,14 +721,15 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     VkQueue second = nullptr;
     if (n_queues > 1) vkGetDeviceQueue(dev, comp_qf, 1, &second);
     impl_->context = {dev, impl_->queue, second, comp_qf, use_req_sg32, vkGetDeviceProcAddr, mem_props, impl_->buf_q6.buf};
+    impl_->context.compat_shaders = use_compat;
     device_name_ = dev_name;
     ready_ = true;
     in_flight_ = false;
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "%s (%s %.2f MiB, mt=%u, sg=32%s)",
+    std::snprintf(buf, sizeof(buf), "%s (%s %.2f MiB, mt=%u, sg=%s)",
                   device_name_.c_str(), discrete ? "expert VRAM" : "zero-copy",
                   static_cast<double>(arena_bytes) / (1024.0 * 1024.0), arena_mt,
-                  use_req_sg32 ? "req" : "def");
+                  use_compat ? "64compat" : use_req_sg32 ? "32req" : "32def");
     info = buf;
     return true;
 }

@@ -2,10 +2,11 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 #include "gdn_common.glsl"
 
 void main() {
-    uint lane = gl_SubgroupInvocationID;
+    uint lane = SG_LANE;
     uint head = gl_WorkGroupID.x;
     uint c = head * 32u + lane;
     uint base = layer * 6144u + c;
@@ -26,7 +27,7 @@ void main() {
         h2 = x;
         if ((flags & 8u) != 0u) continue;
         a = a / (1.0 + exp(-a));
-        if (head < 32u) a *= inversesqrt(subgroupAdd(dot(a, a)) + eps);
+        if (head < 32u) a *= inversesqrt(sgAdd(dot(a, a)) + eps);
         prepared[t * 2048u + c] = a;
         if (head == 0u) {
             uint i = t * 32u + lane;

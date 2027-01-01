@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#include "compat.glsl"
 // Every patch of an image attends to all of them. Each lane follows one query
 // of a head through the keys, with a softmax that is rescaled when a larger
 // score appears.
@@ -32,7 +33,7 @@ void main() {
             score[r] = s;
             top = max(top, s);
         }
-        if (subgroupAny(top > peak)) {
+        if (sgAny(top > peak)) {
             float keep = exp(peak - top);
             total *= keep;
             [[unroll]] for (uint d = 0u; d < DIM; ++d) sum[d] *= keep;

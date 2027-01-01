@@ -6,6 +6,7 @@ the variants of the same GLSL that address resident buffers (VK_LAYER).
 import pathlib
 import struct
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -47,7 +48,17 @@ def embed(path, namespace, shaders, flags=()):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+IGPU = [("nvfp4_gate_up", "kSpvNvfp4GateUp"), ("nvfp4_down_accum", "kSpvNvfp4DownAccum")]
+# For GPUs with 64-lane subgroups and no shaderFloat16 (see src/ops/shaders/compat.glsl).
+COMPAT_FLAGS = ["-DVK_SG64", "-DVK_NO_FP16"]
+
+
 def main():
+    if "--compat" in sys.argv[1:]:
+        embed(ROOT / "src/ops/vk_router_compat_spv.hpp", "extensa::ops::vk_spv_compat", BOUND + IGPU, COMPAT_FLAGS)
+        embed(ROOT / "src/models/qwen4_moe/vk_layers_compat_spv.hpp", "extensa::models::qwen4_moe::vk_spv_compat",
+              LAYER, ["-DVK_LAYER", *COMPAT_FLAGS])
+        return
     embed(ROOT / "src/ops/vk_router_spv.hpp", "extensa::ops::vk_spv", BOUND)
     embed(ROOT / "src/models/qwen4_moe/vk_layers_spv.hpp", "extensa::models::qwen4_moe::vk_spv", LAYER,
           ["-DVK_LAYER"])

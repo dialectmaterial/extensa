@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#include "compat.glsl"
 #include "df_common.glsl"
 layout(local_size_x = 128) in;
 
@@ -34,7 +35,7 @@ void main() {
         }
         vec4 m = peak;
         [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
-            vec4 s = subgroupAdd(vec4(dot(q[0], k[i]), dot(q[1], k[i]), dot(q[2], k[i]), dot(q[3], k[i]))) * inversesqrt(128.0);
+            vec4 s = sgAdd(vec4(dot(q[0], k[i]), dot(q[1], k[i]), dot(q[2], k[i]), dot(q[3], k[i]))) * inversesqrt(128.0);
             score[i] = p + i < end ? s : vec4(-3.402823466e38);
             m = max(m, score[i]);
         }

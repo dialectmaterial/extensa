@@ -2,6 +2,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 
 layout(local_size_x = 32) in;
 struct Route {
@@ -20,7 +21,7 @@ layout(std430, binding = 1) writeonly buffer Routes { Route routes[]; };
 #endif
 
 void main() {
-    uint lane = gl_SubgroupInvocationID;
+    uint lane = SG_LANE;
     uint token = gl_WorkGroupID.x;
     float scores[8];
     for (uint i = 0; i < 8; ++i) {
@@ -41,8 +42,8 @@ void main() {
                 id = i * 32 + lane;
             }
         }
-        float top = subgroupMax(best);
-        uint winner = subgroupMin(best == top ? id : 256u);
+        float top = sgMax(best);
+        uint winner = sgMin(best == top ? id : 256u);
         if (id == winner) used |= 1u << (winner >> 5);
         if (rank == 0u) first = top;
         if (lane == rank) {
@@ -50,6 +51,6 @@ void main() {
             weight = exp(top - first);
         }
     }
-    float total = subgroupAdd(weight);
+    float total = sgAdd(weight);
     if (lane < 8u) routes[token].weights[lane] = weight / total;
 }

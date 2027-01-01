@@ -1,11 +1,14 @@
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifndef VK_NO_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#include "compat.glsl"
 #include "layer_refs.glsl"
 #include "nvfp4_common.glsl"
 layout(local_size_x = 128) in;
@@ -28,8 +31,8 @@ void main() {
         uw[2u * p] = decode_e2m1x4(b);
         uw[2u * p + 1u] = decode_e2m1x4(b >> 16);
         uint g = (p << 4) + (lane >> 1), shift = (g & 3u) << 3;
-        gs[p] = decode_ue4m3((subgroupShuffle(gate_scales, g >> 2) >> shift) & 255u);
-        us[p] = decode_ue4m3((subgroupShuffle(up_scales, g >> 2) >> shift) & 255u);
+        gs[p] = decode_ue4m3((sgShuffle(gate_scales, g >> 2) >> shift) & 255u);
+        us[p] = decode_ue4m3((sgShuffle(up_scales, g >> 2) >> shift) & 255u);
     }
     uint first = pc.plan.first[u], count = pc.plan.count[u];
     for (uint k = 0u; k < count; ++k) {
@@ -42,7 +45,7 @@ void main() {
             v = fma(dot8(uw[2u * p], uw[2u * p + 1u], xa, xb), us[p], v);
         }
         // Rounded like expert_up_gemm.
-        precise float a = subgroupAdd(g) * gate_scale, silu = a / (1.0 + exp(-a)), b = subgroupAdd(v) * up_scale, y = silu * b;
+        precise float a = sgAdd(g) * gate_scale, silu = a / (1.0 + exp(-a)), b = sgAdd(v) * up_scale, y = silu * b;
         if (lane == 0u) pc.y.v[pair * 512u + row] = store_hidden(y);
     }
 }

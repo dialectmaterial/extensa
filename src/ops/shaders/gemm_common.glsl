@@ -13,7 +13,7 @@ float sum[SUMS];
 // lane l ends with SUMS / 32 totals, from index first_total() on.
 #define REDUCE_STEP(MASK, HALF)                                                        \
     {                                                                                  \
-        bool upper = (gl_SubgroupInvocationID & MASK) != 0u;                           \
+        bool upper = (SG_LANE & MASK) != 0u;                           \
         [[unroll]] for (uint i = 0u; i < HALF; ++i) {                                  \
             float keep = upper ? sum[i + HALF] : sum[i], send = upper ? sum[i] : sum[i + HALF]; \
             sum[i] = keep + subgroupShuffleXor(send, MASK);                            \
@@ -26,4 +26,4 @@ void reduce_sums() {
     REDUCE_STEP(8u, SUMS / 16u)
     REDUCE_STEP(16u, SUMS / 32u)
 }
-uint first_total() { return (bitfieldReverse(gl_SubgroupInvocationID) >> 27) * (SUMS / 32u); }
+uint first_total() { return (bitfieldReverse(SG_LANE) >> 27) * (SUMS / 32u); }

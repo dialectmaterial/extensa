@@ -2,6 +2,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
+#include "compat.glsl"
 
 // Each Qwen4 residual stream has its own 2048 learned gains.
 layout(local_size_x = 32) in;
@@ -22,7 +23,7 @@ layout(std430, binding = 1) writeonly buffer Output { vec4 ys[]; };
 #endif
 
 void main() {
-    uint lane = gl_SubgroupInvocationID;
+    uint lane = SG_LANE;
     uint stream = gl_WorkGroupID.x;
     uint base = (gl_WorkGroupID.y * gl_NumWorkGroups.x + stream) * 512u;
     float sum = 0.0;
@@ -30,7 +31,7 @@ void main() {
         vec4 a = xs[base + j];
         sum += dot(a, a);
     }
-    float inv = inversesqrt(subgroupAdd(sum) / 2048.0 + eps);
+    float inv = inversesqrt(sgAdd(sum) / 2048.0 + eps);
     for (uint j = lane; j < 512u; j += 32u)
         ys[base + j] = xs[base + j] * inv * gain[stream * 512u + j];
 }

@@ -390,6 +390,9 @@ struct Context {
     void* (*proc)(VkDevice, const char*){nullptr};
     VkPhysicalDeviceMemoryProperties memory{};
     VkBuffer packed_q6{0};  // output of quantize_q6(), usable as a transfer source
+    // The device has 64-lane subgroups or no shaderFloat16: use the vk_spv_compat shaders
+    // (built with VK_SG64 and VK_NO_FP16, see src/ops/shaders/compat.glsl).
+    bool compat_shaders{false};
 };
 
 }  // namespace extensa::ops::vk
