@@ -4,6 +4,7 @@
 #include "extensa/core/memory.hpp"
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/core/spec_rej_log.hpp"
+#include "extensa/core/traced_sampler.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/server/stop_filter.hpp"
 #include "generation_runner.hpp"
@@ -36,88 +37,17 @@
 
 namespace extensa::server {
 
-namespace {
-
-// OpenAI top_logprobs order: most likely first, ties to the lower id.
-bool top_better(const std::pair<int32_t, double>& a, const std::pair<int32_t, double>& b) {
-    return a.second == b.second ? a.first < b.first : a.second > b.second;
-}
-
-// Small fixed k: one pass keeping a sorted list beats sorting the whole candidate set.
-void keep_top(std::vector<std::pair<int32_t, double>>& out, uint32_t k, std::pair<int32_t, double> cand) {
-    if (out.size() == k && !top_better(cand, out.back())) return;
-    out.insert(std::upper_bound(out.begin(), out.end(), cand, top_better), cand);
-    if (out.size() > k) out.pop_back();
-}
-
-}  // namespace
-
 // Sample and score from the very same distribution, including any truncation. The sampled
 // logprob and the top_k list (when top_out is set) are both read from that one distribution:
-// post-penalty logits, tempered and truncated when sampling, untempered when greedy.
-// Unfiltered rollout requests avoid sorting the vocabulary.
+// post-penalty logits, tempered and truncated when sampling, untempered when greedy. The engine
+// batch paths (C=1 and C>1) call the same extensa::sample_traced_logprobs, so a traced request
+// samples and scores identically at every concurrency.
 std::pair<int32_t, double> sample_with_top_logprobs(std::vector<float>& logits, const SamplingParams& sp,
                                                     const std::vector<int32_t>& history, int32_t blocked,
                                                     std::vector<int32_t>& ids, std::vector<double>& mass,
                                                     uint32_t top_k,
                                                     std::vector<std::pair<int32_t, double>>* top_out) {
-    if (top_out) top_out->clear();
-    if (sp.repetition_penalty != 1.0f) {
-        for (int32_t id : history) {
-            float& v = logits[id];
-            v = v < 0 ? v * sp.repetition_penalty : v / sp.repetition_penalty;
-        }
-    }
-    ids.clear();
-    ids.reserve(logits.size());
-    for (int32_t i = 0; i < static_cast<int32_t>(logits.size()); ++i) {
-        if (i != blocked && std::isfinite(logits[i])) ids.push_back(i);
-    }
-    if (ids.empty()) return {-1, 0};
-    auto better = [&](int32_t a, int32_t b) {
-        return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
-    };
-    const int32_t best = *std::min_element(ids.begin(), ids.end(), better);
-    const double peak = logits[best];
-    const bool want_top = top_out != nullptr && top_k > 0;
-    if (sp.temperature <= 0) {
-        // Greedy: report the model's own (post-penalty) distribution over the allowed tokens.
-        double total = 0;
-        for (int32_t i : ids) total += std::exp(logits[i] - peak);
-        const double log_z = peak + std::log(total);
-        if (want_top) {
-            top_out->reserve(top_k + 1u);
-            for (int32_t i : ids) keep_top(*top_out, top_k, {i, static_cast<double>(logits[i])});
-            for (auto& entry : *top_out) entry.second -= log_z;
-        }
-        return {best, logits[best] - log_z};
-    }
-    if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < ids.size()) {
-        std::nth_element(ids.begin(), ids.begin() + sp.top_k, ids.end(), better);
-        ids.resize(sp.top_k);
-    }
-    if (sp.top_p < 1) std::sort(ids.begin(), ids.end(), better);
-    auto shifted = [&](int32_t i) { return (logits[i] - peak) / sp.temperature; };
-    mass.clear();
-    mass.reserve(ids.size());
-    double total = 0;
-    for (int32_t i : ids) mass.push_back(total += std::exp(shifted(i)));
-    size_t kept = ids.size();
-    if (sp.top_p < 1) {
-        const auto cut = std::lower_bound(mass.begin(), mass.end(), sp.top_p * total);
-        total = *cut;
-        kept = static_cast<size_t>(cut - mass.begin()) + 1u;
-    }
-    std::mt19937_64 rng(sp.seed + history.size());
-    const double draw = std::min(std::generate_canonical<double, 53>(rng) * total, std::nextafter(total, 0.0));
-    const auto id = ids[std::upper_bound(mass.begin(), mass.end(), draw) - mass.begin()];
-    const double log_total = std::log(total);
-    if (want_top) {
-        top_out->reserve(top_k + 1u);
-        for (size_t j = 0; j < kept; ++j) keep_top(*top_out, top_k, {ids[j], shifted(ids[j])});
-        for (auto& entry : *top_out) entry.second -= log_total;
-    }
-    return {id, shifted(id) - log_total};
+    return sample_traced_logprobs(logits, sp, history.data(), history.size(), blocked, ids, mass, top_k, top_out);
 }
 
 std::pair<int32_t, double> sample_with_logprob(std::vector<float>& logits, const SamplingParams& sp,

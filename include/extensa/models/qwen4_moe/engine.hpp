@@ -219,6 +219,11 @@ public:
     bool batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out, std::string& err);
     bool batch_release_slot(uint32_t slot_id, std::string& err);
     bool lora_hotswap(const LoraSwapRequest& req, LoraSwapResult& out, std::string& err);
+    // Batch diagnostics (tests / gates): captured bucketed-graph count, and an FNV-1a hash over a slot's
+    // first `pages` KV pages (page bytes + live indexer pool) so fork/COW isolation can be asserted exactly.
+    uint64_t batch_graph_captures() const noexcept;
+    bool batch_slot_kv_hash(uint32_t slot_id, uint32_t pages, uint64_t& out_hash, std::string& err);
+    bool batch_slot_gdn_is_fp8(uint32_t slot_id) const noexcept;
 
     int32_t live_lcp() const { return live_lcp_; }
     int32_t radix_lcp() const { return radix_lcp_; }
@@ -1094,6 +1099,12 @@ private:
     void release_batch_pool();
     bool release_all_batch_slots(std::string& err);
     bool is_all_vram_batch_eligible() const noexcept;
+    // True while Elastic Tail Pool expert slots are lent to extra batch slots: the C=1 pager must not carve
+    // expert slots then (they would sit below the borrowed block and be handed back to the expert cache).
+    bool kv_carve_blocked() const noexcept;
+    bool restore_elastic_tail_pool(std::string& err);
+    bool convert_slot_gdn_state(uint32_t slot_id, bool to_fp8, std::string& err);
+    bool batch_slot0_gdn_to_f16(std::string& err);
 
     bool ensure_device_join_arena(std::string& err);
 };

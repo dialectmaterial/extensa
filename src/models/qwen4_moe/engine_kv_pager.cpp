@@ -36,6 +36,7 @@ uint32_t Qwen4Engine::estimate_active_slots_after_kv(uint32_t needed_tokens) con
     const uint32_t needed_pages = std::max<uint32_t>(1u, (needed_tokens + KV::kPageTokens - 1u) / KV::kPageTokens);
     uint32_t active = active_expert_slots_;
     if (needed_pages <= seq_.allocated_kv_pages || shared_.w == nullptr || shared_.w->expert_cache_vram.base() == nullptr) return active;
+    if (kv_carve_blocked()) return active;  // Elastic Tail Pool borrowed: growth goes to host pages
     const uint32_t slots_per_page = kv_slots_per_page();
     // Same floor as ensure_kv_pages: hostless all-VRAM never carves into the resident experts + prefill reserve.
     const uint32_t expert_floor =
@@ -106,7 +107,7 @@ bool Qwen4Engine::grow_kv_index_scores(uint32_t needed_pages, uint32_t expert_fl
         const uint32_t need_slots =
             static_cast<uint32_t>((need_bytes + slot_bytes - 1ull) / slot_bytes);
         const uint32_t min_keep = std::max<uint32_t>((shared_.w->expert_cache_slots >= 2600u) ? 2400u : 64u, expert_floor);
-        if (cache_base != nullptr && active_expert_slots_ >= min_keep + need_slots) {
+        if (cache_base != nullptr && !kv_carve_blocked() && active_expert_slots_ >= min_keep + need_slots) {
             d_idx_scores_ = reinterpret_cast<float*>(carve_kv_expert_slots(need_slots));
             d_idx_scores_cap_blocks_ = full_blocks;
             d_idx_scores_borrowed_slots_ = need_slots;
@@ -134,7 +135,7 @@ uint8_t* Qwen4Engine::alloc_kv_index_page(uint32_t expert_floor) {
         return ptr;
     }
     const uint32_t min_keep = std::max<uint32_t>((shared_.w->expert_cache_slots >= 2600u) ? 2400u : 64u, expert_floor);
-    if (cache_base == nullptr || active_expert_slots_ < min_keep + idx_slots_per_chunk) return nullptr;
+    if (cache_base == nullptr || kv_carve_blocked() || active_expert_slots_ < min_keep + idx_slots_per_chunk) return nullptr;
     uint8_t* chunk_base = carve_kv_expert_slots(idx_slots_per_chunk);
     for (uint32_t k = idx_pages_per_chunk - 1u; k >= 1u; --k) {
         free_idx_vram_pool_.push_back(chunk_base + static_cast<uint64_t>(k) * idx_page_bytes);
@@ -442,7 +443,10 @@ bool Qwen4Engine::grow_kv_page(KvGrowth& growth, std::string& err) {
     const uint32_t p = seq_.allocated_kv_pages;
     const uint32_t slots_per_page = kv_slots_per_page();
     const uint64_t page_bytes = kv_page_bytes();
+    // While Elastic Tail Pool slots are borrowed, a carve would land BELOW the borrowed block and be handed
+    // back to the expert cache on restore (live KV overwritten by promotions): place the page on host instead.
     if (shared_.w->expert_cache_vram.base() != nullptr && seq_.vram_kv_pages < vram_kv_page_cap_ &&
+        !kv_carve_blocked() &&
         active_expert_slots_ >= std::max<uint32_t>(16u, growth.expert_floor) + slots_per_page) {
         uint8_t* dev_p = carve_kv_expert_slots(slots_per_page);
         seq_.kv_pages[p] = KvPageMeta{true, seq_.vram_kv_pages, nullptr, dev_p, nullptr, nullptr, -1};
@@ -662,7 +666,9 @@ bool Qwen4Engine::release_kv_pages(std::string& err, bool reclaim_host_pool) {
     d_idx_scores_cap_blocks_ = d_idx_scores_static_cap_blocks_;
     d_idx_scores_borrowed_slots_ = 0u;
     idx_scores_dyn_vram_.release();
-    if (shared_.w != nullptr) {
+    // Borrowed Elastic Tail Pool slots sit at [active_expert_slots_, ...): nothing was carved below them, so
+    // keep the watermark; restore_elastic_tail_pool() returns everything once the extra slots are idle.
+    if (shared_.w != nullptr && !kv_carve_blocked()) {
         active_expert_slots_ = shared_.w->expert_cache_slots;
     }
     device_expert_map_dirty_ = true;

@@ -35,7 +35,8 @@ struct BatchSlotDesc {
     uint32_t token_count{0};              // 1 for decode, 1..prefill_chunk_cap for prefill chunk
     BatchTokenKind kind{BatchTokenKind::Decode};
     bool compute_logits{true};            // True for decode and final prefill chunk
-    uint8_t pad_[2]{0, 0};
+    bool want_logprobs{false};            // Request is traced: sample + score via extensa::sample_traced_logprobs
+    uint8_t pad_[1]{0};
     uint64_t kv_table_handle{0};          // Opaque KV page-table handle (0 = use slot's resident table)
     const int32_t* recent_tokens{nullptr};
     uint32_t recent_tokens_len{0};

@@ -349,13 +349,21 @@ void qsa_qmma_sf_set_override(int mode);
 
 // Cascade Indexer descriptor for shared-prefix ragged multi-slot QSA scoring (C=1..32).
 // Scores the shared prefix KV pages once across all slots sharing a prefix, then per-slot private suffixes.
+// Stage 1 only shares blocks between slots whose first KV page pointer (pages[0]) equals the group reference's,
+// and only up to min(own, reference) shared blocks, so heterogeneous fork families never read past the
+// reference's allocated pages. Arrays are device pointers (CUDA-graph safe, zero driver queries); tests may
+// pass host arrays with host_marshaled = true plus a pre-allocated qsa_cascade_host_stage_bytes() buffer.
 struct RaggedQsaSlotDesc {
     const int32_t* slot_positions{nullptr};      // [num_slots] token position per active slot
-    const int32_t* slot_rope_deltas{nullptr};    // [num_slots] multimodal RoPE delta per slot
+    const int32_t* slot_rope_deltas{nullptr};    // [num_slots] multimodal RoPE delta per slot (nullable)
     const uint32_t* slot_shared_blocks{nullptr}; // [num_slots] number of shared-prefix 4-token blocks (0 if unshared)
-    const QsaKvView* slot_kv_views{nullptr};     // [num_slots] per-slot KV views (device or host-marshaled)
+    const QsaKvView* slot_kv_views{nullptr};     // [num_slots] per-slot KV views
     uint32_t num_slots{0};
+    bool host_marshaled{false};                  // arrays above live in host memory (eager tests only)
+    void* host_stage_dev{nullptr};               // >= qsa_cascade_host_stage_bytes(num_slots) device bytes
 };
+
+uint64_t qsa_cascade_host_stage_bytes(uint32_t num_slots);
 
 bool qsa_indexer_cascade_select_ragged(const float* idx_qk_batch_dev,
                                        uint32_t idx_qk_stride,

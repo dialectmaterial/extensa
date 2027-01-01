@@ -248,6 +248,7 @@ SchedulerStepPlan BatchScheduler::build_next_step() {
             s.grammar_handle = r.grammar_handle;
             s.sampling_handle = r.sampling_handle;
             s.tool_choice_handle = r.tool_choice_handle;
+            s.want_logprobs = r.want_logprobs || r.top_logprobs_k > 0u;
             if (decode) {
                 s.kind = BatchTokenKind::Decode;
                 s.pos = r.next_pos;

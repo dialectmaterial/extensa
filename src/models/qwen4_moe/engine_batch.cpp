@@ -3,6 +3,7 @@
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/dispatch_counters.hpp"
+#include "extensa/core/traced_sampler.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/gemm_blackwell_batched.hpp"
@@ -34,9 +35,30 @@ constexpr uint32_t kBatchMaxWaveTokens = kMaxBatchConcurrencyAllVram;  // 32
 constexpr uint32_t kBatchGraphCacheCap = 16u;
 constexpr uint32_t kMinHybridExpertSlotsFloor = 64u;
 constexpr uint64_t kBatchVramAllocHeadroomBytes = 128ull << 20;
+constexpr uint32_t kBatchTopK = 64u;  // GPU top-K tail width (matches sample_next's 64-candidate cap)
 
 inline bool is_not_yet_implemented_err(const std::string& err) {
     return err.find("not yet implemented") != std::string::npos;
+}
+
+inline const SamplingParams& slot_sampling(const BatchSlotDesc& sd) {
+    static const SamplingParams kDefault{};
+    return sd.sampling_handle ? *static_cast<const SamplingParams*>(sd.sampling_handle) : kDefault;
+}
+
+inline bool grammar_row_active(const BatchSlotDesc& sd) {
+    const auto* gr = static_cast<const server::JsonGrammarRunner*>(sd.grammar_handle);
+    const auto* tc = static_cast<const server::ToolChoiceRunner*>(sd.tool_choice_handle);
+    return (gr != nullptr && gr->is_active()) || (tc != nullptr && tc->is_active() && tc->is_constraining());
+}
+
+// sample_next()'s stochastic candidate width: top_k when set (grammar rows cap it at 64), else 64.
+inline uint32_t sampler_eff_k(const SamplingParams& p, uint32_t vocab, bool grammar_cap) {
+    if (p.top_k > 0 && static_cast<uint32_t>(p.top_k) < vocab) {
+        const uint32_t k = static_cast<uint32_t>(p.top_k);
+        return grammar_cap ? std::min<uint32_t>(k, kBatchTopK) : k;
+    }
+    return kBatchTopK;
 }
 
 // Numerically stable exact log-softmax logprob + optional top-K (token_id, logprob) extraction.
@@ -69,6 +91,7 @@ void compute_logprobs_host(const float* logits,
             out_sampled_lp = -std::numeric_limits<float>::infinity();
         }
     }
+    out_top.clear();
     if (top_k > 0u) {
         const uint32_t k = std::min<uint32_t>(top_k, vocab_size);
         std::vector<std::pair<float, int32_t>> cand;
@@ -83,7 +106,6 @@ void compute_logprobs_host(const float* logits,
         std::nth_element(cand.begin(), cand.begin() + k, cand.end(), cmp);
         cand.resize(k);
         std::sort(cand.begin(), cand.end(), cmp);
-        out_top.clear();
         out_top.reserve(k);
         for (const auto& [val, id] : cand) {
             const float lp = std::isfinite(val) ? static_cast<float>(static_cast<double>(val) - lse)
@@ -93,7 +115,48 @@ void compute_logprobs_host(const float* logits,
     }
 }
 
+// sample_next()'s tempered top-k / top-p Philox draw over candidates already sorted (value desc, id asc).
+int32_t philox_draw_sorted(const std::pair<float, int32_t>* top, uint32_t lim, const SamplingParams& params,
+                           int32_t pos_after) {
+    thread_local std::vector<float> probs;
+    probs.resize(lim);
+    const float inv_t = 1.0f / params.temperature;
+    const float max_l = top[0].first;
+    float sum = 0.0f;
+    for (uint32_t i = 0u; i < lim; ++i) {
+        probs[i] = std::isfinite(top[i].first) ? std::exp((top[i].first - max_l) * inv_t) : 0.0f;
+        sum += probs[i];
+    }
+    if (!(sum > 0.0f)) return top[0].second;
+    for (uint32_t i = 0u; i < lim; ++i) probs[i] /= sum;
+    uint32_t cut = lim;
+    if (params.top_p < 1.0f) {
+        float cum = 0.0f;
+        for (uint32_t i = 0u; i < lim; ++i) {
+            cum += probs[i];
+            if (cum >= params.top_p) {
+                cut = i + 1u;
+                break;
+            }
+        }
+    }
+    float norm_sum = 0.0f;
+    for (uint32_t i = 0u; i < cut; ++i) norm_sum += probs[i];
+    float r = ops::philox_u01(params.seed, static_cast<uint32_t>(pos_after), ops::kPhiloxSample) * norm_sum;
+    for (uint32_t i = 0u; i < cut; ++i) {
+        r -= probs[i];
+        if (r <= 0.0f) return top[i].second;
+    }
+    return top[cut - 1u].second;
+}
+
+inline bool cand_better(const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second;
+}
+
 // Host sampling matching Qwen4Engine::sample_next() math (Philox counter at post-step `pos_after`).
+// `grammar_masked_on_gpu` means this row's disallowed logits are already -inf (GPU bitmask applied); otherwise
+// an active grammar is enforced on the host with is_token_allowed.
 int32_t sample_from_logits_host(std::vector<float>& logits,
                                 uint32_t vocab_size,
                                 const SamplingParams& params,
@@ -126,107 +189,56 @@ int32_t sample_from_logits_host(std::vector<float>& logits,
         }
     }
 
-    if (grammar_active && !grammar_masked_on_gpu) {
+    std::vector<std::pair<float, int32_t>> allowed;
+    if (grammar_active && grammar_masked_on_gpu) {
+        // GPU bitmask already set every disallowed logit to -inf: same candidate set as the host branch below.
+        if (params.temperature <= 0.0f) {
+            int32_t best_id = -1;
+            float best_val = -std::numeric_limits<float>::infinity();
+            for (uint32_t v = 0u; v < vocab_size; ++v) {
+                if (logits[v] > best_val) {
+                    best_val = logits[v];
+                    best_id = static_cast<int32_t>(v);
+                }
+            }
+            return best_id >= 0 ? best_id : grammar->eos_id();  // fully masked row -> EOS, never token 0
+        }
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            if (std::isfinite(logits[v])) allowed.emplace_back(logits[v], static_cast<int32_t>(v));
+        }
+        if (allowed.empty()) return grammar->eos_id();
+    } else if (grammar_active) {
         if (params.temperature <= 0.0f) {
             return grammar->select_best_allowed_full_vocab(logits.data(), vocab_size);
         }
-        const uint32_t eff_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < vocab_size)
-                                   ? std::min<uint32_t>(static_cast<uint32_t>(params.top_k), 64u)
-                                   : 64u;
-        std::vector<std::pair<float, int32_t>> allowed;
-        allowed.reserve(eff_k);
         for (uint32_t v = 0u; v < vocab_size; ++v) {
             if (std::isfinite(logits[v]) && grammar->is_token_allowed(grammar->state(), static_cast<int32_t>(v))) {
                 allowed.emplace_back(logits[v], static_cast<int32_t>(v));
             }
         }
         if (allowed.empty()) return grammar->select_best_allowed_full_vocab(logits.data(), vocab_size);
-        std::sort(allowed.begin(), allowed.end(), [](const auto& a, const auto& b) {
-            return a.first != b.first ? a.first > b.first : a.second < b.second;
-        });
-        const uint32_t lim = std::min<uint32_t>(static_cast<uint32_t>(allowed.size()), eff_k);
-        const float inv_t = 1.0f / params.temperature;
-        const float max_l = allowed[0].first;
-        std::vector<float> probs(lim);
-        float sum = 0.0f;
-        for (uint32_t i = 0u; i < lim; ++i) {
-            probs[i] = std::exp((allowed[i].first - max_l) * inv_t);
-            sum += probs[i];
-        }
-        for (float& p : probs) p /= sum;
-        uint32_t cut = lim;
-        if (params.top_p < 1.0f) {
-            float cum = 0.0f;
-            for (uint32_t i = 0u; i < lim; ++i) {
-                cum += probs[i];
-                if (cum >= params.top_p) {
-                    cut = i + 1u;
-                    break;
-                }
-            }
-        }
-        float norm_sum = 0.0f;
-        for (uint32_t i = 0u; i < cut; ++i) norm_sum += probs[i];
-        float r = ops::philox_u01(params.seed, static_cast<uint32_t>(pos_after), ops::kPhiloxSample) * norm_sum;
-        for (uint32_t i = 0u; i < cut; ++i) {
-            r -= probs[i];
-            if (r <= 0.0f) return allowed[i].second;
-        }
-        return allowed[cut - 1u].second;
-    }
-
-    if (tc_active) {
+    } else if (tc_active) {
         if (params.temperature <= 0.0f) {
-            int32_t tok = tool_choice->select_best_allowed_full_vocab_state(
+            const int32_t tok = tool_choice->select_best_allowed_full_vocab_state(
                 tool_choice->state(), logits.data(), vocab_size);
             return tok >= 0 ? tok : S::kEosTokenId;
         }
-        const uint32_t eff_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < vocab_size)
-                                   ? std::min<uint32_t>(static_cast<uint32_t>(params.top_k), 64u)
-                                   : 64u;
-        std::vector<std::pair<float, int32_t>> allowed;
         for (uint32_t v = 0u; v < vocab_size; ++v) {
             if (std::isfinite(logits[v]) && tool_choice->is_token_allowed(tool_choice->state(), static_cast<int32_t>(v))) {
                 allowed.emplace_back(logits[v], static_cast<int32_t>(v));
             }
         }
         if (allowed.empty()) {
-            int32_t tok = tool_choice->select_best_allowed_full_vocab_state(
+            const int32_t tok = tool_choice->select_best_allowed_full_vocab_state(
                 tool_choice->state(), logits.data(), vocab_size);
             return tok >= 0 ? tok : S::kEosTokenId;
         }
-        std::sort(allowed.begin(), allowed.end(), [](const auto& a, const auto& b) {
-            return a.first != b.first ? a.first > b.first : a.second < b.second;
-        });
-        const uint32_t lim = std::min<uint32_t>(static_cast<uint32_t>(allowed.size()), eff_k);
-        const float inv_t = 1.0f / params.temperature;
-        const float max_l = allowed[0].first;
-        std::vector<float> probs(lim);
-        float sum = 0.0f;
-        for (uint32_t i = 0u; i < lim; ++i) {
-            probs[i] = std::exp((allowed[i].first - max_l) * inv_t);
-            sum += probs[i];
-        }
-        for (float& p : probs) p /= sum;
-        uint32_t cut = lim;
-        if (params.top_p < 1.0f) {
-            float cum = 0.0f;
-            for (uint32_t i = 0u; i < lim; ++i) {
-                cum += probs[i];
-                if (cum >= params.top_p) {
-                    cut = i + 1u;
-                    break;
-                }
-            }
-        }
-        float norm_sum = 0.0f;
-        for (uint32_t i = 0u; i < cut; ++i) norm_sum += probs[i];
-        float r = ops::philox_u01(params.seed, static_cast<uint32_t>(pos_after), ops::kPhiloxSample) * norm_sum;
-        for (uint32_t i = 0u; i < cut; ++i) {
-            r -= probs[i];
-            if (r <= 0.0f) return allowed[i].second;
-        }
-        return allowed[cut - 1u].second;
+    }
+    if (grammar_active || tc_active) {
+        std::sort(allowed.begin(), allowed.end(), cand_better);
+        const uint32_t lim = std::min<uint32_t>(static_cast<uint32_t>(allowed.size()),
+                                                sampler_eff_k(params, vocab_size, /*grammar_cap=*/true));
+        return philox_draw_sorted(allowed.data(), lim, params, pos_after);
     }
 
     if (params.temperature <= 0.0f) {
@@ -241,52 +253,61 @@ int32_t sample_from_logits_host(std::vector<float>& logits,
         return best_id;
     }
 
-    const uint32_t k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < vocab_size)
-                           ? static_cast<uint32_t>(params.top_k)
-                           : 64u;
+    const uint32_t k = sampler_eff_k(params, vocab_size, /*grammar_cap=*/false);
     std::vector<std::pair<float, int32_t>> top;
     top.reserve(vocab_size);
-    for (uint32_t v = 0u; v < vocab_size; ++v) {
-        top.emplace_back(logits[v], static_cast<int32_t>(v));
-    }
-    auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-        if (a.first != b.first) return a.first > b.first;
-        return a.second < b.second;
-    };
-    std::nth_element(top.begin(), top.begin() + k, top.end(), cmp);
+    for (uint32_t v = 0u; v < vocab_size; ++v) top.emplace_back(logits[v], static_cast<int32_t>(v));
+    std::nth_element(top.begin(), top.begin() + k, top.end(), cand_better);
     top.resize(k);
-    std::sort(top.begin(), top.end(), cmp);
+    std::sort(top.begin(), top.end(), cand_better);
+    return philox_draw_sorted(top.data(), k, params, pos_after);
+}
 
-    const float inv_t = 1.0f / params.temperature;
-    const float max_l = top[0].first;
-    std::vector<float> probs(k);
-    float sum = 0.0f;
-    for (uint32_t i = 0u; i < k; ++i) {
-        probs[i] = std::isfinite(top[i].first) ? std::exp((top[i].first - max_l) * inv_t) : 0.0f;
-        sum += probs[i];
-    }
-    if (sum <= 0.0f) return top[0].second;
-    for (float& p : probs) p /= sum;
-
-    uint32_t cut = k;
-    if (params.top_p < 1.0f) {
-        float cum = 0.0f;
-        for (uint32_t i = 0u; i < k; ++i) {
-            cum += probs[i];
-            if (cum >= params.top_p) {
-                cut = i + 1u;
-                break;
-            }
+// One full-logits row, shared by the C=1 logprob path and every C>1 tile so both sample and score identically:
+// traced rows (no grammar) use the B1-W2 extensa::sample_traced_logprobs distribution; every other row uses the
+// sample_next()-equivalent Philox sampler, with logprobs (when requested) from the post-penalty logits.
+int32_t sample_full_row_host(std::vector<float>& row_logits,
+                             const BatchSlotDesc& sd,
+                             int32_t pos_after,
+                             bool traced,
+                             bool want_lp,
+                             uint32_t top_k,
+                             bool grammar_masked_on_gpu,
+                             float& out_lp,
+                             std::vector<std::pair<int32_t, float>>& out_top,
+                             std::vector<int32_t>& ids_scratch,
+                             std::vector<double>& mass_scratch,
+                             std::vector<std::pair<int32_t, double>>& top_scratch) {
+    using S = Qwen4A3BShape;
+    const SamplingParams& sp = slot_sampling(sd);
+    const auto* gr = static_cast<const server::JsonGrammarRunner*>(sd.grammar_handle);
+    auto* tc = static_cast<server::ToolChoiceRunner*>(sd.tool_choice_handle);
+    out_lp = 0.0f;
+    out_top.clear();
+    if (traced && !grammar_row_active(sd)) {
+        const auto s = sample_traced_logprobs(row_logits, sp, sd.recent_tokens, sd.recent_tokens_len, -1,
+                                              ids_scratch, mass_scratch, top_k, top_k > 0u ? &top_scratch : nullptr);
+        out_lp = static_cast<float>(s.second);
+        if (top_k > 0u) {
+            out_top.reserve(top_scratch.size());
+            for (const auto& [id, lp] : top_scratch) out_top.emplace_back(id, static_cast<float>(lp));
         }
+        return s.first >= 0 ? s.first : S::kEosTokenId;
     }
-    float norm_sum = 0.0f;
-    for (uint32_t i = 0u; i < cut; ++i) norm_sum += probs[i];
-    float r = ops::philox_u01(params.seed, static_cast<uint32_t>(pos_after), ops::kPhiloxSample) * norm_sum;
-    for (uint32_t i = 0u; i < cut; ++i) {
-        r -= probs[i];
-        if (r <= 0.0f) return top[i].second;
+    const int32_t tok = sample_from_logits_host(row_logits, S::kVocabSize, sp, sd.recent_tokens,
+                                                sd.recent_tokens_len, pos_after, gr, tc, grammar_masked_on_gpu);
+    if (want_lp || top_k > 0u) {
+        compute_logprobs_host(row_logits.data(), S::kVocabSize, tok, want_lp, top_k, out_lp, out_top);
     }
-    return top[cut - 1u].second;
+    return tok;
+}
+
+uint64_t fnv1a_bytes(uint64_t h, const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
 }
 
 }  // namespace
@@ -299,11 +320,16 @@ struct Qwen4Engine::BatchRuntimeState {
 
     enum class ProbeState : uint8_t { Unknown = 0, Available = 1, Unavailable = 2 };
 
-    struct SharedPageRec {
-        uint8_t* dev_ptr{nullptr};
-        void* host_ptr{nullptr};
+    // Batch-owned refcounted KV page. Slot 0's seq_.kv_pages stay exclusively owned by the C=1 pager; forks of
+    // slot 0 copy its live pages ONCE into these, so the pager may spill/recycle slot-0 pages at any time.
+    // The KV buffer and its optional VRAM indexer pool are refcounted together.
+    struct BatchKvPage {
+        uint8_t* dev_ptr{nullptr};      // device-visible KV page (VRAM, or mapped pinned host RAM)
+        void* host_ptr{nullptr};        // non-null when backed by mapped pinned host RAM
+        bool in_vram{false};
+        uint8_t* idx_vram_ptr{nullptr}; // compact VRAM pooled-indexer page for host pages (nullptr = embedded)
         std::unique_ptr<VramArena> vram_owner;
-        bool from_slot0{false};
+        std::unique_ptr<VramArena> idx_owner;
         uint32_t refcount{0};
     };
 
@@ -323,6 +349,7 @@ struct Qwen4Engine::BatchRuntimeState {
         VramArena fp8_gdn_arena;   // Optional LeapQuant FP8 GDN state
         VramArena kv_ptrs_arena;   // Device page pointer tables (d_kv_page_ptrs + d_idx_page_ptrs)
         void* h_kv_ptrs_pinned{nullptr};
+        uint64_t kv_tbl_bytes{0};
         uint8_t* d_state_base{nullptr};
         uint8_t* d_small_state_base{nullptr};
         std::array<void*, S::kNumGdnLayers> d_gdn_state{};
@@ -337,15 +364,16 @@ struct Qwen4Engine::BatchRuntimeState {
         uint8_t** h_kv_page_ptrs{nullptr};
         uint8_t** d_idx_page_ptrs{nullptr};
         uint8_t** h_idx_page_ptrs{nullptr};
-        std::vector<uint8_t*> kv_page_ptrs;
-        std::vector<uint8_t*> idx_page_ptrs;
+        std::vector<uint8_t*> kv_page_ptrs;   // BatchKvPage handles (dev_ptr keys)
     };
 
     // Device-indirect parameter block copied in ONE async H2D before every ragged step / graph replay.
+    // Every per-slot pointer a kernel touches lives here, so one captured graph serves any slot combination.
     struct alignas(256) DeviceStepDescriptors {
         void* gdn_state_ptrs[S::kNumGdnLayers][kBatchMaxWaveTokens];
         float* gdn_scale_ptrs[S::kNumGdnLayers][kBatchMaxWaveTokens];
         float* gdn_conv_ptrs[S::kNumGdnLayers][kBatchMaxWaveTokens];
+        float* ple_hist_ptrs[kBatchMaxWaveTokens];
         uint32_t slot_tok_off[kBatchMaxWaveTokens];
         uint32_t slot_tok_cnt[kBatchMaxWaveTokens];
         int32_t slot_pos[kBatchMaxWaveTokens];
@@ -358,26 +386,25 @@ struct Qwen4Engine::BatchRuntimeState {
         kernels::QsaKvView qsa_tok_kv_views[S::kNumQsaLayers][kBatchMaxWaveTokens];
     };
 
+    // Bucketed graph key: nothing slot-specific (slot ids, active count, PLE history, state or KV pointers are
+    // all read through DeviceStepDescriptors), so any <= bucket combination replays the same graph.
     struct BatchGraphKey {
         uint32_t bucket{0};
-        uint32_t active_c{0};
         uint32_t scores_stride{0};
-        uint8_t tail_mode{0};  // 0 = 40L + final norm, 2 = 40L + final_hc + lm_head argmax_b32
+        uint8_t tail_mode{0};  // 0 = 40L + final norm, 1 = + lm_head top-64, 2 = + lm_head argmax
         bool q4_kv{false};
         bool gdn_fp8{false};
         bool use_w4a4{false};
-        bool use_ragged_gdn{false};
         bool any_sparse{false};
         bool pdl_active{false};
         const void* idx_scores_ptr{nullptr};
-        std::array<uint32_t, kBatchMaxWaveTokens> slot_ids{};
+        const void* stream{nullptr};
 
         bool operator==(const BatchGraphKey& o) const {
-            return bucket == o.bucket && active_c == o.active_c && scores_stride == o.scores_stride &&
-                   tail_mode == o.tail_mode && q4_kv == o.q4_kv && gdn_fp8 == o.gdn_fp8 &&
-                   use_w4a4 == o.use_w4a4 && use_ragged_gdn == o.use_ragged_gdn &&
+            return bucket == o.bucket && scores_stride == o.scores_stride && tail_mode == o.tail_mode &&
+                   q4_kv == o.q4_kv && gdn_fp8 == o.gdn_fp8 && use_w4a4 == o.use_w4a4 &&
                    any_sparse == o.any_sparse && pdl_active == o.pdl_active &&
-                   idx_scores_ptr == o.idx_scores_ptr && slot_ids == o.slot_ids;
+                   idx_scores_ptr == o.idx_scores_ptr && stream == o.stream;
         }
     };
 
@@ -385,22 +412,25 @@ struct Qwen4Engine::BatchRuntimeState {
         BatchGraphKey key{};
         void* exec{nullptr};
         uint64_t lru_tick{0};
+        bool capture_failed{false};  // never retried until the next invalidation
     };
 
     bool slot0_in_use{false};
-    uint32_t slot0_shared_prefix_pages{0};
     bool slot0_gdn_is_fp8{false};
     VramArena slot0_fp8_gdn_arena;
     std::array<uint8_t*, S::kNumGdnLayers> slot0_d_gdn_fp8_state{};
     std::array<float*, S::kNumGdnLayers> slot0_d_gdn_fp8_scales{};
+    bool gdn_fp8_mode{false};  // hysteresis state: on at >= 16 active slots, off at <= 8
 
     std::deque<ExtraSlot> extra_slots;  // index i corresponds to slot_id = i + 1
     uint32_t elastic_borrowed_count{0};
+    uint32_t elastic_borrow_top{0};     // active_expert_slots_ just before the first borrow
 
-    // Refcounted KV page pool
-    std::unordered_map<uint8_t*, SharedPageRec> page_recs;
+    // Refcounted batch KV page pool
+    std::unordered_map<uint8_t*, BatchKvPage> pages;
     std::vector<std::unique_ptr<VramArena>> free_vram_kv_pages;
     std::vector<std::pair<void*, uint8_t*>> free_host_kv_pages;
+    std::vector<std::unique_ptr<VramArena>> free_idx_vram_pages;
 
     // Lazy activation & descriptor workspace (allocated on first multi-slot batch_step)
     bool ws_ready{false};
@@ -412,6 +442,7 @@ struct Qwen4Engine::BatchRuntimeState {
     VramArena w4a4_vram;
     VramArena grammar_vram;
     uint32_t grammar_cap_rows{0};
+    VramArena topk_vram;
     void* h_pinned{nullptr};
 
     // Device activation pointers inside ws_vram
@@ -447,6 +478,11 @@ struct Qwen4Engine::BatchRuntimeState {
     uint8_t* d_lm_scratch{nullptr};
     DeviceStepDescriptors* d_desc{nullptr};
 
+    // GPU top-64 tail (lazy; only stochastic no-logprob rollouts use it)
+    uint8_t* d_topk_scratch{nullptr};
+    int32_t* d_topk_ids{nullptr};
+    float* d_topk_vals{nullptr};
+
     // Pinned host pointers inside h_pinned
     uint16_t* h_emb{nullptr};
     uint8_t* h_ple_fp8{nullptr};
@@ -460,6 +496,8 @@ struct Qwen4Engine::BatchRuntimeState {
     uint32_t* h_g_unique_cnt{nullptr};
     uint32_t* h_g_pair_tok{nullptr};
     float* h_g_pair_w{nullptr};
+    int32_t* h_topk_ids{nullptr};
+    float* h_topk_vals{nullptr};
     DeviceStepDescriptors* h_desc{nullptr};
 
     // Optional device logits / idx_scores / grammar pointers
@@ -470,6 +508,10 @@ struct Qwen4Engine::BatchRuntimeState {
     std::vector<uint32_t> h_grammar_masks;
     std::vector<const uint32_t*> h_grammar_ptrs;
     std::vector<float> h_logits_tile;
+    std::vector<float> h_row_logits;
+    std::vector<int32_t> ids_scratch;
+    std::vector<double> mass_scratch;
+    std::vector<std::pair<int32_t, double>> top_scratch;
 
     // Capability probes (cached once; zero overhead on steady state)
     ProbeState ragged_gdn_probe{ProbeState::Unknown};
@@ -479,6 +521,7 @@ struct Qwen4Engine::BatchRuntimeState {
     // Bucketed CUDA graph cache (C in {2, 4, 8, 12, 16, 24, 32})
     std::vector<BatchGraphEntry> graphs;
     uint64_t graph_lru_tick{0};
+    uint64_t graph_captures{0};
 
     void invalidate_graphs() {
         for (auto& g : graphs) {
@@ -492,24 +535,37 @@ struct Qwen4Engine::BatchRuntimeState {
 
     uint64_t total_vram_bytes() const noexcept {
         uint64_t tot = ws_vram.capacity() + logits_vram.capacity() + idx_scores_vram.capacity() +
-                       w4a4_vram.capacity() + grammar_vram.capacity() + slot0_fp8_gdn_arena.capacity();
+                       w4a4_vram.capacity() + grammar_vram.capacity() + topk_vram.capacity() +
+                       slot0_fp8_gdn_arena.capacity();
         for (const auto& es : extra_slots) {
             tot += es.state_arena.capacity() + es.fp8_gdn_arena.capacity() + es.kv_ptrs_arena.capacity();
         }
-        for (const auto& kv : page_recs) {
+        for (const auto& kv : pages) {
             if (kv.second.vram_owner) tot += kv.second.vram_owner->capacity();
+            if (kv.second.idx_owner) tot += kv.second.idx_owner->capacity();
         }
         for (const auto& fp : free_vram_kv_pages) {
             if (fp) tot += fp->capacity();
         }
+        for (const auto& fp : free_idx_vram_pages) {
+            if (fp) tot += fp->capacity();
+        }
         return tot;
+    }
+
+    static void free_page_storage(BatchKvPage& rec) {
+        if (rec.host_ptr != nullptr) {
+            cuda_free_pinned_small(rec.host_ptr);
+            rec.host_ptr = nullptr;
+        }
+        if (rec.vram_owner) rec.vram_owner->release();
+        if (rec.idx_owner) rec.idx_owner->release();
     }
 
     void release_all() {
         invalidate_graphs();
         for (auto& es : extra_slots) {
             es.kv_page_ptrs.clear();
-            es.idx_page_ptrs.clear();
             if (es.h_kv_ptrs_pinned != nullptr) {
                 cuda_free_pinned_small(es.h_kv_ptrs_pinned);
                 es.h_kv_ptrs_pinned = nullptr;
@@ -522,14 +578,8 @@ struct Qwen4Engine::BatchRuntimeState {
             es.elastic_borrowed = false;
         }
         extra_slots.clear();
-        for (auto& kv : page_recs) {
-            if (kv.second.host_ptr != nullptr) {
-                cuda_free_pinned_small(kv.second.host_ptr);
-                kv.second.host_ptr = nullptr;
-            }
-            if (kv.second.vram_owner) kv.second.vram_owner->release();
-        }
-        page_recs.clear();
+        for (auto& kv : pages) free_page_storage(kv.second);
+        pages.clear();
         for (auto& fp : free_vram_kv_pages) {
             if (fp) fp->release();
         }
@@ -538,6 +588,10 @@ struct Qwen4Engine::BatchRuntimeState {
             if (hp.first != nullptr) cuda_free_pinned_small(hp.first);
         }
         free_host_kv_pages.clear();
+        for (auto& fp : free_idx_vram_pages) {
+            if (fp) fp->release();
+        }
+        free_idx_vram_pages.clear();
         if (h_pinned != nullptr) {
             cuda_free_pinned_small(h_pinned);
             h_pinned = nullptr;
@@ -545,8 +599,13 @@ struct Qwen4Engine::BatchRuntimeState {
         slot0_fp8_gdn_arena.release();
         slot0_gdn_is_fp8 = false;
         slot0_in_use = false;
-        slot0_shared_prefix_pages = 0u;
+        gdn_fp8_mode = false;
         elastic_borrowed_count = 0u;
+        elastic_borrow_top = 0u;
+        topk_vram.release();
+        d_topk_scratch = nullptr;
+        d_topk_ids = nullptr;
+        d_topk_vals = nullptr;
         grammar_vram.release();
         w4a4_vram.release();
         idx_scores_vram.release();
@@ -560,41 +619,33 @@ struct Qwen4Engine::BatchRuntimeState {
 
     ~BatchRuntimeState() { release_all(); }
 
-    bool has_any_slot0_shared_refs() const {
-        for (const auto& kv : page_recs) {
-            if (kv.second.from_slot0 && kv.second.refcount > 0u) return true;
-        }
-        return false;
-    }
-
-    bool alloc_kv_page(uint64_t page_bytes, bool prefer_vram, uint8_t*& out_dev, std::string& err) {
+    // Allocates one zero-refcount-free page (refcount 1). VRAM pages embed their indexer pool; host pages get
+    // a compact VRAM indexer page when VRAM allows, so indexer scans stay in GDDR even for host KV.
+    bool alloc_kv_page(uint64_t page_bytes, uint64_t idx_page_bytes, bool prefer_vram, uint8_t*& out_dev,
+                       std::string& err) {
         out_dev = nullptr;
-        if (prefer_vram) {
-            if (!free_vram_kv_pages.empty()) {
-                auto arena = std::move(free_vram_kv_pages.back());
-                free_vram_kv_pages.pop_back();
-                out_dev = arena->base();
-                SharedPageRec rec{};
-                rec.dev_ptr = out_dev;
-                rec.vram_owner = std::move(arena);
-                rec.refcount = 1u;
-                page_recs[out_dev] = std::move(rec);
-                return true;
-            }
+        auto vram_fits = [&](uint64_t bytes) {
             uint64_t free_b = 0, tot_b = 0;
             std::string qerr;
-            if (query_vram_usage(free_b, tot_b, qerr) && free_b >= page_bytes + kBatchVramAllocHeadroomBytes) {
+            return query_vram_usage(free_b, tot_b, qerr) && free_b >= bytes + kBatchVramAllocHeadroomBytes;
+        };
+        BatchKvPage rec{};
+        rec.refcount = 1u;
+        if (prefer_vram) {
+            if (!free_vram_kv_pages.empty()) {
+                rec.vram_owner = std::move(free_vram_kv_pages.back());
+                free_vram_kv_pages.pop_back();
+            } else if (vram_fits(page_bytes)) {
                 auto arena = std::make_unique<VramArena>();
                 std::string aerr;
-                if (arena->init(page_bytes, aerr)) {
-                    out_dev = arena->base();
-                    SharedPageRec rec{};
-                    rec.dev_ptr = out_dev;
-                    rec.vram_owner = std::move(arena);
-                    rec.refcount = 1u;
-                    page_recs[out_dev] = std::move(rec);
-                    return true;
-                }
+                if (arena->init(page_bytes, aerr)) rec.vram_owner = std::move(arena);
+            }
+            if (rec.vram_owner) {
+                rec.dev_ptr = rec.vram_owner->base();
+                rec.in_vram = true;
+                out_dev = rec.dev_ptr;
+                pages[out_dev] = std::move(rec);
+                return true;
             }
         }
         void* hp = nullptr;
@@ -608,47 +659,66 @@ struct Qwen4Engine::BatchRuntimeState {
             if (!cuda_alloc_pinned_mapped(hp, dev_raw, page_bytes, err)) return false;
             dp = static_cast<uint8_t*>(dev_raw);
         }
-        out_dev = dp;
-        SharedPageRec rec{};
         rec.dev_ptr = dp;
         rec.host_ptr = hp;
-        rec.refcount = 1u;
-        page_recs[dp] = std::move(rec);
+        rec.in_vram = false;
+        if (!free_idx_vram_pages.empty()) {
+            rec.idx_owner = std::move(free_idx_vram_pages.back());
+            free_idx_vram_pages.pop_back();
+        } else if (idx_page_bytes > 0u && vram_fits(idx_page_bytes)) {
+            auto arena = std::make_unique<VramArena>();
+            std::string aerr;
+            if (arena->init(idx_page_bytes, aerr)) rec.idx_owner = std::move(arena);
+        }
+        rec.idx_vram_ptr = rec.idx_owner ? rec.idx_owner->base() : nullptr;
+        out_dev = dp;
+        pages[dp] = std::move(rec);
         return true;
     }
 
-    void retain_kv_page(uint8_t* dev_ptr, bool from_slot0) {
-        if (dev_ptr == nullptr) return;
-        auto it = page_recs.find(dev_ptr);
-        if (it == page_recs.end()) {
-            SharedPageRec rec{};
-            rec.dev_ptr = dev_ptr;
-            rec.from_slot0 = from_slot0;
-            rec.refcount = 2u;
-            page_recs[dev_ptr] = std::move(rec);
-        } else {
-            ++it->second.refcount;
-        }
+    BatchKvPage* find_page(uint8_t* dev_ptr) {
+        auto it = pages.find(dev_ptr);
+        return it == pages.end() ? nullptr : &it->second;
+    }
+
+    // Separate VRAM indexer page of a live pool page (nullptr = indexer pool embedded in the KV page).
+    uint8_t* page_idx(uint8_t* dev_ptr) {
+        const BatchKvPage* rec = find_page(dev_ptr);
+        EXTENSA_ASSERT(rec != nullptr);
+        return rec != nullptr ? rec->idx_vram_ptr : nullptr;
+    }
+
+    uint32_t page_refcount(uint8_t* dev_ptr) {
+        const BatchKvPage* rec = find_page(dev_ptr);
+        EXTENSA_ASSERT(rec != nullptr);
+        return rec != nullptr ? rec->refcount : 0u;
+    }
+
+    void retain_kv_page(uint8_t* dev_ptr) {
+        BatchKvPage* rec = find_page(dev_ptr);
+        EXTENSA_ASSERT(rec != nullptr && rec->refcount > 0u);
+        ++rec->refcount;
     }
 
     void release_kv_page(uint8_t* dev_ptr) {
         if (dev_ptr == nullptr) return;
-        auto it = page_recs.find(dev_ptr);
-        if (it == page_recs.end()) return;
-        if (it->second.refcount > 0u) --it->second.refcount;
-        if (it->second.refcount == 0u) {
-            if (it->second.vram_owner) {
-                free_vram_kv_pages.push_back(std::move(it->second.vram_owner));
-            } else if (it->second.host_ptr != nullptr) {
-                free_host_kv_pages.emplace_back(it->second.host_ptr, it->second.dev_ptr);
-            }
-            page_recs.erase(it);
+        auto it = pages.find(dev_ptr);
+        EXTENSA_ASSERT(it != pages.end() && it->second.refcount > 0u);
+        if (--it->second.refcount > 0u) return;
+        BatchKvPage& rec = it->second;
+        if (rec.idx_owner) free_idx_vram_pages.push_back(std::move(rec.idx_owner));
+        if (rec.vram_owner) {
+            free_vram_kv_pages.push_back(std::move(rec.vram_owner));
+        } else if (rec.host_ptr != nullptr) {
+            free_host_kv_pages.emplace_back(rec.host_ptr, rec.dev_ptr);
         }
+        pages.erase(it);
     }
 
-    bool ensure_workspace(std::string& err) {
+    bool ensure_workspace(uint32_t idx_budget, std::string& err) {
         if (ws_ready) return true;
         constexpr uint32_t M = kBatchMaxWaveTokens;
+        const uint64_t cells_per_row = std::max<uint64_t>(idx_budget, S::kIdxBudget) + 16u;
 
         const uint64_t lm_scratch_bytes = align_up(680ull * M * sizeof(uint64_t), 256);
         const uint64_t desc_bytes = align_up(static_cast<uint64_t>(sizeof(DeviceStepDescriptors)), 256);
@@ -670,7 +740,7 @@ struct Qwen4Engine::BatchRuntimeState {
             align_up(static_cast<uint64_t>(M) * S::kTopK * sizeof(int32_t), 256) +
             align_up(static_cast<uint64_t>(M) * S::kTopK * sizeof(float), 256) +
             6144ull + 256ull +
-            align_up(static_cast<uint64_t>(M) * (S::kIdxBudget + 16u) * sizeof(int32_t), 256) +
+            align_up(static_cast<uint64_t>(M) * cells_per_row * sizeof(int32_t), 256) +
             align_up(static_cast<uint64_t>(M) * sizeof(int32_t), 256) +
             lm_scratch_bytes + desc_bytes + (64ull << 10);
 
@@ -707,12 +777,12 @@ struct Qwen4Engine::BatchRuntimeState {
         d_g_pair_tok = reinterpret_cast<uint32_t*>(d_meta + 4096u);
         d_g_pair_w = reinterpret_cast<float*>(d_meta + 5120u);
         d_num_unique_hits = static_cast<uint32_t*>(ws_vram.alloc(sizeof(uint32_t), 256));
-        d_idx_cells = static_cast<int32_t*>(ws_vram.alloc(static_cast<uint64_t>(M) * (S::kIdxBudget + 16u) * sizeof(int32_t), 256));
+        d_idx_cells = static_cast<int32_t*>(ws_vram.alloc(static_cast<uint64_t>(M) * cells_per_row * sizeof(int32_t), 256));
         d_argmax_ids = static_cast<int32_t*>(ws_vram.alloc(static_cast<uint64_t>(M) * sizeof(int32_t), 256));
         d_lm_scratch = static_cast<uint8_t*>(ws_vram.alloc(lm_scratch_bytes, 256));
         d_desc = static_cast<DeviceStepDescriptors*>(ws_vram.alloc(sizeof(DeviceStepDescriptors), 256));
 
-        constexpr uint64_t kPinnedCap = 1280ull << 10;
+        constexpr uint64_t kPinnedCap = 1536ull << 10;
         if (!cuda_alloc_pinned_small(h_pinned, kPinnedCap, err)) {
             ws_vram.release();
             return false;
@@ -733,8 +803,10 @@ struct Qwen4Engine::BatchRuntimeState {
             h_g_pair_tok = gm.alloc<uint32_t>(256u, 4u);
             h_g_pair_w = gm.alloc<float>(256u, 4u);
         }
+        h_topk_ids = hp.alloc<int32_t>(static_cast<uint64_t>(M) * kBatchTopK, 256u);
+        h_topk_vals = hp.alloc<float>(static_cast<uint64_t>(M) * kBatchTopK, 256u);
         h_desc = hp.alloc<DeviceStepDescriptors>(1u, 256u);
-        if (h_desc == nullptr || d_desc == nullptr) {
+        if (h_desc == nullptr || d_desc == nullptr || h_topk_vals == nullptr) {
             cuda_free_pinned_small(h_pinned);
             h_pinned = nullptr;
             ws_vram.release();
@@ -744,6 +816,19 @@ struct Qwen4Engine::BatchRuntimeState {
         EXTENSA_ASSERT(hp.used() <= kPinnedCap);
         *h_desc = DeviceStepDescriptors{};
         ws_ready = true;
+        return true;
+    }
+
+    bool ensure_topk_buf(uint32_t lm_cols, std::string& err) {
+        if (d_topk_scratch != nullptr) return true;
+        constexpr uint32_t M = kBatchMaxWaveTokens;
+        const uint64_t scratch_b = align_up(ops::gemv_q6_lmhead_topk_scratch_bytes(lm_cols, 8u, kBatchTopK), 256);
+        const uint64_t ids_b = align_up(static_cast<uint64_t>(M) * kBatchTopK * sizeof(int32_t), 256);
+        const uint64_t vals_b = align_up(static_cast<uint64_t>(M) * kBatchTopK * sizeof(float), 256);
+        if (!topk_vram.init(scratch_b + ids_b + vals_b, err)) return false;
+        d_topk_scratch = topk_vram.base();
+        d_topk_ids = reinterpret_cast<int32_t*>(topk_vram.base() + scratch_b);
+        d_topk_vals = reinterpret_cast<float*>(topk_vram.base() + scratch_b + ids_b);
         return true;
     }
 
@@ -765,7 +850,7 @@ struct Qwen4Engine::BatchRuntimeState {
         if (stream != nullptr) {
             if (!cuda_stream_sync(stream, err)) return false;
         }
-        invalidate_graphs();
+        invalidate_graphs();  // graphs bake the idx_scores pointer + stride (both in the key as well)
         const uint32_t cap = std::max<uint32_t>(4096u, static_cast<uint32_t>(align_up(needed_blocks + 256u, 256u)));
         idx_scores_vram.release();
         d_idx_scores = nullptr;
@@ -822,7 +907,8 @@ struct Qwen4Engine::BatchRuntimeState {
         }
     }
 
-    static bool ensure_extra_slot_kv_tables(ExtraSlot& es, uint32_t max_kv_pages, std::string& err) {
+    // Host AND device page tables start zeroed, so a kernel never follows a stale or uninitialised pointer.
+    static bool ensure_extra_slot_kv_tables(ExtraSlot& es, uint32_t max_kv_pages, void* stream, std::string& err) {
         if (es.d_kv_page_ptrs != nullptr && es.h_kv_page_ptrs != nullptr) return true;
         const uint64_t tbl_bytes = align_up(static_cast<uint64_t>(max_kv_pages) * sizeof(uint8_t*), 256);
         if (!es.kv_ptrs_arena.init(2ull * tbl_bytes, err)) return false;
@@ -835,11 +921,31 @@ struct Qwen4Engine::BatchRuntimeState {
             return false;
         }
         std::memset(es.h_kv_ptrs_pinned, 0, static_cast<size_t>(2ull * tbl_bytes));
+        if (!cuda_memset_zero_async(es.kv_ptrs_arena.base(), 2ull * tbl_bytes, stream, err)) return false;
+        es.kv_tbl_bytes = tbl_bytes;
         es.h_kv_page_ptrs = reinterpret_cast<uint8_t**>(es.h_kv_ptrs_pinned);
         es.h_idx_page_ptrs = reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(es.h_kv_ptrs_pinned) + tbl_bytes);
         es.kv_page_ptrs.assign(max_kv_pages, nullptr);
-        es.idx_page_ptrs.assign(max_kv_pages, nullptr);
         es.allocated_kv_pages = 0u;
+        return true;
+    }
+
+    // Drops every page reference of an extra slot and zeroes both host and device tables (idempotent).
+    bool drop_extra_slot_pages(ExtraSlot& es, void* stream, std::string& err) {
+        const uint32_t n = es.allocated_kv_pages;
+        for (uint32_t p = 0u; p < n; ++p) {
+            release_kv_page(es.kv_page_ptrs[p]);
+            es.kv_page_ptrs[p] = nullptr;
+            if (es.h_kv_page_ptrs != nullptr) es.h_kv_page_ptrs[p] = nullptr;
+            if (es.h_idx_page_ptrs != nullptr) es.h_idx_page_ptrs[p] = nullptr;
+        }
+        es.allocated_kv_pages = 0u;
+        es.shared_prefix_pages = 0u;
+        if (n > 0u && es.d_kv_page_ptrs != nullptr) {
+            const uint64_t pb = static_cast<uint64_t>(n) * sizeof(uint8_t*);
+            if (!cuda_memset_zero_async(es.d_kv_page_ptrs, pb, stream, err)) return false;
+            if (!cuda_memset_zero_async(es.d_idx_page_ptrs, pb, stream, err)) return false;
+        }
         return true;
     }
 
@@ -877,11 +983,37 @@ void Qwen4Engine::BatchRuntimeDeleter::operator()(BatchRuntimeState* p) const no
     delete p;
 }
 
+namespace {
+
+// Copies one KV page (all layers) plus its LIVE indexer pool. The live pool is src_idx when the source page has
+// a separate indexer page (QSA writes go there), else the pool embedded in the page itself.
+bool copy_kv_page_with_idx(uint8_t* dst_dev, uint8_t* dst_idx, const uint8_t* src_dev, const uint8_t* src_idx,
+                           uint64_t page_bytes, uint64_t layer_stride, uint64_t idx_pool_off,
+                           uint64_t idx_layer_stride, void* stream, std::string& err) {
+    using S = Qwen4A3BShape;
+    if (!cuda_copy_d2d_async(dst_dev, src_dev, page_bytes, stream, err)) return false;
+    if (src_idx == nullptr && dst_idx == nullptr) return true;
+    for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
+        const uint8_t* s = (src_idx != nullptr) ? src_idx + static_cast<size_t>(ql) * idx_layer_stride
+                                                : src_dev + static_cast<size_t>(ql) * layer_stride + idx_pool_off;
+        uint8_t* d = (dst_idx != nullptr) ? dst_idx + static_cast<size_t>(ql) * idx_layer_stride
+                                          : dst_dev + static_cast<size_t>(ql) * layer_stride + idx_pool_off;
+        if (!cuda_copy_d2d_async(d, s, idx_layer_stride, stream, err)) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 bool Qwen4Engine::is_all_vram_batch_eligible() const noexcept {
     if (shared_.w == nullptr) return false;
     return shared_.w->expert_cache_slots >= Qwen4A3BShape::kTotalExperts &&
            active_expert_slots_ >= Qwen4A3BShape::kTotalExperts &&
            shared_.w->sc6_outlier_count == 0u;
+}
+
+bool Qwen4Engine::kv_carve_blocked() const noexcept {
+    return batch_ != nullptr && batch_->elastic_borrowed_count > 0u;
 }
 
 uint32_t Qwen4Engine::max_concurrency() const noexcept {
@@ -916,11 +1048,63 @@ uint64_t Qwen4Engine::batch_vram_bytes() const noexcept {
     return batch_ ? batch_->total_vram_bytes() : 0ull;
 }
 
+uint64_t Qwen4Engine::batch_graph_captures() const noexcept {
+    return batch_ ? batch_->graph_captures : 0ull;
+}
+
+bool Qwen4Engine::batch_slot_gdn_is_fp8(uint32_t slot_id) const noexcept {
+    if (!batch_) return false;
+    if (slot_id == 0u) return batch_->slot0_gdn_is_fp8;
+    if (slot_id - 1u >= batch_->extra_slots.size()) return false;
+    return batch_->extra_slots[slot_id - 1u].gdn_is_fp8;
+}
+
 int32_t Qwen4Engine::slot_pos(uint32_t slot_id) const noexcept {
     if (slot_id == 0u) return seq_.pos;
     if (!batch_ || slot_id - 1u >= batch_->extra_slots.size()) return -1;
     const auto& es = batch_->extra_slots[slot_id - 1u];
     return es.in_use ? es.pos : -1;
+}
+
+bool Qwen4Engine::batch_slot_kv_hash(uint32_t slot_id, uint32_t pages, uint64_t& out_hash, std::string& err) {
+    assert_gpu_owner_thread();
+    out_hash = 1469598103934665603ull;
+    if (!cuda_stream_sync(dev_.stream, err)) return false;
+    const uint64_t page_bytes = kv_page_bytes();
+    const uint64_t idx_bytes = kv_idx_page_bytes();
+    std::vector<uint8_t> buf(static_cast<size_t>(page_bytes));
+    std::vector<uint8_t> ibuf(static_cast<size_t>(idx_bytes));
+    for (uint32_t p = 0u; p < pages; ++p) {
+        const uint8_t* kv = nullptr;
+        const uint8_t* idx = nullptr;
+        if (slot_id == 0u) {
+            if (p >= seq_.allocated_kv_pages) {
+                err = "batch_slot_kv_hash: slot 0 page out of range";
+                return false;
+            }
+            kv = seq_.h_kv_page_ptrs[p];
+            idx = seq_.h_idx_page_ptrs[p];
+        } else {
+            if (!batch_ || slot_id - 1u >= batch_->extra_slots.size() ||
+                p >= batch_->extra_slots[slot_id - 1u].allocated_kv_pages) {
+                err = "batch_slot_kv_hash: slot page out of range";
+                return false;
+            }
+            const auto& es = batch_->extra_slots[slot_id - 1u];
+            kv = es.h_kv_page_ptrs[p];
+            idx = es.h_idx_page_ptrs[p];
+        }
+        if (kv == nullptr) {
+            err = "batch_slot_kv_hash: page not resident (NVMe-spilled)";
+            return false;
+        }
+        if (!cuda_copy_d2h_async(buf.data(), kv, page_bytes, dev_.stream, err)) return false;
+        if (idx != nullptr && !cuda_copy_d2h_async(ibuf.data(), idx, idx_bytes, dev_.stream, err)) return false;
+        if (!cuda_stream_sync(dev_.stream, err)) return false;
+        out_hash = fnv1a_bytes(out_hash, buf.data(), buf.size());
+        if (idx != nullptr) out_hash = fnv1a_bytes(out_hash, ibuf.data(), ibuf.size());
+    }
+    return true;
 }
 
 void Qwen4Engine::release_batch_pool() {
@@ -930,27 +1114,103 @@ void Qwen4Engine::release_batch_pool() {
     }
 }
 
+// Returns every borrowed Elastic Tail Pool expert slot. Nothing can have been carved below the borrowed block
+// (kv_carve_blocked), so the watermark must sit exactly at the borrow base.
+bool Qwen4Engine::restore_elastic_tail_pool(std::string& err) {
+    if (!batch_ || batch_->elastic_borrowed_count == 0u || shared_.w == nullptr) return true;
+    if (!sync_commit_stream(err)) return false;
+    if (!cuda_stream_sync(dev_.stream, err)) return false;
+    auto& b = *batch_;
+    const uint32_t restore_slots = b.elastic_borrowed_count * kElasticGdnExpertSlotsPerSeq;
+    EXTENSA_ASSERT(b.elastic_borrow_top >= restore_slots);
+    const uint32_t borrow_base = b.elastic_borrow_top - restore_slots;
+    EXTENSA_ASSERT_MSG(active_expert_slots_ == borrow_base,
+                       "Elastic Tail Pool: expert slots were carved below the borrowed block");
+    for (auto& s : b.extra_slots) {
+        if (!s.elastic_borrowed) continue;
+        EXTENSA_ASSERT(!s.in_use);
+        s.state_arena.release();
+        s.fp8_gdn_arena.release();
+        s.d_state_base = nullptr;
+        s.d_small_state_base = nullptr;
+        s.d_gdn_state.fill(nullptr);
+        s.d_gdn_fp8_state.fill(nullptr);
+        s.d_gdn_fp8_scales.fill(nullptr);
+        s.d_gdn_conv_hist.fill(nullptr);
+        s.d_ple_hist = nullptr;
+        s.d_idx_tail.fill(nullptr);
+        s.gdn_is_fp8 = false;
+        s.state_allocated = false;
+        s.elastic_borrowed = false;
+    }
+    // Slot 0 keeps any pages it carved before the first borrow (they sit above the borrowed block); if it has
+    // released them meanwhile, the whole cache comes back.
+    const bool slot0_holds_carve = seq_.allocated_kv_pages > 0u || d_idx_scores_borrowed_slots_ > 0u ||
+                                   !free_idx_vram_pool_.empty();
+    const uint32_t target = slot0_holds_carve ? b.elastic_borrow_top : shared_.w->expert_cache_slots;
+    b.elastic_borrowed_count = 0u;
+    b.elastic_borrow_top = 0u;
+    active_expert_slots_ = std::min<uint32_t>(shared_.w->expert_cache_slots, target);
+    device_expert_map_dirty_ = true;
+    heap_rebuild();
+    dev_.decode_graphs.invalidate_graphs();
+    return true;
+}
+
 bool Qwen4Engine::release_all_batch_slots(std::string& err) {
     if (!batch_) return true;
     if (dev_.stream != nullptr) {
         if (!cuda_stream_sync(dev_.stream, err)) return false;
     }
-    const uint32_t restore_elastic = batch_->elastic_borrowed_count * kElasticGdnExpertSlotsPerSeq;
+    for (auto& es : batch_->extra_slots) es.in_use = false;
+    if (!restore_elastic_tail_pool(err)) return false;
     batch_->release_all();
     batch_.reset();
-    if (restore_elastic > 0u && shared_.w != nullptr) {
-        active_expert_slots_ = std::min<uint32_t>(shared_.w->expert_cache_slots,
-                                                  active_expert_slots_ + restore_elastic);
-        device_expert_map_dirty_ = true;
-        heap_rebuild();
-        dev_.decode_graphs.invalidate_graphs();
-    }
     return true;
+}
+
+bool Qwen4Engine::convert_slot_gdn_state(uint32_t slot_id, bool to_fp8, std::string& err) {
+    using S = Qwen4A3BShape;
+    EXTENSA_ASSERT(batch_ != nullptr);
+    auto& b = *batch_;
+    const bool is0 = (slot_id == 0u);
+    BatchRuntimeState::ExtraSlot* es = is0 ? nullptr : &b.extra_slots[slot_id - 1u];
+    bool& flag = is0 ? b.slot0_gdn_is_fp8 : es->gdn_is_fp8;
+    if (flag == to_fp8) return true;
+    auto& d_fp8 = is0 ? b.slot0_d_gdn_fp8_state : es->d_gdn_fp8_state;
+    auto& d_sc = is0 ? b.slot0_d_gdn_fp8_scales : es->d_gdn_fp8_scales;
+    if (to_fp8) {
+        auto& arena = is0 ? b.slot0_fp8_gdn_arena : es->fp8_gdn_arena;
+        if (!BatchRuntimeState::alloc_fp8_gdn_buffers(arena, d_fp8, d_sc, err)) return false;
+    }
+    for (uint32_t g = 0u; g < S::kNumGdnLayers; ++g) {
+        void* f16 = is0 ? seq_.d_gdn_state[g] : es->d_gdn_state[g];
+        const bool ok = to_fp8
+            ? kernels::gdn_state_f16_to_fp8(static_cast<const uint16_t*>(f16), d_fp8[g], d_sc[g],
+                                            S::kGdnValHeads, dev_.stream, err)
+            : kernels::gdn_state_fp8_to_f16(d_fp8[g], d_sc[g], static_cast<uint16_t*>(f16),
+                                            S::kGdnValHeads, dev_.stream, err);
+        if (!ok) return false;  // FP16 state untouched on a failed f16->fp8 probe; flag unchanged
+    }
+    flag = to_fp8;
+    return true;
+}
+
+bool Qwen4Engine::batch_slot0_gdn_to_f16(std::string& err) {
+    if (!batch_ || !batch_->slot0_gdn_is_fp8) return true;
+    return convert_slot_gdn_state(0u, /*to_fp8=*/false, err);
 }
 
 // =================================================================================================
 // Public Continuous-Batching API: batch_acquire_slot, batch_release_slot, batch_fork, batch_step
 // =================================================================================================
+
+namespace {
+
+// Slot 0 is recycled in place: its pages are exclusive to the C=1 pager, so releasing them never touches a
+// forked child. While Elastic Tail Pool slots are borrowed the carved pages cannot be returned (they sit
+// above the borrowed block); they are kept for slot 0's own reuse and returned by restore_elastic_tail_pool.
+}  // namespace
 
 bool Qwen4Engine::batch_acquire_slot(uint32_t& out_slot_id, std::string& err) {
     assert_gpu_owner_thread();
@@ -966,52 +1226,16 @@ bool Qwen4Engine::batch_acquire_slot(uint32_t& out_slot_id, std::string& err) {
     if (!slot0_busy) {
         if (!sync_commit_stream(err)) return false;
         if (!cuda_stream_sync(dev_.stream, err)) return false;
-        // Release slot 0's previous state cleanly without disturbing any active extra slots.
-        if (batch_ != nullptr && batch_->has_any_slot0_shared_refs()) {
-            for (uint32_t p = 0u; p < seq_.allocated_kv_pages; ++p) {
-                batch_->release_kv_page(seq_.h_kv_page_ptrs[p]);
+        if (batch_ == nullptr) {
+            // Pure C=1 path: 0 bytes of batch VRAM.
+            if (seq_.pos != 0 || seq_.allocated_kv_pages > 0u) {
+                if (!reset(err)) return false;
             }
-            seq_.pos = 0;
-            seq_.rope_delta = 0;
-            seq_.prev_tok1 = -1;
-            seq_.prev_tok2 = -1;
-            seq_.history_tokens.clear();
-            ngram_clear();
-            if (seq_.d_state_base != nullptr && seq_.state_zero_bytes > 0u) {
-                if (!cuda_memset_zero_async(seq_.d_state_base, seq_.state_zero_bytes, dev_.stream, err)) return false;
-            }
-            batch_->slot0_shared_prefix_pages = 0u;
-            batch_->slot0_gdn_is_fp8 = false;
-            batch_->slot0_in_use = true;
-            if (!cuda_stream_sync(dev_.stream, err)) return false;
-        } else {
-            // Pure C=1 path: keep batch_ == nullptr so 0 bytes of batch state/VRAM exist!
-            if (batch_ == nullptr) {
-                if (seq_.pos != 0 || seq_.allocated_kv_pages > 0u) {
-                    if (!reset(err)) return false;
-                }
-                batch_.reset(new BatchRuntimeState());
-                batch_->slot0_in_use = true;
-            } else {
-                // Extra slots may exist (none sharing slot 0 pages); only zero slot 0.
-                if (batch_->elastic_borrowed_count == 0u) {
-                    if (!release_kv_pages(err, /*reclaim_host_pool=*/false)) return false;
-                }
-                seq_.pos = 0;
-                seq_.rope_delta = 0;
-                seq_.prev_tok1 = -1;
-                seq_.prev_tok2 = -1;
-                seq_.history_tokens.clear();
-                ngram_clear();
-                if (seq_.d_state_base != nullptr && seq_.state_zero_bytes > 0u) {
-                    if (!cuda_memset_zero_async(seq_.d_state_base, seq_.state_zero_bytes, dev_.stream, err)) return false;
-                    if (!cuda_stream_sync(dev_.stream, err)) return false;
-                }
-                batch_->slot0_shared_prefix_pages = 0u;
-                batch_->slot0_gdn_is_fp8 = false;
-                batch_->slot0_in_use = true;
-            }
+            batch_.reset(new BatchRuntimeState());
+        } else if (!batch_release_slot(0u, err)) {
+            return false;
         }
+        batch_->slot0_in_use = true;
         out_slot_id = 0u;
         return true;
     }
@@ -1020,7 +1244,6 @@ bool Qwen4Engine::batch_acquire_slot(uint32_t& out_slot_id, std::string& err) {
         err = "Qwen4Engine::batch_acquire_slot: max_concurrency (1) reached";
         return false;
     }
-    if (!batch_) batch_.reset(new BatchRuntimeState());
     const uint32_t max_extra = max_c - 1u;
     if (batch_->extra_slots.size() < max_extra) {
         batch_->extra_slots.resize(max_extra);
@@ -1048,7 +1271,7 @@ bool Qwen4Engine::batch_acquire_slot(uint32_t& out_slot_id, std::string& err) {
     }
 
     auto& es = batch_->extra_slots[static_cast<size_t>(chosen)];
-    if (!BatchRuntimeState::ensure_extra_slot_kv_tables(es, seq_.max_kv_pages, err)) return false;
+    if (!BatchRuntimeState::ensure_extra_slot_kv_tables(es, seq_.max_kv_pages, dev_.stream, err)) return false;
 
     if (!es.state_allocated) {
         const bool all_vram = is_all_vram_batch_eligible();
@@ -1062,20 +1285,36 @@ bool Qwen4Engine::batch_acquire_slot(uint32_t& out_slot_id, std::string& err) {
             es.state_allocated = true;
         } else {
             // Hybrid GPU (e.g. 8 GB RTX 5060, C <= 4): Elastic Tail Pool borrows kElasticGdnExpertSlotsPerSeq (20)
-            // expert slots from the tail of expert_cache_vram!
+            // expert slots from the tail of expert_cache_vram.
+            const uint64_t slot_bytes = shared_.w->expert_layout.slot_bytes;
+            const uint64_t borrowed_bytes = static_cast<uint64_t>(kElasticGdnExpertSlotsPerSeq) * slot_bytes;
+            if (borrowed_bytes < seq_.gdn_state_total_bytes) {
+                err = "Qwen4Engine::batch_acquire_slot: Elastic Tail Pool block (" +
+                      std::to_string(borrowed_bytes >> 20) + " MiB) cannot hold the GDN state (" +
+                      std::to_string(seq_.gdn_state_total_bytes >> 20) + " MiB)";
+                return false;
+            }
             if (shared_.w->expert_cache_vram.base() == nullptr ||
                 active_expert_slots_ < kMinHybridExpertSlotsFloor + kElasticGdnExpertSlotsPerSeq) {
                 err = "Qwen4Engine::batch_acquire_slot: insufficient hybrid expert cache slots for Elastic Tail Pool";
                 return false;
             }
+            // No promotion DMA (round promotions, promo ring, aux-stream MoE work) may still target the tail.
             if (!drain_kv_growth_transfers(err)) return false;
+            if (!drain_promo_ring(/*blocking=*/true, /*update_device_map=*/true, err)) return false;
+            if (dev_.moe_aux_stream != nullptr && !cuda_stream_sync(dev_.moe_aux_stream, err)) return false;
             if (!cuda_stream_sync(dev_.stream, err)) return false;
             dev_.decode_graphs.invalidate_graphs();
             batch_->invalidate_graphs();
 
+            auto& b = *batch_;
+            if (b.elastic_borrowed_count == 0u) {
+                b.elastic_borrow_top = active_expert_slots_;
+            } else {
+                EXTENSA_ASSERT(active_expert_slots_ ==
+                               b.elastic_borrow_top - b.elastic_borrowed_count * kElasticGdnExpertSlotsPerSeq);
+            }
             uint8_t* tail_ptr = carve_kv_expert_slots(kElasticGdnExpertSlotsPerSeq);
-            const uint64_t borrowed_bytes =
-                static_cast<uint64_t>(kElasticGdnExpertSlotsPerSeq) * shared_.w->expert_layout.slot_bytes;
             if (borrowed_bytes >= seq_.state_zero_bytes) {
                 BatchRuntimeState::init_extra_slot_state_ptrs(es, tail_ptr, tail_ptr + seq_.gdn_state_total_bytes,
                                                               shared_.gdn_state_fp16);
@@ -1084,6 +1323,7 @@ bool Qwen4Engine::batch_acquire_slot(uint32_t& out_slot_id, std::string& err) {
                 // small_state (3.11 MiB) in tiny lazy arena.
                 if (!es.state_arena.init(seq_.small_state_bytes, err)) {
                     active_expert_slots_ += kElasticGdnExpertSlotsPerSeq;
+                    if (b.elastic_borrowed_count == 0u) b.elastic_borrow_top = 0u;
                     device_expert_map_dirty_ = true;
                     heap_rebuild();
                     return false;
@@ -1092,7 +1332,7 @@ bool Qwen4Engine::batch_acquire_slot(uint32_t& out_slot_id, std::string& err) {
             }
             es.elastic_borrowed = true;
             es.state_allocated = true;
-            ++batch_->elastic_borrowed_count;
+            ++b.elastic_borrowed_count;
         }
     }
 
@@ -1109,9 +1349,7 @@ bool Qwen4Engine::batch_acquire_slot(uint32_t& out_slot_id, std::string& err) {
     es.prev_tok1 = -1;
     es.prev_tok2 = -1;
     es.history_tokens.clear();
-    es.allocated_kv_pages = 0u;
-    std::fill(es.kv_page_ptrs.begin(), es.kv_page_ptrs.end(), nullptr);
-    std::fill(es.idx_page_ptrs.begin(), es.idx_page_ptrs.end(), nullptr);
+    EXTENSA_ASSERT(es.allocated_kv_pages == 0u);
 
     out_slot_id = static_cast<uint32_t>(chosen) + 1u;
     return true;
@@ -1123,17 +1361,21 @@ bool Qwen4Engine::batch_release_slot(uint32_t slot_id, std::string& err) {
         err = "Qwen4Engine::batch_release_slot: engine not initialized";
         return false;
     }
+    if (!sync_commit_stream(err)) return false;
     if (!cuda_stream_sync(dev_.stream, err)) return false;
 
     if (slot_id == 0u) {
+        // Idempotent: slot 0's pages belong to seq_ alone (children hold batch-owned copies).
         if (batch_ != nullptr) {
-            batch_->invalidate_graphs();
-            for (uint32_t p = 0u; p < seq_.allocated_kv_pages; ++p) {
-                batch_->release_kv_page(seq_.h_kv_page_ptrs[p]);
-            }
             batch_->slot0_in_use = false;
-            batch_->slot0_shared_prefix_pages = 0u;
-            batch_->slot0_gdn_is_fp8 = false;
+            batch_->slot0_gdn_is_fp8 = false;  // state is zeroed below
+        }
+        if (!kv_carve_blocked()) {
+            if (!release_kv_pages(err, /*reclaim_host_pool=*/false)) return false;
+        } else if (seq_.nvme_spilled_pages > 0u) {
+            err = "Qwen4Engine::batch_release_slot: slot 0 holds NVMe-spilled KV while Elastic Tail Pool slots are "
+                  "borrowed; release the extra slots first";
+            return false;
         }
         seq_.pos = 0;
         seq_.rope_delta = 0;
@@ -1141,16 +1383,6 @@ bool Qwen4Engine::batch_release_slot(uint32_t slot_id, std::string& err) {
         seq_.prev_tok2 = -1;
         seq_.history_tokens.clear();
         ngram_clear();
-        const bool any_extra_active = [&]() {
-            if (!batch_) return false;
-            for (const auto& es : batch_->extra_slots) {
-                if (es.in_use) return true;
-            }
-            return false;
-        }();
-        if (!any_extra_active && (!batch_ || (!batch_->has_any_slot0_shared_refs() && batch_->elastic_borrowed_count == 0u))) {
-            if (!release_kv_pages(err, /*reclaim_host_pool=*/false)) return false;
-        }
         if (seq_.d_state_base != nullptr && seq_.state_zero_bytes > 0u) {
             if (!cuda_memset_zero_async(seq_.d_state_base, seq_.state_zero_bytes, dev_.stream, err)) return false;
             if (!cuda_stream_sync(dev_.stream, err)) return false;
@@ -1163,26 +1395,17 @@ bool Qwen4Engine::batch_release_slot(uint32_t slot_id, std::string& err) {
         return false;
     }
 
-    batch_->invalidate_graphs();
+    // Bucketed graphs read every slot pointer through the step descriptors: releasing never invalidates them.
     auto& es = batch_->extra_slots[slot_id - 1u];
-    for (uint32_t p = 0u; p < es.allocated_kv_pages; ++p) {
-        batch_->release_kv_page(es.kv_page_ptrs[p]);
-        es.kv_page_ptrs[p] = nullptr;
-        es.idx_page_ptrs[p] = nullptr;
-        if (es.h_kv_page_ptrs != nullptr) es.h_kv_page_ptrs[p] = nullptr;
-        if (es.h_idx_page_ptrs != nullptr) es.h_idx_page_ptrs[p] = nullptr;
-    }
-    es.allocated_kv_pages = 0u;
+    if (!batch_->drop_extra_slot_pages(es, dev_.stream, err)) return false;
     es.in_use = false;
     es.gdn_is_fp8 = false;
-    es.shared_prefix_pages = 0u;
     es.pos = 0;
     es.rope_delta = 0;
     es.prev_tok1 = -1;
     es.prev_tok2 = -1;
     es.history_tokens.clear();
 
-    // Check if all extra slots are now idle (concurrency back to C <= 1):
     bool any_extra_active = false;
     for (const auto& s : batch_->extra_slots) {
         if (s.in_use) {
@@ -1191,42 +1414,24 @@ bool Qwen4Engine::batch_release_slot(uint32_t slot_id, std::string& err) {
         }
     }
     if (!any_extra_active) {
-        // Hybrid Elastic Tail Pool restoration: return 100% of borrowed expert slots back to expert_cache_vram!
-        if (batch_->elastic_borrowed_count > 0u) {
-            const uint32_t restore_slots = batch_->elastic_borrowed_count * kElasticGdnExpertSlotsPerSeq;
-            for (auto& s : batch_->extra_slots) {
-                if (s.elastic_borrowed) {
-                    s.state_arena.release();
-                    s.fp8_gdn_arena.release();
-                    s.d_state_base = nullptr;
-                    s.d_small_state_base = nullptr;
-                    s.d_gdn_state.fill(nullptr);
-                    s.d_gdn_conv_hist.fill(nullptr);
-                    s.d_ple_hist = nullptr;
-                    s.d_idx_tail.fill(nullptr);
-                    s.state_allocated = false;
-                    s.elastic_borrowed = false;
-                }
-            }
-            active_expert_slots_ = std::min<uint32_t>(shared_.w->expert_cache_slots,
-                                                      active_expert_slots_ + restore_slots);
-            batch_->elastic_borrowed_count = 0u;
-            device_expert_map_dirty_ = true;
-            heap_rebuild();
-            dev_.decode_graphs.invalidate_graphs();
-        }
-        // If slot 0 was also released earlier while children held its pages, reclaim slot 0's KV pages now.
-        if (!batch_->slot0_in_use && !batch_->has_any_slot0_shared_refs()) {
+        // Concurrency back to C <= 1: return the Elastic Tail Pool, then leave slot 0 on exact FP16 state.
+        if (!restore_elastic_tail_pool(err)) return false;
+        batch_->gdn_fp8_mode = false;
+        if (batch_->slot0_in_use) {
+            if (!batch_slot0_gdn_to_f16(err)) return false;
+        } else if (seq_.allocated_kv_pages > 0u && seq_.pos == 0) {
+            // Slot 0 was released while the pool was borrowed: its kept pages can go now.
             if (!release_kv_pages(err, /*reclaim_host_pool=*/false)) return false;
         }
     }
-    return true;
+    return cuda_stream_sync(dev_.stream, err);
 }
 
 bool Qwen4Engine::batch_fork(uint32_t src_slot_id,
                              uint32_t count,
                              std::vector<uint32_t>& out_slot_ids,
                              std::string& err) {
+    using KV = kernels::QsaKvView;
     assert_gpu_owner_thread();
     out_slot_ids.clear();
     if (shared_.w == nullptr) {
@@ -1237,7 +1442,8 @@ bool Qwen4Engine::batch_fork(uint32_t src_slot_id,
     if (!sync_commit_stream(err)) return false;
 
     if (!batch_) batch_.reset(new BatchRuntimeState());
-    if (src_slot_id == 0u) {
+    const bool src_is_0 = (src_slot_id == 0u);
+    if (src_is_0) {
         if (seq_.nvme_spilled_pages > 0u) {
             err = "Qwen4Engine::batch_fork: cannot fork slot 0 with NVMe-spilled KV pages";
             return false;
@@ -1248,41 +1454,31 @@ bool Qwen4Engine::batch_fork(uint32_t src_slot_id,
         return false;
     }
 
-    // Acquire `count` fresh child slots (rolling back cleanly on any failure).
+    // Children copy exact FP16 state: bring an FP8-resident source back first.
+    if (!convert_slot_gdn_state(src_slot_id, /*to_fp8=*/false, err)) return false;
+
+    // Acquire `count` fresh child slots; every later failure rolls all of them back.
+    auto rollback = [&](std::vector<uint8_t*>& fresh_pages) {
+        std::string ignore_err;
+        for (uint8_t* p : fresh_pages) batch_->release_kv_page(p);
+        fresh_pages.clear();
+        (void) cuda_stream_sync(dev_.stream, ignore_err);
+        for (uint32_t cid : out_slot_ids) (void) batch_release_slot(cid, ignore_err);
+        out_slot_ids.clear();
+    };
+    std::vector<uint8_t*> fresh;
     out_slot_ids.reserve(count);
     for (uint32_t i = 0u; i < count; ++i) {
         uint32_t cid = 0u;
         if (!batch_acquire_slot(cid, err)) {
-            std::string ignore_err;
-            for (uint32_t prev_id : out_slot_ids) (void) batch_release_slot(prev_id, ignore_err);
-            out_slot_ids.clear();
+            rollback(fresh);
             return false;
         }
         out_slot_ids.push_back(cid);
     }
 
-    using KV = kernels::QsaKvView;
-    const bool src_is_0 = (src_slot_id == 0u);
-    const BatchRuntimeState::ExtraSlot* src_es = src_is_0 ? nullptr : &batch_->extra_slots[src_slot_id - 1u];
-
-    // If source is currently in FP8 GDN state, convert back to FP16 first so copy is exact.
-    const bool src_fp8 = src_is_0 ? batch_->slot0_gdn_is_fp8 : src_es->gdn_is_fp8;
-    if (src_fp8) {
-        for (uint32_t g = 0u; g < Qwen4A3BShape::kNumGdnLayers; ++g) {
-            const uint8_t* src_d = src_is_0 ? batch_->slot0_d_gdn_fp8_state[g] : src_es->d_gdn_fp8_state[g];
-            const float* src_sc = src_is_0 ? batch_->slot0_d_gdn_fp8_scales[g] : src_es->d_gdn_fp8_scales[g];
-            auto* dst_f16 = static_cast<uint16_t*>(src_is_0 ? seq_.d_gdn_state[g] : src_es->d_gdn_state[g]);
-            if (!kernels::gdn_state_fp8_to_f16(src_d, src_sc, dst_f16, Qwen4A3BShape::kGdnValHeads, dev_.stream, err)) {
-                std::string ignore_err;
-                for (uint32_t cid : out_slot_ids) (void) batch_release_slot(cid, ignore_err);
-                out_slot_ids.clear();
-                return false;
-            }
-        }
-        if (src_is_0) batch_->slot0_gdn_is_fp8 = false;
-        else batch_->extra_slots[src_slot_id - 1u].gdn_is_fp8 = false;
-    }
-
+    auto& b = *batch_;
+    BatchRuntimeState::ExtraSlot* src_es = src_is_0 ? nullptr : &b.extra_slots[src_slot_id - 1u];
     const int32_t src_pos = src_is_0 ? seq_.pos : src_es->pos;
     const int32_t src_rope_delta = src_is_0 ? seq_.rope_delta : src_es->rope_delta;
     const int32_t src_prev1 = src_is_0 ? seq_.prev_tok1 : src_es->prev_tok1;
@@ -1293,37 +1489,59 @@ bool Qwen4Engine::batch_fork(uint32_t src_slot_id,
         (src_pos > 0) ? ((static_cast<uint32_t>(src_pos) + KV::kPageTokens - 1u) / KV::kPageTokens) : 0u;
     const uint32_t live_pages = std::min<uint32_t>(src_alloc_pages, needed_pages);
     const uint32_t full_pages = (src_pos > 0) ? (static_cast<uint32_t>(src_pos) / KV::kPageTokens) : 0u;
-
     const uint8_t* src_gdn_base = src_is_0 ? seq_.d_state_base : src_es->d_state_base;
     const uint8_t* src_small_base = src_is_0 ? seq_.d_small_state_base : src_es->d_small_state_base;
 
+    // Shared page handles for the children: batch pages the source already owns, or (slot 0) ONE batch-owned
+    // copy of each live slot-0 page -- never raw seq_ pointers the C=1 pager may spill or recycle.
+    std::vector<uint8_t*> shared(live_pages, nullptr);
     if (src_is_0) {
-        batch_->slot0_shared_prefix_pages = std::max(batch_->slot0_shared_prefix_pages, full_pages);
+        const bool all_vram = is_all_vram_batch_eligible();
+        for (uint32_t p = 0u; p < live_pages; ++p) {
+            uint8_t* src_dev = seq_.h_kv_page_ptrs[p];
+            if (src_dev == nullptr) {
+                err = "Qwen4Engine::batch_fork: slot 0 page " + std::to_string(p) + " is not resident";
+                rollback(fresh);
+                return false;
+            }
+            uint8_t* np = nullptr;
+            if (!b.alloc_kv_page(kv_page_bytes(), kv_idx_page_bytes(), all_vram, np, err)) {
+                rollback(fresh);
+                return false;
+            }
+            fresh.push_back(np);
+            if (!copy_kv_page_with_idx(np, b.page_idx(np), src_dev, seq_.h_idx_page_ptrs[p], kv_page_bytes(),
+                                       kv_layer_stride(), kv_idx_pool_off(), kv_idx_layer_stride(), dev_.stream, err)) {
+                rollback(fresh);
+                return false;
+            }
+            shared[p] = np;
+        }
     } else {
-        auto& mut_src = batch_->extra_slots[src_slot_id - 1u];
-        mut_src.shared_prefix_pages = std::max(mut_src.shared_prefix_pages, full_pages);
+        for (uint32_t p = 0u; p < live_pages; ++p) shared[p] = src_es->kv_page_ptrs[p];
+        src_es->shared_prefix_pages = std::max(src_es->shared_prefix_pages, full_pages);
     }
 
-    for (uint32_t cid : out_slot_ids) {
+    for (size_t ci = 0; ci < out_slot_ids.size(); ++ci) {
+        const uint32_t cid = out_slot_ids[ci];
         EXTENSA_ASSERT(cid >= 1u);
-        auto& dst = batch_->extra_slots[cid - 1u];
+        auto& dst = b.extra_slots[cid - 1u];
 
-        // 1. Copy recurrent states (GDN states, conv_hist, ple_hist, idx_tail) asynchronously on stream.
+        // 1. Recurrent states (GDN states, conv_hist, ple_hist, idx_tail).
+        bool ok = true;
         if (src_small_base == src_gdn_base + seq_.gdn_state_total_bytes &&
             dst.d_small_state_base == dst.d_state_base + seq_.gdn_state_total_bytes) {
-            if (!cuda_copy_d2d_async(dst.d_state_base, src_gdn_base, seq_.state_zero_bytes, dev_.stream, err)) {
-                return false;
-            }
+            ok = cuda_copy_d2d_async(dst.d_state_base, src_gdn_base, seq_.state_zero_bytes, dev_.stream, err);
         } else {
-            if (!cuda_copy_d2d_async(dst.d_state_base, src_gdn_base, seq_.gdn_state_total_bytes, dev_.stream, err)) {
-                return false;
-            }
-            if (!cuda_copy_d2d_async(dst.d_small_state_base, src_small_base, seq_.small_state_bytes, dev_.stream, err)) {
-                return false;
-            }
+            ok = cuda_copy_d2d_async(dst.d_state_base, src_gdn_base, seq_.gdn_state_total_bytes, dev_.stream, err) &&
+                 cuda_copy_d2d_async(dst.d_small_state_base, src_small_base, seq_.small_state_bytes, dev_.stream, err);
+        }
+        if (!ok) {
+            rollback(fresh);
+            return false;
         }
 
-        // 2. Copy scalar & token history metadata.
+        // 2. Scalar & token history metadata.
         dst.pos = src_pos;
         dst.rope_delta = src_rope_delta;
         dst.prev_tok1 = src_prev1;
@@ -1332,26 +1550,31 @@ bool Qwen4Engine::batch_fork(uint32_t src_slot_id,
         dst.gdn_is_fp8 = false;
         dst.shared_prefix_pages = full_pages;
 
-        // 3. Share all completed full prefix pages [0..full_pages-1] AND refcount the partial tail page
-        //    (copy-on-write on first write guarantees zero mutation of sibling pages!).
+        // 3. Share the full prefix pages AND the partial tail page (copy-on-write on first write).
         dst.allocated_kv_pages = live_pages;
         for (uint32_t p = 0u; p < live_pages; ++p) {
-            uint8_t* page_dev = src_is_0 ? seq_.h_kv_page_ptrs[p] : src_es->kv_page_ptrs[p];
-            uint8_t* idx_dev = src_is_0 ? seq_.h_idx_page_ptrs[p] : src_es->idx_page_ptrs[p];
-            batch_->retain_kv_page(page_dev, src_is_0);
-            dst.kv_page_ptrs[p] = page_dev;
-            dst.idx_page_ptrs[p] = idx_dev;
-            dst.h_kv_page_ptrs[p] = page_dev;
-            dst.h_idx_page_ptrs[p] = idx_dev;
+            // Fresh slot-0 copies start at refcount 1 for the first child; every other reference retains.
+            if (!(src_is_0 && ci == 0u)) b.retain_kv_page(shared[p]);
+            dst.kv_page_ptrs[p] = shared[p];
+            dst.h_kv_page_ptrs[p] = shared[p];
+            dst.h_idx_page_ptrs[p] = b.page_idx(shared[p]);
         }
+        if (src_is_0 && ci == 0u) fresh.clear();  // ownership moved into child 0's table
         if (live_pages > 0u) {
             const uint64_t ptr_bytes = static_cast<uint64_t>(live_pages) * sizeof(uint8_t*);
-            if (!cuda_copy_h2d_async(dst.d_kv_page_ptrs, dst.h_kv_page_ptrs, ptr_bytes, dev_.stream, err)) return false;
-            if (!cuda_copy_h2d_async(dst.d_idx_page_ptrs, dst.h_idx_page_ptrs, ptr_bytes, dev_.stream, err)) return false;
+            if (!cuda_copy_h2d_async(dst.d_kv_page_ptrs, dst.h_kv_page_ptrs, ptr_bytes, dev_.stream, err) ||
+                !cuda_copy_h2d_async(dst.d_idx_page_ptrs, dst.h_idx_page_ptrs, ptr_bytes, dev_.stream, err)) {
+                rollback(fresh);
+                return false;
+            }
         }
     }
 
-    return cuda_stream_sync(dev_.stream, err);
+    if (!cuda_stream_sync(dev_.stream, err)) {
+        rollback(fresh);
+        return false;
+    }
+    return true;
 }
 
 bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out, std::string& err) {
@@ -1366,40 +1589,55 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         err = "Qwen4Engine::batch_step: engine not initialized";
         return false;
     }
+    const bool out_lp_req = out.want_logprobs || out.top_logprobs_k > 0u;
+    bool any_slot_lp_flag = false;
+    for (const auto& sd : batch.slots) any_slot_lp_flag = any_slot_lp_flag || sd.want_logprobs;
+    auto row_traced = [&](const BatchSlotDesc& sd) {
+        return sd.want_logprobs || (out_lp_req && !any_slot_lp_flag);
+    };
 
-    // Hard Wave B0 invariant: C=1 pure decode on slot 0 bypasses batch packing and enters the untouched
-    // single-user fast path (forward_token_and_sample when !want_logprobs && top_logprobs_k == 0,
-    // or forward_token + exact logprobs + sample_next when logprobs are requested).
+    // Hard invariant: C=1 pure decode on slot 0 bypasses batch packing and enters the untouched single-user
+    // fast path, which only ever sees exact FP16 GDN state.
     if (batch.is_single_decode_fast_path() && batch.slots[0].slot_id == 0u) {
+        if (!batch_slot0_gdn_to_f16(err)) return false;
+        if (batch_) batch_->gdn_fp8_mode = false;
         const BatchSlotDesc& s = batch.slots[0];
-        const SamplingParams default_sp{};
-        const SamplingParams& sp =
-            s.sampling_handle ? *static_cast<const SamplingParams*>(s.sampling_handle) : default_sp;
-        std::vector<int32_t> recent;
-        if (s.recent_tokens != nullptr && s.recent_tokens_len > 0u) {
-            recent.assign(s.recent_tokens, s.recent_tokens + s.recent_tokens_len);
-        }
+        const SamplingParams& sp = slot_sampling(s);
         const auto* grammar = static_cast<const server::JsonGrammarRunner*>(s.grammar_handle);
         auto* tool_choice = static_cast<server::ToolChoiceRunner*>(s.tool_choice_handle);
         const int32_t in_tok = batch.token_ids[s.token_offset];
 
-        if (!out.want_logprobs && out.top_logprobs_k == 0u) {
+        if (!row_traced(s)) {
+            std::vector<int32_t> recent;
+            if (s.recent_tokens != nullptr && s.recent_tokens_len > 0u) {
+                recent.assign(s.recent_tokens, s.recent_tokens + s.recent_tokens_len);
+            }
             int32_t tok = -1;
             if (!forward_token_and_sample(in_tok, sp, recent, tok, err, grammar, tool_choice)) return false;
             out.sampled_tokens.push_back(tok);
+            if (out.want_logprobs) out.sampled_logprobs.push_back(0.0f);
+            if (out.top_logprobs_k > 0u) out.top_logprobs.emplace_back();
             return true;
         }
-        // Logprobs requested on C=1: compute full logits so C=1 logprobs match C=8 bit-for-bit.
+        // Logprobs requested on C=1: full logits + the same per-row sampler every C>1 row uses.
         if (!forward_token(in_tok, /*compute_logits=*/true, err)) return false;
         if (!copy_logits_to_host(h_logits_, err)) return false;
-        int32_t tok = -1;
-        if (!sample_next(sp, recent, tok, err, grammar, tool_choice)) return false;
-        out.sampled_tokens.push_back(tok);
+        thread_local std::vector<float> row;
+        thread_local std::vector<int32_t> ids;
+        thread_local std::vector<double> mass;
+        thread_local std::vector<std::pair<int32_t, double>> top_d;
+        row.assign(h_logits_.begin(), h_logits_.begin() + S::kVocabSize);
         float lp = 0.0f;
         std::vector<std::pair<int32_t, float>> top_lp;
-        compute_logprobs_host(h_logits_.data(), S::kVocabSize, tok, out.want_logprobs, out.top_logprobs_k, lp, top_lp);
+        const int32_t tok = sample_full_row_host(row, s, seq_.pos, /*traced=*/true, out.want_logprobs,
+                                                 out.top_logprobs_k, /*grammar_masked_on_gpu=*/false, lp, top_lp,
+                                                 ids, mass, top_d);
+        out.sampled_tokens.push_back(tok);
         if (out.want_logprobs) out.sampled_logprobs.push_back(lp);
         if (out.top_logprobs_k > 0u) out.top_logprobs.push_back(std::move(top_lp));
+        if (grammar != nullptr && grammar->is_active() && !grammar->is_complete() && tok >= 0) {
+            const_cast<server::JsonGrammarRunner*>(grammar)->prefetch_next_bitmask_async(tok);
+        }
         return true;
     }
 
@@ -1412,7 +1650,7 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
     if (!batch_) batch_.reset(new BatchRuntimeState());
     auto& b = *batch_;
 
-    // Validate every slot descriptor and token bounds.
+    bool slot0_participates = false;
     for (uint32_t si = 0u; si < num_slots; ++si) {
         const auto& sd = batch.slots[si];
         if (sd.token_count == 0u ||
@@ -1422,9 +1660,16 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         }
         if (sd.slot_id == 0u) {
             b.slot0_in_use = true;
+            slot0_participates = true;
         } else if (sd.slot_id - 1u >= b.extra_slots.size() || !b.extra_slots[sd.slot_id - 1u].in_use) {
             err = "Qwen4Engine::batch_step: inactive slot_id=" + std::to_string(sd.slot_id);
             return false;
+        }
+        for (uint32_t sj = 0u; sj < si; ++sj) {
+            if (batch.slots[sj].slot_id == sd.slot_id) {
+                err = "Qwen4Engine::batch_step: duplicate slot_id=" + std::to_string(sd.slot_id);
+                return false;
+            }
         }
         const int32_t cur_pos = slot_pos(sd.slot_id);
         if (sd.pos != 0 && sd.pos != cur_pos) {
@@ -1443,10 +1688,13 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
             }
         }
     }
+    if (slot0_participates && seq_.nvme_spilled_pages > 0u) {
+        err = "Qwen4Engine::batch_step: slot 0 holds NVMe-spilled KV pages; batched decode needs resident KV";
+        return false;
+    }
 
-    // If total_tokens > 32 (e.g. ragged prefill chunk of 64..512 tokens mixed with decode slots),
-    // execute prefill prefix waves in <= 32-token slices (compute_logits=false) followed by one final
-    // wave containing every slot's last token (<= 32 tokens total) with exact requested outputs!
+    // total_tokens > 32 (ragged prefill chunks mixed with decode slots): <= 32-token prefix waves without logits,
+    // then one final wave holding every slot's last token with the exact requested outputs.
     if (batch.total_tokens() > kBatchMaxWaveTokens) {
         std::vector<uint32_t> cursors(num_slots, 0u);
         while (true) {
@@ -1469,6 +1717,7 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
                 sub_sd.token_count = take;
                 sub_sd.kind = BatchTokenKind::PrefillChunk;
                 sub_sd.compute_logits = false;
+                sub_sd.want_logprobs = false;
                 sub.slots.push_back(sub_sd);
                 for (uint32_t k = 0u; k < take; ++k) {
                     sub.token_ids.push_back(batch.token_ids[sd.token_offset + cursors[si] + k]);
@@ -1497,8 +1746,7 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         return batch_step(tail, out, err);
     }
 
-    // Ensure lazy BatchWorkspace is initialized.
-    if (!b.ensure_workspace(err)) return false;
+    if (!b.ensure_workspace(shared_.w->config.indexer_budget, err)) return false;
     if (!wait_commit_on_stream(err)) return false;
     if (!drain_round_promotions(/*blocking=*/deterministic_promotions_, err)) return false;
     if (!drain_promo_ring(/*blocking=*/true, /*update_device_map=*/true, err)) return false;
@@ -1509,7 +1757,6 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
     const float eps = shared_.w->config.rms_norm_eps;
     const int32_t budget = static_cast<int32_t>(shared_.w->config.indexer_budget);
 
-    // Ensure device expert map is uploaded on all-VRAM GPUs.
     if (all_vram && d_expert_to_slot_ != nullptr && device_expert_map_dirty_) {
         if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
                                  S::kTotalExperts * sizeof(int32_t), dev_.stream, err)) {
@@ -1518,97 +1765,68 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         device_expert_map_dirty_ = false;
     }
 
-    // Helper lambdas to access slot 0 (seq_) or ExtraSlot uniformly.
     auto get_slot_kv_view = [&](uint32_t slot_id, uint32_t qsa_layer) -> KV {
         if (slot_id == 0u) return kv_view(qsa_layer);
         const auto& es = b.extra_slots[slot_id - 1u];
         return KV{es.d_kv_page_ptrs, qsa_layer, es.d_idx_page_ptrs, shared_.q4_kv, /*idx_fp8=*/true, shared_.q4_kv_fmt};
     };
 
+    // Slot 0 grows through the C=1 pager only (its pages are never shared). Extra slots own batch pages and
+    // copy-on-write any page still shared with a fork sibling -- KV and live indexer pool together.
     auto ensure_slot_kv_for_write = [&](uint32_t slot_id, int32_t start_pos, uint32_t tok_cnt, std::string& e) -> bool {
         const uint32_t end_tokens = static_cast<uint32_t>(start_pos) + tok_cnt;
         const uint32_t start_page = static_cast<uint32_t>(start_pos) / KV::kPageTokens;
         const uint32_t end_page = (end_tokens - 1u) / KV::kPageTokens;
         const uint32_t need_pages = end_page + 1u;
-
-        bool ptrs_dirty = false;
         if (slot_id == 0u) {
-            if (need_pages > seq_.allocated_kv_pages) {
-                if (!ensure_kv_pages(end_tokens, e)) return false;
-            }
-            for (uint32_t p = start_page; p <= end_page; ++p) {
-                uint8_t* dev_p = seq_.h_kv_page_ptrs[p];
-                auto it = b.page_recs.find(dev_p);
-                if (it != b.page_recs.end() && it->second.refcount > 1u) {
-                    // Copy-on-write for shared partial tail page on slot 0!
-                    uint8_t* new_p = nullptr;
-                    if (!b.alloc_kv_page(kv_page_bytes(), all_vram, new_p, e)) return false;
-                    if (!cuda_copy_d2d_async(new_p, dev_p, kv_page_bytes(), dev_.stream, e)) {
-                        b.release_kv_page(new_p);
-                        return false;
-                    }
-                    if (seq_.kv_pages[p].host_ptr != nullptr && it->second.host_ptr == nullptr) {
-                        it->second.host_ptr = seq_.kv_pages[p].host_ptr;
-                    }
-                    b.release_kv_page(dev_p);
-                    seq_.kv_pages[p].dev_ptr = new_p;
-                    seq_.kv_pages[p].in_vram = true;
-                    seq_.kv_pages[p].host_ptr = nullptr;
-                    seq_.h_kv_page_ptrs[p] = new_p;
-                    seq_.h_idx_page_ptrs[p] = nullptr;
-                    if (p < b.slot0_shared_prefix_pages) b.slot0_shared_prefix_pages = p;
-                    ptrs_dirty = true;
-                }
-            }
-            if (ptrs_dirty) {
-                const uint64_t pb = static_cast<uint64_t>(seq_.allocated_kv_pages) * sizeof(uint8_t*);
-                if (!cuda_copy_h2d_async(seq_.d_kv_page_ptrs, seq_.h_kv_page_ptrs, pb, dev_.stream, e)) return false;
-                if (!cuda_copy_h2d_async(seq_.d_idx_page_ptrs, seq_.h_idx_page_ptrs, pb, dev_.stream, e)) return false;
-            }
-            return true;
+            return need_pages <= seq_.allocated_kv_pages || ensure_kv_pages(end_tokens, e);
         }
-
         auto& es = b.extra_slots[slot_id - 1u];
+        uint32_t dirty_lo = std::numeric_limits<uint32_t>::max();
+        uint32_t dirty_hi = 0u;
         while (es.allocated_kv_pages < need_pages) {
             const uint32_t p = es.allocated_kv_pages;
             uint8_t* new_p = nullptr;
-            if (!b.alloc_kv_page(kv_page_bytes(), all_vram, new_p, e)) return false;
+            if (!b.alloc_kv_page(kv_page_bytes(), kv_idx_page_bytes(), all_vram, new_p, e)) return false;
             es.kv_page_ptrs[p] = new_p;
-            es.idx_page_ptrs[p] = nullptr;
             es.h_kv_page_ptrs[p] = new_p;
-            es.h_idx_page_ptrs[p] = nullptr;
+            es.h_idx_page_ptrs[p] = b.page_idx(new_p);
             ++es.allocated_kv_pages;
-            ptrs_dirty = true;
+            dirty_lo = std::min(dirty_lo, p);
+            dirty_hi = std::max(dirty_hi, p + 1u);
         }
         for (uint32_t p = start_page; p <= end_page; ++p) {
             uint8_t* dev_p = es.kv_page_ptrs[p];
-            auto it = b.page_recs.find(dev_p);
-            if (it != b.page_recs.end() && it->second.refcount > 1u) {
-                // Copy-on-write for shared partial tail page on child slot!
-                uint8_t* new_p = nullptr;
-                if (!b.alloc_kv_page(kv_page_bytes(), all_vram, new_p, e)) return false;
-                if (!cuda_copy_d2d_async(new_p, dev_p, kv_page_bytes(), dev_.stream, e)) {
-                    b.release_kv_page(new_p);
-                    return false;
-                }
-                b.release_kv_page(dev_p);
-                es.kv_page_ptrs[p] = new_p;
-                es.idx_page_ptrs[p] = nullptr;
-                es.h_kv_page_ptrs[p] = new_p;
-                es.h_idx_page_ptrs[p] = nullptr;
-                if (p < es.shared_prefix_pages) es.shared_prefix_pages = p;
-                ptrs_dirty = true;
+            if (b.page_refcount(dev_p) <= 1u) continue;
+            uint8_t* new_p = nullptr;
+            if (!b.alloc_kv_page(kv_page_bytes(), kv_idx_page_bytes(), all_vram, new_p, e)) return false;
+            uint8_t* new_idx = b.page_idx(new_p);
+            if (!copy_kv_page_with_idx(new_p, new_idx, dev_p, b.page_idx(dev_p), kv_page_bytes(), kv_layer_stride(),
+                                       kv_idx_pool_off(), kv_idx_layer_stride(), dev_.stream, e)) {
+                b.release_kv_page(new_p);
+                return false;
             }
+            b.release_kv_page(dev_p);
+            es.kv_page_ptrs[p] = new_p;
+            es.h_kv_page_ptrs[p] = new_p;
+            es.h_idx_page_ptrs[p] = new_idx;
+            if (p < es.shared_prefix_pages) es.shared_prefix_pages = p;
+            dirty_lo = std::min(dirty_lo, p);
+            dirty_hi = std::max(dirty_hi, p + 1u);
         }
-        if (ptrs_dirty) {
-            const uint64_t pb = static_cast<uint64_t>(es.allocated_kv_pages) * sizeof(uint8_t*);
-            if (!cuda_copy_h2d_async(es.d_kv_page_ptrs, es.h_kv_page_ptrs, pb, dev_.stream, e)) return false;
-            if (!cuda_copy_h2d_async(es.d_idx_page_ptrs, es.h_idx_page_ptrs, pb, dev_.stream, e)) return false;
+        if (dirty_hi > dirty_lo) {
+            const uint64_t pb = static_cast<uint64_t>(dirty_hi - dirty_lo) * sizeof(uint8_t*);
+            if (!cuda_copy_h2d_async(es.d_kv_page_ptrs + dirty_lo, es.h_kv_page_ptrs + dirty_lo, pb, dev_.stream, e)) {
+                return false;
+            }
+            if (!cuda_copy_h2d_async(es.d_idx_page_ptrs + dirty_lo, es.h_idx_page_ptrs + dirty_lo, pb, dev_.stream, e)) {
+                return false;
+            }
         }
         return true;
     };
 
-    // 1. Ensure KV pages (+ COW partial tail pages) for every participating slot.
+    // 1. KV pages (+ copy-on-write of shared pages) for every participating slot.
     int32_t max_tok_pos = 0;
     for (uint32_t si = 0u; si < num_slots; ++si) {
         const auto& sd = batch.slots[si];
@@ -1616,6 +1834,10 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         if (!ensure_slot_kv_for_write(sd.slot_id, cur_pos, sd.token_count, err)) return false;
         const int32_t last_pos = cur_pos + static_cast<int32_t>(sd.token_count) - 1;
         if (last_pos > max_tok_pos) max_tok_pos = last_pos;
+    }
+    if (slot0_participates && seq_.nvme_spilled_pages > 0u) {
+        err = "Qwen4Engine::batch_step: slot 0 KV growth spilled to NVMe; batched decode needs resident KV";
+        return false;
     }
 
     const bool any_sparse = (max_tok_pos + 1 > budget);
@@ -1626,101 +1848,121 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         scores_stride = b.idx_scores_cap_blocks;
     }
 
-    // 2. LeapQuant FP8 GDN state transition check (when C >= gdn_fp8_min_concurrency and mode != 0).
-    const bool want_fp8_gdn =
-        (shared_.gdn_state_fp16 && shared_.cfg.gdn_fp8_batch_mode != 0 &&
-         b.ragged_gdn_probe != BatchRuntimeState::ProbeState::Unavailable &&
-         b.fp8_gdn_probe != BatchRuntimeState::ProbeState::Unavailable &&
-         (shared_.cfg.gdn_fp8_batch_mode == 1 || num_slots >= kDefaultGdnFp8MinConcurrency));
-    bool step_gdn_fp8 = false;
-    if (want_fp8_gdn) {
-        bool conv_ok = true;
-        for (uint32_t si = 0u; si < num_slots && conv_ok; ++si) {
+    // 2. Ragged GDN probe (once, outside capture): FP8 GDN state and graphs both require the ragged kernels.
+    if (b.ragged_gdn_probe == BatchRuntimeState::ProbeState::Unknown) {
+        kernels::RaggedGdnSlotTable probe_tbl{};
+        probe_tbl.num_slots = 0u;
+        std::string perr;
+        const bool ok = kernels::gdn_conv_silu_preprocess_ragged(
+            probe_tbl, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            0u, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim,
+            eps, dev_.stream, perr);
+        if (ok) {
+            b.ragged_gdn_probe = BatchRuntimeState::ProbeState::Available;
+        } else if (is_not_yet_implemented_err(perr)) {
+            b.ragged_gdn_probe = BatchRuntimeState::ProbeState::Unavailable;
+        } else {
+            err = perr;
+            return false;
+        }
+    }
+    const bool use_ragged_gdn = (b.ragged_gdn_probe == BatchRuntimeState::ProbeState::Available);
+
+    // 3. LeapQuant FP8 GDN state with hysteresis: on at >= 16 active slots, off at <= 8 (or at the C=1 fast
+    //    path). Flapping around one threshold would convert all states every step.
+    {
+        const int mode = shared_.cfg.gdn_fp8_batch_mode;
+        const bool fp8_capable = shared_.gdn_state_fp16 && mode != 0 && use_ragged_gdn &&
+                                 b.fp8_gdn_probe != BatchRuntimeState::ProbeState::Unavailable;
+        const uint32_t active_now = active_batch_slots();
+        const uint32_t off_at = std::max<uint32_t>(1u, kDefaultGdnFp8MinConcurrency / 2u);
+        if (!fp8_capable) {
+            b.gdn_fp8_mode = false;
+        } else if (mode == 1 || active_now >= kDefaultGdnFp8MinConcurrency) {
+            b.gdn_fp8_mode = true;
+        } else if (active_now <= off_at) {
+            b.gdn_fp8_mode = false;
+        }
+    }
+    bool step_gdn_fp8 = b.gdn_fp8_mode;
+    if (step_gdn_fp8) {
+        std::vector<uint32_t> converted;
+        for (uint32_t si = 0u; si < num_slots; ++si) {
             const uint32_t sid = batch.slots[si].slot_id;
-            const bool already_fp8 = (sid == 0u) ? b.slot0_gdn_is_fp8 : b.extra_slots[sid - 1u].gdn_is_fp8;
-            if (already_fp8) continue;
-            auto& arena = (sid == 0u) ? b.slot0_fp8_gdn_arena : b.extra_slots[sid - 1u].fp8_gdn_arena;
-            auto& d_fp8 = (sid == 0u) ? b.slot0_d_gdn_fp8_state : b.extra_slots[sid - 1u].d_gdn_fp8_state;
-            auto& d_sc = (sid == 0u) ? b.slot0_d_gdn_fp8_scales : b.extra_slots[sid - 1u].d_gdn_fp8_scales;
-            if (!BatchRuntimeState::alloc_fp8_gdn_buffers(arena, d_fp8, d_sc, err)) return false;
-            for (uint32_t g = 0u; g < S::kNumGdnLayers; ++g) {
-                const auto* src_f16 = static_cast<const uint16_t*>(
-                    (sid == 0u) ? seq_.d_gdn_state[g] : b.extra_slots[sid - 1u].d_gdn_state[g]);
-                std::string cerr;
-                if (!kernels::gdn_state_f16_to_fp8(src_f16, d_fp8[g], d_sc[g], S::kGdnValHeads, dev_.stream, cerr)) {
-                    if (is_not_yet_implemented_err(cerr)) {
-                        b.fp8_gdn_probe = BatchRuntimeState::ProbeState::Unavailable;
-                        conv_ok = false;
-                        break;
-                    }
+            if (batch_slot_gdn_is_fp8(sid)) continue;
+            std::string cerr;
+            if (!convert_slot_gdn_state(sid, /*to_fp8=*/true, cerr)) {
+                if (!is_not_yet_implemented_err(cerr)) {
                     err = cerr;
                     return false;
                 }
+                // FP16 states are untouched by a failed/partial f16->fp8 pass: just drop the fresh flags.
+                b.fp8_gdn_probe = BatchRuntimeState::ProbeState::Unavailable;
+                for (uint32_t c : converted) {
+                    if (c == 0u) b.slot0_gdn_is_fp8 = false;
+                    else b.extra_slots[c - 1u].gdn_is_fp8 = false;
+                }
+                b.gdn_fp8_mode = false;
+                step_gdn_fp8 = false;
+                break;
             }
-            if (conv_ok) {
-                b.fp8_gdn_probe = BatchRuntimeState::ProbeState::Available;
-                if (sid == 0u) b.slot0_gdn_is_fp8 = true;
-                else b.extra_slots[sid - 1u].gdn_is_fp8 = true;
-            }
+            converted.push_back(sid);
         }
-        step_gdn_fp8 = conv_ok;
-    } else {
-        // Ensure every participating slot is in FP16 state if previously compressed to FP8.
+        if (step_gdn_fp8) b.fp8_gdn_probe = BatchRuntimeState::ProbeState::Available;
+    }
+    if (!step_gdn_fp8) {
         for (uint32_t si = 0u; si < num_slots; ++si) {
-            const uint32_t sid = batch.slots[si].slot_id;
-            const bool is_fp8 = (sid == 0u) ? b.slot0_gdn_is_fp8 : b.extra_slots[sid - 1u].gdn_is_fp8;
-            if (!is_fp8) continue;
-            for (uint32_t g = 0u; g < S::kNumGdnLayers; ++g) {
-                const uint8_t* src_d = (sid == 0u) ? b.slot0_d_gdn_fp8_state[g] : b.extra_slots[sid - 1u].d_gdn_fp8_state[g];
-                const float* src_sc = (sid == 0u) ? b.slot0_d_gdn_fp8_scales[g] : b.extra_slots[sid - 1u].d_gdn_fp8_scales[g];
-                auto* dst_f16 = static_cast<uint16_t*>((sid == 0u) ? seq_.d_gdn_state[g] : b.extra_slots[sid - 1u].d_gdn_state[g]);
-                if (!kernels::gdn_state_fp8_to_f16(src_d, src_sc, dst_f16, S::kGdnValHeads, dev_.stream, err)) return false;
-            }
-            if (sid == 0u) b.slot0_gdn_is_fp8 = false;
-            else b.extra_slots[sid - 1u].gdn_is_fp8 = false;
+            if (!convert_slot_gdn_state(batch.slots[si].slot_id, /*to_fp8=*/false, err)) return false;
         }
     }
 
-    // 3. Determine bucket width (C in {2,4,8,12,16,24,32}) for pure-decode all-VRAM CUDA graphs.
+    // 4. Execution shape: bucketed CUDA graph (all-VRAM pure decode) or eager.
+    bool all_rows_logits = true;
+    for (const auto& sd : batch.slots) all_rows_logits = all_rows_logits && sd.compute_logits;
     const bool graph_eligible = (all_vram && is_pure_decode && num_slots >= 2u && num_slots <= kBatchMaxWaveTokens &&
                                  !dev_.blas.is_sm61() && dev_.decode_graphs.enabled(/*all_vram=*/true) &&
-                                 !profile_ && !has_nvme_spilled_kv());
+                                 !profile_ && use_ragged_gdn && all_rows_logits);
     const uint32_t bucket = graph_eligible ? BatchPolicy::select_graph_bucket(num_slots) : total_tokens;
     const uint32_t run_m = graph_eligible ? bucket : total_tokens;
+    const uint32_t slot_rows = graph_eligible ? bucket : num_slots;
 
-    // Determine whether all slots are pure greedy (eligible for fast single-pass gemv_q6_lmhead_argmax_b32).
+    // 5. Sampling tail selection per logit row.
+    //    2 = lm_head argmax (plain greedy), 1 = exact GPU top-64 + host Philox draw (stochastic rollouts without
+    //    logprobs / grammar / penalty), 0 = full logits tiles (logprobs, grammar, repetition penalty, top_k > 64).
+    const auto& lmh = shared_.w->lm_head;
+    const bool lmh_fused_ok = (lmh.bf16_ref == nullptr && !lmh.is_nvfp4() && lmh.blocks != nullptr &&
+                               lmh.row_scales != nullptr && (lmh.cols & 1023u) == 0u && !dev_.blas.is_sm61());
     std::vector<std::pair<uint32_t, uint32_t>> logit_rows;  // (slot_index, packed_token_row)
     logit_rows.reserve(num_slots);
-    bool all_logit_greedy = !out.want_logprobs && out.top_logprobs_k == 0u;
-    for (uint32_t si = 0u; si < num_slots; ++si) {
+    bool rows_argmax = true;
+    bool rows_topk = true;
+    for (uint32_t si = 0u, cursor = 0u; si < num_slots; ++si) {
         const auto& sd = batch.slots[si];
+        cursor += sd.token_count;
         if (!sd.compute_logits) continue;
-        logit_rows.emplace_back(si, sd.token_offset + sd.token_count - 1u);
-        const SamplingParams default_sp{};
-        const SamplingParams& sp =
-            sd.sampling_handle ? *static_cast<const SamplingParams*>(sd.sampling_handle) : default_sp;
-        const auto* gr = static_cast<const server::JsonGrammarRunner*>(sd.grammar_handle);
-        const auto* tc = static_cast<const server::ToolChoiceRunner*>(sd.tool_choice_handle);
-        if (sp.temperature > 0.0f || sp.repetition_penalty != 1.0f ||
-            (gr != nullptr && gr->is_active()) ||
-            (tc != nullptr && tc->is_active() && tc->is_constraining())) {
-            all_logit_greedy = false;
-        }
+        logit_rows.emplace_back(si, cursor - 1u);
+        const SamplingParams& sp = slot_sampling(sd);
+        const bool plain = !row_traced(sd) && sp.repetition_penalty == 1.0f && !grammar_row_active(sd);
+        rows_argmax = rows_argmax && plain && sp.temperature <= 0.0f;
+        rows_topk = rows_topk && plain &&
+                    (sp.temperature <= 0.0f || sampler_eff_k(sp, S::kVocabSize, false) <= kBatchTopK);
     }
-    const auto& lmh = shared_.w->lm_head;
-    const bool lmh_b32_ok = (lmh.bf16_ref == nullptr && !lmh.is_nvfp4() && lmh.blocks != nullptr &&
-                             lmh.row_scales != nullptr && (lmh.cols & 1023u) == 0u && !dev_.blas.is_sm61());
-    const bool fast_greedy_lmhead = (all_logit_greedy && lmh_b32_ok && !logit_rows.empty());
-    const bool capture_greedy_tail = (graph_eligible && fast_greedy_lmhead && logit_rows.size() == num_slots);
+    uint8_t tail_mode = 0u;
+    if (lmh_fused_ok && !logit_rows.empty()) {
+        if (rows_argmax) tail_mode = 2u;
+        else if (rows_topk) tail_mode = 1u;
+    }
+    if (tail_mode == 1u && !b.ensure_topk_buf(lmh.cols, err)) return false;
+    const uint8_t graph_tail_mode = graph_eligible ? tail_mode : 0u;
 
-    // 4. Pack embeddings, compute PLE rows per slot (using each slot's own prev_tok1/prev_tok2),
-    //    and populate DeviceStepDescriptors for ONE async H2D!
+    // 6. Pack embeddings + PLE rows and fill DeviceStepDescriptors (one async H2D). Padded graph rows
+    //    [num_slots, slot_rows) carry cnt = 0 / pos = -1 / null pointers, so every ragged kernel skips them.
     std::array<uint64_t, kBatchMaxWaveTokens * S::kPleNumHeads> ple_rows{};
     std::array<int32_t, kBatchMaxWaveTokens> next_prev1{};
     std::array<int32_t, kBatchMaxWaveTokens> next_prev2{};
 
     auto& desc = *b.h_desc;
-    for (uint32_t r = 0u; r < run_m; ++r) {
+    for (uint32_t r = 0u; r < std::max(run_m, slot_rows); ++r) {
         desc.tok_pos[r] = -1;
         desc.tok_rope_delta[r] = 0;
         desc.tok_shared_blocks[r] = 0u;
@@ -1728,9 +1970,19 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         desc.slot_rope_delta[r] = 0;
         desc.slot_tok_off[r] = 0u;
         desc.slot_tok_cnt[r] = 0u;
+        desc.ple_hist_ptrs[r] = nullptr;
+        for (uint32_t g = 0u; g < S::kNumGdnLayers; ++g) {
+            desc.gdn_state_ptrs[g][r] = nullptr;
+            desc.gdn_scale_ptrs[g][r] = nullptr;
+            desc.gdn_conv_ptrs[g][r] = nullptr;
+        }
+        for (uint32_t qi = 0u; qi < S::kNumQsaLayers; ++qi) {
+            desc.qsa_slot_idx_tail_ptrs[qi][r] = nullptr;
+            desc.qsa_slot_kv_views[qi][r] = KV{};
+            desc.qsa_tok_kv_views[qi][r] = KV{};
+        }
     }
 
-    // Repack tokens densely into [0 .. total_tokens - 1] (preserving per-slot contiguous slices).
     std::array<uint32_t, kBatchMaxWaveTokens> packed_slot_off{};
     uint32_t packed_cursor = 0u;
     for (uint32_t si = 0u; si < num_slots; ++si) {
@@ -1740,7 +1992,7 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         const BatchRuntimeState::ExtraSlot* es = is0 ? nullptr : &b.extra_slots[sid - 1u];
         const int32_t cur_pos = is0 ? seq_.pos : es->pos;
         const int32_t rdelta = (sd.rope_delta != 0) ? sd.rope_delta : (is0 ? seq_.rope_delta : es->rope_delta);
-        const uint32_t shared_pages = is0 ? b.slot0_shared_prefix_pages : es->shared_prefix_pages;
+        const uint32_t shared_pages = is0 ? 0u : es->shared_prefix_pages;
         int32_t p1 = is0 ? seq_.prev_tok1 : es->prev_tok1;
         int32_t p2 = is0 ? seq_.prev_tok2 : es->prev_tok2;
 
@@ -1749,6 +2001,7 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         desc.slot_tok_cnt[si] = sd.token_count;
         desc.slot_pos[si] = cur_pos;
         desc.slot_rope_delta[si] = rdelta;
+        desc.ple_hist_ptrs[si] = is0 ? seq_.d_ple_hist : es->d_ple_hist;
 
         for (uint32_t g = 0u; g < S::kNumGdnLayers; ++g) {
             if (step_gdn_fp8) {
@@ -1787,61 +2040,52 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         next_prev1[si] = p1;
         next_prev2[si] = p2;
     }
-    // Update logit_rows packed indices if input offsets were non-contiguous.
-    logit_rows.clear();
-    for (uint32_t si = 0u; si < num_slots; ++si) {
-        if (batch.slots[si].compute_logits) {
-            logit_rows.emplace_back(si, packed_slot_off[si] + batch.slots[si].token_count - 1u);
-        }
-    }
 
-    // Zero padded tail embeddings & PLE bytes when run_m > total_tokens (bucket padding).
     if (run_m > total_tokens) {
         std::memset(b.h_emb + static_cast<size_t>(total_tokens) * S::kHiddenSize, 0,
                     static_cast<size_t>(run_m - total_tokens) * S::kHiddenSize * sizeof(uint16_t));
         std::memset(b.h_ple_fp8 + static_cast<size_t>(total_tokens) * S::kPleEmbedDim, 0,
                     static_cast<size_t>(run_m - total_tokens) * S::kPleEmbedDim);
     }
-
-    // Fetch PLE rows for all active tokens into pinned buffer.
     if (!fetch_ple_batch_with_cache(ple_rows.data(), total_tokens, b.h_ple_fp8, err)) return false;
 
-    // Upload embeddings, PLE, and DeviceStepDescriptors asynchronously.
     if (!cuda_copy_h2d_async(b.d_emb_bf16, b.h_emb, static_cast<uint64_t>(run_m) * S::kHiddenSize * sizeof(uint16_t),
                              dev_.stream, err)) return false;
     if (!cuda_copy_h2d_async(b.d_ple_fp8, b.h_ple_fp8, static_cast<uint64_t>(run_m) * S::kPleEmbedDim,
                              dev_.stream, err)) return false;
     if (!cuda_copy_h2d_async(b.d_desc, b.h_desc, sizeof(BatchRuntimeState::DeviceStepDescriptors), dev_.stream, err)) return false;
 
-    // Probe ragged GDN availability once outside CUDA graph capture so graph capture knows the exact path.
-    if (b.ragged_gdn_probe == BatchRuntimeState::ProbeState::Unknown) {
-        kernels::RaggedGdnSlotTable probe_tbl{};
-        probe_tbl.num_slots = 0u;
-        std::string perr;
-        const bool ok = kernels::gdn_conv_silu_preprocess_ragged(
-            probe_tbl, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            0u, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim,
-            eps, dev_.stream, perr);
-        if (!ok && is_not_yet_implemented_err(perr)) {
-            b.ragged_gdn_probe = BatchRuntimeState::ProbeState::Unavailable;
-            step_gdn_fp8 = false;
-        } else if (ok) {
-            b.ragged_gdn_probe = BatchRuntimeState::ProbeState::Available;
-        }
-    }
-    const bool use_ragged_gdn = (b.ragged_gdn_probe == BatchRuntimeState::ProbeState::Available);
-
-    // Check Blackwell W4A4 batched MoE eligibility (clean fallback when not supported on pre-merge branch).
-    const bool use_w4a4 = (all_vram && ops::w4a4_batched_gemm_supported(ops::W4A4ScaleMode::Nvfp4_4X) &&
+    // Blackwell W4A4 batched MoE, decode waves only: prefill waves keep the exact-activation MoE path so a prompt
+    // prefilled at C>1 matches the C=1 prefill numerics (FP4 activations there cost ~5x the C=1 vs C=8 KLD).
+    // Scratch is sized once for the widest wave so a captured graph never points at a freed buffer.
+    const bool use_w4a4 = (all_vram && is_pure_decode &&
+                           ops::w4a4_batched_gemm_supported(ops::W4A4ScaleMode::Nvfp4_4X) &&
                            run_m >= shared_.cfg.w4a4_batch_min_m);
     if (use_w4a4) {
         const uint64_t need_w4a4 = ops::w4a4_batched_moe_nvfp4_scratch_bytes(
-            run_m, run_m * S::kTopK, S::kHiddenSize, S::kMoeInter);
+            kBatchMaxWaveTokens, kBatchMaxWaveTokens * S::kTopK, S::kHiddenSize, S::kMoeInter);
         if (b.w4a4_vram.capacity() < need_w4a4) {
+            if (!cuda_stream_sync(dev_.stream, err)) return false;
+            b.invalidate_graphs();
             b.w4a4_vram.release();
             if (!b.w4a4_vram.init(need_w4a4, err)) return false;
         }
     }
+
+    // GPU top-64 lm_head over `rows` final-mixed rows (slices of <= 8), into d_topk_ids/vals.
+    auto run_lmhead_topk = [&](uint32_t rows, std::string& rerr) -> bool {
+        for (uint32_t off = 0u; off < rows; off += 8u) {
+            const uint32_t cur = std::min<uint32_t>(8u, rows - off);
+            if (!ops::gemv_q6_lmhead_topk_batch(lmh, b.d_mixed + static_cast<size_t>(off) * S::kHiddenSize, cur,
+                                                kBatchTopK, b.d_topk_scratch,
+                                                b.d_topk_ids + static_cast<size_t>(off) * kBatchTopK,
+                                                b.d_topk_vals + static_cast<size_t>(off) * kBatchTopK,
+                                                dev_.stream, rerr)) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     // Helpers for 40-layer execution (shared between eager and CUDA-graph capture!).
     auto batch_q6_proj = [&](const ops::Q6Matrix& m, const float* x, float* y, uint32_t m_rows,
@@ -1939,21 +2183,12 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
                                                       S::kHiddenSize, S::kHcCount, eps, dev_.stream, rerr, run_m)) {
                     return false;
                 }
-                for (uint32_t si = 0u; si < num_slots; ++si) {
-                    const uint32_t sid = batch.slots[si].slot_id;
-                    float* slot_ple_hist = (sid == 0u) ? seq_.d_ple_hist : b.extra_slots[sid - 1u].d_ple_hist;
-                    const uint32_t off = packed_slot_off[si];
-                    const uint32_t cnt = batch.slots[si].token_count;
-                    if (!kernels::ple_dilated_conv_residual_gated_window(
-                            slot_ple_hist,
-                            b.d_xn + static_cast<size_t>(off) * S::kHcStreamDim,
-                            shared_.w->ple_conv1d,
-                            b.d_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                            b.d_hc_inject + static_cast<size_t>(off) * S::kHcCount,
-                            b.d_R + static_cast<size_t>(off) * S::kHcStreamDim,
-                            S::kHiddenSize, S::kHcCount, cnt, dev_.stream, rerr, /*write_hist=*/true)) {
-                        return false;
-                    }
+                // Per-slot dilated conv history comes from the step descriptor table (never baked into a graph).
+                if (!kernels::ple_dilated_conv_residual_gated_ragged(
+                        b.d_desc->ple_hist_ptrs, b.d_desc->slot_tok_off, b.d_desc->slot_tok_cnt, slot_rows,
+                        b.d_xn, shared_.w->ple_conv1d, b.d_block_out, b.d_hc_inject, b.d_R,
+                        S::kHiddenSize, S::kHcCount, dev_.stream, rerr)) {
+                    return false;
                 }
                 attn_xn_ready = false;
             }
@@ -1993,18 +2228,18 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
                     tbl.conv_hist_ptrs = b.d_desc->gdn_conv_ptrs[gdn_idx];
                     tbl.slot_token_off = b.d_desc->slot_tok_off;
                     tbl.slot_token_cnt = b.d_desc->slot_tok_cnt;
-                    tbl.num_slots = num_slots;
+                    tbl.num_slots = slot_rows;
                     tbl.state_is_fp8 = step_gdn_fp8;
                     if (!kernels::gdn_conv_silu_preprocess_ragged(
                             tbl, b.d_tmp8192, lw.gdn_conv1d, b.d_xn,
                             b.d_small_a, b.d_small_b, lw.gdn_dt_bias, lw.gdn_a_negexp,
-                            b.d_small_a, b.d_small_b, total_tokens, S::kGdnQkvDim, S::kGdnKeyDim,
+                            b.d_small_a, b.d_small_b, run_m, S::kGdnQkvDim, S::kGdnKeyDim,
                             S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, dev_.stream, rerr)) {
                         return false;
                     }
                     if (!kernels::gdn_recurrent_ragged(
                             tbl, b.d_xn, b.d_small_a, b.d_small_b, b.d_tmp4096,
-                            total_tokens, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
+                            run_m, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
                             dev_.stream, rerr, b.d_tmp4096, lw.gdn_norm, eps)) {
                         return false;
                     }
@@ -2095,7 +2330,7 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
                         b.d_desc->qsa_slot_kv_views[qsa_idx],
                         b.d_desc->slot_pos, b.d_desc->slot_rope_delta,
                         b.d_desc->slot_tok_off, b.d_desc->slot_tok_cnt,
-                        num_slots, S::kIdxHeadDim, S::kQsaRopeDim, eps, shared_.w->config.rope_theta,
+                        slot_rows, S::kIdxHeadDim, S::kQsaRopeDim, eps, shared_.w->config.rope_theta,
                         dev_.stream, rerr)) {
                     return false;
                 }
@@ -2401,85 +2636,77 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
             }
         }
 
-        // Optional fused greedy tail inside the bucketed CUDA graph (reads lm_head ONCE across all C <= 32 slots!).
-        if (in_graph && capture_greedy_tail) {
+        // Fused sampling tail inside the bucketed CUDA graph over all bucket rows (padded rows are ignored):
+        // mode 2 = lm_head argmax (greedy), mode 1 = exact GPU top-64 (stochastic rollouts).
+        if (in_graph && graph_tail_mode != 0u) {
             uint16_t* final_mixed_f16 = (!dev_.blas.is_sm61()) ? b.d_x_f16 : nullptr;
-            if (!batch_hc_read(shared_.w->final_hc_mixer, num_slots, /*has_inject=*/false,
+            if (!batch_hc_read(shared_.w->final_hc_mixer, run_m, /*has_inject=*/false,
                                /*xn_ready=*/true, final_mixed_f16, rerr)) {
                 return false;
             }
-            if (num_slots >= 2u) {
-                return ops::gemv_q6_lmhead_argmax_b32(lmh, b.d_mixed, final_mixed_f16, num_slots,
+            if (graph_tail_mode == 2u) {
+                return ops::gemv_q6_lmhead_argmax_b32(lmh, b.d_mixed, final_mixed_f16, run_m,
                                                       b.d_lm_scratch, b.d_argmax_ids, dev_.stream, rerr);
             }
-            return ops::gemv_q6_lmhead_argmax_batch(lmh, b.d_mixed, 1u, b.d_lm_scratch, b.d_argmax_ids,
-                                                    dev_.stream, rerr);
+            return run_lmhead_topk(run_m, rerr);
         }
         return true;
     };
 
-    // 5. Execute via Bucketed CUDA Graph (all-VRAM pure decode C in {2,4,8,12,16,24,32}) or Eager path!
-    bool greedy_tail_done = false;
+    // 7. Execute: bucketed CUDA graph (slot-agnostic key) or eager.
+    bool tail_done = false;
     if (graph_eligible) {
         BatchRuntimeState::BatchGraphKey gkey{};
         gkey.bucket = bucket;
-        gkey.active_c = num_slots;
         gkey.scores_stride = scores_stride;
-        gkey.tail_mode = capture_greedy_tail ? 2u : 0u;
+        gkey.tail_mode = graph_tail_mode;
         gkey.q4_kv = shared_.q4_kv;
         gkey.gdn_fp8 = step_gdn_fp8;
         gkey.use_w4a4 = use_w4a4;
-        gkey.use_ragged_gdn = use_ragged_gdn;
         gkey.any_sparse = any_sparse;
         gkey.pdl_active = pdl_enabled();
         gkey.idx_scores_ptr = any_sparse ? static_cast<const void*>(b.d_idx_scores) : nullptr;
-        gkey.slot_ids.fill(0xFFFFFFFFu);
-        for (uint32_t si = 0u; si < num_slots; ++si) gkey.slot_ids[si] = batch.slots[si].slot_id;
+        gkey.stream = dev_.stream;
 
         BatchRuntimeState::BatchGraphEntry* hit = nullptr;
         for (auto& g : b.graphs) {
-            if (g.key == gkey && g.exec != nullptr) {
+            if (g.key == gkey) {
                 hit = &g;
                 break;
             }
         }
         if (hit == nullptr) {
-            // Capture new bucketed graph.
             void* exec = nullptr;
             std::string cap_err;
+            bool captured = false;
             if (cuda_stream_begin_capture(dev_.stream, cap_err)) {
-                const bool ok_rec = run_40_layers(/*in_graph=*/true, cap_err);
-                if (ok_rec) {
-                    if (cuda_stream_end_capture_instantiate(dev_.stream, exec, cap_err)) {
-                        if (b.graphs.size() >= kBatchGraphCacheCap) {
-                            auto victim = std::min_element(
-                                b.graphs.begin(), b.graphs.end(),
-                                [](const auto& a, const auto& c) { return a.lru_tick < c.lru_tick; });
-                            if (victim != b.graphs.end()) {
-                                if (victim->exec != nullptr) cuda_graph_exec_destroy(victim->exec);
-                                *victim = BatchRuntimeState::BatchGraphEntry{gkey, exec, ++b.graph_lru_tick};
-                                hit = &(*victim);
-                            }
-                        } else {
-                            b.graphs.push_back(BatchRuntimeState::BatchGraphEntry{gkey, exec, ++b.graph_lru_tick});
-                            hit = &b.graphs.back();
-                        }
-                    } else {
-                        std::string rec_err;
-                        (void) cuda_stream_recover_capture(dev_.stream, rec_err);
-                    }
+                if (run_40_layers(/*in_graph=*/true, cap_err) &&
+                    cuda_stream_end_capture_instantiate(dev_.stream, exec, cap_err)) {
+                    captured = true;
                 } else {
                     std::string rec_err;
                     (void) cuda_stream_recover_capture(dev_.stream, rec_err);
+                    exec = nullptr;
                 }
             }
+            if (captured) ++b.graph_captures;
+            BatchRuntimeState::BatchGraphEntry entry{gkey, exec, ++b.graph_lru_tick, /*capture_failed=*/!captured};
+            if (b.graphs.size() >= kBatchGraphCacheCap) {
+                auto victim = std::min_element(b.graphs.begin(), b.graphs.end(),
+                                               [](const auto& a, const auto& c) { return a.lru_tick < c.lru_tick; });
+                if (victim->exec != nullptr) cuda_graph_exec_destroy(victim->exec);
+                *victim = entry;
+                hit = &(*victim);
+            } else {
+                b.graphs.push_back(entry);
+                hit = &b.graphs.back();
+            }
         }
-
-        if (hit != nullptr && hit->exec != nullptr) {
+        if (hit->exec != nullptr && !hit->capture_failed) {
             hit->lru_tick = ++b.graph_lru_tick;
             if (!cuda_graph_launch(hit->exec, dev_.stream, err)) return false;
             extensa::dispatch::record_dispatch(extensa::dispatch::KernelId::qwen4_batch_graph_replay);
-            greedy_tail_done = capture_greedy_tail;
+            tail_done = (graph_tail_mode != 0u);
         } else {
             if (!run_40_layers(/*in_graph=*/false, err)) return false;
         }
@@ -2487,170 +2714,168 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
         if (!run_40_layers(/*in_graph=*/false, err)) return false;
     }
 
-    // 6. Final HC Mixer, LM Head, Grammar Masking, Sampling & Logprobs
+    // 8. Final HC mixer, lm_head, grammar masking, sampling & logprobs.
     out.sampled_tokens.assign(num_slots, -1);
     if (out.want_logprobs) out.sampled_logprobs.assign(num_slots, 0.0f);
-    if (out.top_logprobs_k > 0u) out.top_logprobs.resize(num_slots);
+    if (out.top_logprobs_k > 0u) out.top_logprobs.assign(num_slots, {});
 
-    if (greedy_tail_done) {
-        if (!cuda_copy_d2h_async(b.h_argmax_ids, b.d_argmax_ids,
-                                 static_cast<uint64_t>(num_slots) * sizeof(int32_t), dev_.stream, err)) {
-            return false;
-        }
-        if (!cuda_stream_sync(dev_.stream, err)) return false;
-        for (uint32_t si = 0u; si < num_slots; ++si) {
-            out.sampled_tokens[si] = b.h_argmax_ids[si];
-        }
-    } else if (!logit_rows.empty()) {
-        const uint32_t L = static_cast<uint32_t>(logit_rows.size());
-        // Check if logit rows are already contiguous [0 .. L - 1] in b.d_xn (true for pure decode!).
-        bool contiguous_xn = (L == total_tokens);
-        if (contiguous_xn) {
-            for (uint32_t k = 0u; k < L; ++k) {
-                if (logit_rows[k].second != k) {
-                    contiguous_xn = false;
-                    break;
+    const uint32_t L = static_cast<uint32_t>(logit_rows.size());
+    if (L > 0u) {
+        uint16_t* final_mixed_f16 = (!dev_.blas.is_sm61()) ? b.d_x_f16 : nullptr;
+        if (!tail_done) {
+            // Compact the logit rows' post-layer-39 RMSNorm vectors to [0, L) when they are not already there.
+            bool contiguous_xn = true;
+            for (uint32_t k = 0u; k < L; ++k) contiguous_xn = contiguous_xn && (logit_rows[k].second == k);
+            if (!contiguous_xn) {
+                for (uint32_t k = 0u; k < L; ++k) {
+                    if (!cuda_copy_d2d_async(b.d_tmp8192 + static_cast<size_t>(k) * S::kHcStreamDim,
+                                             b.d_xn + static_cast<size_t>(logit_rows[k].second) * S::kHcStreamDim,
+                                             static_cast<uint64_t>(S::kHcStreamDim) * sizeof(float), dev_.stream, err)) {
+                        return false;
+                    }
                 }
-            }
-        }
-        if (!contiguous_xn) {
-            // Compact the L logit rows' post-layer-39 RMSNorm vectors into b.d_tmp8192 -> b.d_xn.
-            for (uint32_t k = 0u; k < L; ++k) {
-                const uint32_t src_row = logit_rows[k].second;
-                if (!cuda_copy_d2d_async(b.d_tmp8192 + static_cast<size_t>(k) * S::kHcStreamDim,
-                                         b.d_xn + static_cast<size_t>(src_row) * S::kHcStreamDim,
-                                         static_cast<uint64_t>(S::kHcStreamDim) * sizeof(float), dev_.stream, err)) {
+                if (!cuda_copy_d2d_async(b.d_xn, b.d_tmp8192,
+                                         static_cast<uint64_t>(L) * S::kHcStreamDim * sizeof(float), dev_.stream, err)) {
                     return false;
                 }
             }
-            if (!cuda_copy_d2d_async(b.d_xn, b.d_tmp8192,
-                                     static_cast<uint64_t>(L) * S::kHcStreamDim * sizeof(float), dev_.stream, err)) {
+            if (!batch_hc_read(shared_.w->final_hc_mixer, L, /*has_inject=*/false,
+                               /*xn_ready=*/true, final_mixed_f16, err)) {
                 return false;
             }
-        }
-
-        uint16_t* final_mixed_f16 = (!dev_.blas.is_sm61()) ? b.d_x_f16 : nullptr;
-        if (!batch_hc_read(shared_.w->final_hc_mixer, L, /*has_inject=*/false,
-                           /*xn_ready=*/true, final_mixed_f16, err)) {
-            return false;
-        }
-
-        if (fast_greedy_lmhead) {
-            if (L >= 2u) {
-                if (!ops::gemv_q6_lmhead_argmax_b32(lmh, b.d_mixed, final_mixed_f16, L,
-                                                    b.d_lm_scratch, b.d_argmax_ids, dev_.stream, err)) {
-                    return false;
-                }
-            } else {
-                if (!ops::gemv_q6_lmhead_argmax_batch(lmh, b.d_mixed, 1u,
-                                                      b.d_lm_scratch, b.d_argmax_ids, dev_.stream, err)) {
-                    return false;
-                }
+            if (tail_mode == 2u) {
+                const bool ok = (L >= 2u)
+                    ? ops::gemv_q6_lmhead_argmax_b32(lmh, b.d_mixed, final_mixed_f16, L, b.d_lm_scratch,
+                                                     b.d_argmax_ids, dev_.stream, err)
+                    : ops::gemv_q6_lmhead_argmax_batch(lmh, b.d_mixed, 1u, b.d_lm_scratch, b.d_argmax_ids,
+                                                       dev_.stream, err);
+                if (!ok) return false;
+            } else if (tail_mode == 1u) {
+                if (!run_lmhead_topk(L, err)) return false;
             }
-            if (!cuda_copy_d2h_async(b.h_argmax_ids, b.d_argmax_ids,
-                                     static_cast<uint64_t>(L) * sizeof(int32_t), dev_.stream, err)) {
+        }
+
+        if (tail_mode == 2u) {
+            if (!cuda_copy_d2h_async(b.h_argmax_ids, b.d_argmax_ids, static_cast<uint64_t>(L) * sizeof(int32_t),
+                                     dev_.stream, err)) {
                 return false;
             }
             if (!cuda_stream_sync(dev_.stream, err)) return false;
+            for (uint32_t k = 0u; k < L; ++k) out.sampled_tokens[logit_rows[k].first] = b.h_argmax_ids[k];
+        } else if (tail_mode == 1u) {
+            // ~16 KiB D2H at C=32 instead of 32 x 248K-float logit rows.
+            const uint64_t n = static_cast<uint64_t>(L) * kBatchTopK;
+            if (!cuda_copy_d2h_async(b.h_topk_ids, b.d_topk_ids, n * sizeof(int32_t), dev_.stream, err) ||
+                !cuda_copy_d2h_async(b.h_topk_vals, b.d_topk_vals, n * sizeof(float), dev_.stream, err)) {
+                return false;
+            }
+            if (!cuda_stream_sync(dev_.stream, err)) return false;
+            std::array<std::pair<float, int32_t>, kBatchTopK> cand{};
             for (uint32_t k = 0u; k < L; ++k) {
-                out.sampled_tokens[logit_rows[k].first] = b.h_argmax_ids[k];
+                const uint32_t si = logit_rows[k].first;
+                const auto& sd = batch.slots[si];
+                const SamplingParams& sp = slot_sampling(sd);
+                for (uint32_t i = 0u; i < kBatchTopK; ++i) {
+                    cand[i] = {b.h_topk_vals[static_cast<size_t>(k) * kBatchTopK + i],
+                               b.h_topk_ids[static_cast<size_t>(k) * kBatchTopK + i]};
+                }
+                std::sort(cand.begin(), cand.end(), cand_better);
+                if (sp.temperature <= 0.0f) {
+                    out.sampled_tokens[si] = cand[0].second;
+                } else {
+                    const int32_t pos_after = slot_pos(sd.slot_id) + static_cast<int32_t>(sd.token_count);
+                    const uint32_t lim = sampler_eff_k(sp, S::kVocabSize, /*grammar_cap=*/false);
+                    out.sampled_tokens[si] = philox_draw_sorted(cand.data(), lim, sp, pos_after);
+                }
             }
         } else {
-            // Full logits path (logprobs / stochastic / grammar / repetition penalty), tiled <= 8 rows on all-VRAM.
+            // Full logits path (logprobs / grammar / repetition penalty), tiled <= 8 rows on all-VRAM.
             const uint32_t tile_cap = all_vram ? std::min<uint32_t>(L, 8u) : 1u;
             if (!b.ensure_logits_buf(tile_cap, err)) return false;
             const uint32_t mask_words = ops::grammar_bitmask_words(S::kVocabSize);
+            std::array<bool, 8> row_gpu_masked{};
 
             for (uint32_t off = 0u; off < L; off += tile_cap) {
                 const uint32_t cur = std::min<uint32_t>(tile_cap, L - off);
-                if (!batch_q6_proj(lmh,
-                                   b.d_mixed + static_cast<size_t>(off) * S::kHiddenSize,
-                                   b.d_logits, cur, err,
+                if (!batch_q6_proj(lmh, b.d_mixed + static_cast<size_t>(off) * S::kHiddenSize, b.d_logits, cur, err,
                                    final_mixed_f16 ? (final_mixed_f16 + static_cast<size_t>(off) * S::kHiddenSize)
                                                    : nullptr)) {
                     return false;
                 }
 
-                // Check for active JSON grammars in this tile and apply GPU bitmask if implemented.
+                // Per-row GPU grammar bitmask: a row whose bitmask cannot be filled keeps a null pointer and is
+                // enforced on the host with is_token_allowed instead.
+                row_gpu_masked.fill(false);
                 bool any_grammar = false;
                 for (uint32_t j = 0u; j < cur; ++j) {
                     const auto& sd = batch.slots[logit_rows[off + j].first];
                     const auto* gr = static_cast<const server::JsonGrammarRunner*>(sd.grammar_handle);
                     if (gr != nullptr && gr->is_active() && !gr->is_complete()) any_grammar = true;
                 }
-                bool tile_grammar_gpu = false;
                 if (any_grammar && b.grammar_gpu_probe != BatchRuntimeState::ProbeState::Unavailable) {
                     if (!b.ensure_grammar_buf(cur, err)) return false;
                     b.h_grammar_masks.assign(static_cast<size_t>(cur) * mask_words, 0xFFFFFFFFu);
                     b.h_grammar_ptrs.assign(cur, nullptr);
+                    bool any_mask = false;
                     for (uint32_t j = 0u; j < cur; ++j) {
                         const auto& sd = batch.slots[logit_rows[off + j].first];
                         const auto* gr = static_cast<const server::JsonGrammarRunner*>(sd.grammar_handle);
-                        if (gr != nullptr && gr->is_active() && !gr->is_complete()) {
-                            uint32_t* row_m = b.h_grammar_masks.data() + static_cast<size_t>(j) * mask_words;
-                            if (gr->fill_allowed_bitmask(row_m, mask_words)) {
-                                b.h_grammar_ptrs[j] = b.d_grammar_masks + static_cast<size_t>(j) * mask_words;
-                            }
+                        if (gr == nullptr || !gr->is_active() || gr->is_complete()) continue;
+                        uint32_t* row_m = b.h_grammar_masks.data() + static_cast<size_t>(j) * mask_words;
+                        if (gr->fill_allowed_bitmask(row_m, mask_words)) {
+                            b.h_grammar_ptrs[j] = b.d_grammar_masks + static_cast<size_t>(j) * mask_words;
+                            row_gpu_masked[j] = true;
+                            any_mask = true;
                         }
                     }
-                    if (!cuda_copy_h2d_async(b.d_grammar_masks, b.h_grammar_masks.data(),
-                                             static_cast<uint64_t>(cur) * mask_words * sizeof(uint32_t),
-                                             dev_.stream, err)) {
-                        return false;
-                    }
-                    if (!cuda_copy_h2d_async(b.d_grammar_ptrs, b.h_grammar_ptrs.data(),
-                                             static_cast<uint64_t>(cur) * sizeof(const uint32_t*),
-                                             dev_.stream, err)) {
-                        return false;
-                    }
-                    std::string gerr;
-                    if (ops::apply_grammar_bitmask_batch(b.d_logits, b.d_grammar_ptrs, cur, S::kVocabSize,
-                                                         dev_.stream, gerr)) {
-                        b.grammar_gpu_probe = BatchRuntimeState::ProbeState::Available;
-                        tile_grammar_gpu = true;
-                    } else if (is_not_yet_implemented_err(gerr)) {
-                        b.grammar_gpu_probe = BatchRuntimeState::ProbeState::Unavailable;
-                    } else {
-                        err = gerr;
-                        return false;
+                    if (any_mask) {
+                        if (!cuda_copy_h2d_async(b.d_grammar_masks, b.h_grammar_masks.data(),
+                                                 static_cast<uint64_t>(cur) * mask_words * sizeof(uint32_t),
+                                                 dev_.stream, err) ||
+                            !cuda_copy_h2d_async(b.d_grammar_ptrs, b.h_grammar_ptrs.data(),
+                                                 static_cast<uint64_t>(cur) * sizeof(const uint32_t*),
+                                                 dev_.stream, err)) {
+                            return false;
+                        }
+                        std::string gerr;
+                        if (ops::apply_grammar_bitmask_batch(b.d_logits, b.d_grammar_ptrs, cur, S::kVocabSize,
+                                                             dev_.stream, gerr)) {
+                            b.grammar_gpu_probe = BatchRuntimeState::ProbeState::Available;
+                        } else if (is_not_yet_implemented_err(gerr)) {
+                            b.grammar_gpu_probe = BatchRuntimeState::ProbeState::Unavailable;
+                            row_gpu_masked.fill(false);
+                        } else {
+                            err = gerr;
+                            return false;
+                        }
                     }
                 }
 
                 b.h_logits_tile.resize(static_cast<size_t>(cur) * S::kVocabSize);
                 if (!cuda_copy_d2h_async(b.h_logits_tile.data(), b.d_logits,
-                                         static_cast<uint64_t>(cur) * S::kVocabSize * sizeof(float),
-                                         dev_.stream, err)) {
+                                         static_cast<uint64_t>(cur) * S::kVocabSize * sizeof(float), dev_.stream, err)) {
                     return false;
                 }
                 if (!cuda_stream_sync(dev_.stream, err)) return false;
 
-                std::vector<float> row_logits(S::kVocabSize);
                 for (uint32_t j = 0u; j < cur; ++j) {
                     const uint32_t si = logit_rows[off + j].first;
                     const auto& sd = batch.slots[si];
-                    const SamplingParams default_sp{};
-                    const SamplingParams& sp =
-                        sd.sampling_handle ? *static_cast<const SamplingParams*>(sd.sampling_handle) : default_sp;
-                    const auto* gr = static_cast<const server::JsonGrammarRunner*>(sd.grammar_handle);
-                    auto* tc = static_cast<server::ToolChoiceRunner*>(sd.tool_choice_handle);
                     const int32_t pos_after = slot_pos(sd.slot_id) + static_cast<int32_t>(sd.token_count);
-
                     const float* src_row = b.h_logits_tile.data() + static_cast<size_t>(j) * S::kVocabSize;
-                    std::memcpy(row_logits.data(), src_row, static_cast<size_t>(S::kVocabSize) * sizeof(float));
-
-                    const int32_t tok = sample_from_logits_host(
-                        row_logits, S::kVocabSize, sp, sd.recent_tokens, sd.recent_tokens_len,
-                        pos_after, gr, tc, tile_grammar_gpu);
+                    b.h_row_logits.assign(src_row, src_row + S::kVocabSize);
+                    const bool traced = row_traced(sd);
+                    const bool want_lp = out.want_logprobs && traced;
+                    const uint32_t top_k = traced ? out.top_logprobs_k : 0u;
+                    float lp = 0.0f;
+                    std::vector<std::pair<int32_t, float>> top_lp;
+                    const int32_t tok = sample_full_row_host(b.h_row_logits, sd, pos_after, traced, want_lp, top_k,
+                                                             row_gpu_masked[j], lp, top_lp, b.ids_scratch,
+                                                             b.mass_scratch, b.top_scratch);
                     out.sampled_tokens[si] = tok;
-
-                    if (out.want_logprobs || out.top_logprobs_k > 0u) {
-                        float lp = 0.0f;
-                        std::vector<std::pair<int32_t, float>> top_lp;
-                        compute_logprobs_host(row_logits.data(), S::kVocabSize, tok,
-                                              out.want_logprobs, out.top_logprobs_k, lp, top_lp);
-                        if (out.want_logprobs) out.sampled_logprobs[si] = lp;
-                        if (out.top_logprobs_k > 0u) out.top_logprobs[si] = std::move(top_lp);
-                    }
+                    if (out.want_logprobs) out.sampled_logprobs[si] = lp;
+                    if (out.top_logprobs_k > 0u) out.top_logprobs[si] = std::move(top_lp);
+                    const auto* gr = static_cast<const server::JsonGrammarRunner*>(sd.grammar_handle);
                     if (gr != nullptr && gr->is_active() && !gr->is_complete() && tok >= 0) {
                         const_cast<server::JsonGrammarRunner*>(gr)->prefetch_next_bitmask_async(tok);
                     }
@@ -2658,11 +2883,18 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
             }
         }
     } else {
-        // Prefill-only batch (no slot requested logits): sync stream before advancing host state.
+        // Prefill-only batch (no slot requested logits): sync before advancing host state.
         if (!cuda_stream_sync(dev_.stream, err)) return false;
     }
 
-    // 7. Advance each slot's logical position, n-gram predecessors, and token history cleanly.
+    // 9. Slot 0 never leaves batch_step on FP8 GDN state: the untouched single-user forward_token /
+    //    forward_chunk / speculative paths read seq_.d_gdn_state directly, so it is written back to FP16 here
+    //    (re-quantized on the next FP8 step; ~2x30 MiB of traffic per step, only while slot 0 is batched at C>=16).
+    if (step_gdn_fp8 && slot0_participates) {
+        if (!batch_slot0_gdn_to_f16(err)) return false;
+    }
+
+    // 10. Advance each slot's position, n-gram predecessors and token history.
     for (uint32_t si = 0u; si < num_slots; ++si) {
         const auto& sd = batch.slots[si];
         const uint32_t sid = sd.slot_id;

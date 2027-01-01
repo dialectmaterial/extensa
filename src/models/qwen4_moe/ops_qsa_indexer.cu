@@ -3271,6 +3271,21 @@ __device__ __forceinline__ bool cascade_page_matches(const QsaKvView& a,
     return kv_layer_idx_fp8_ro(a, page_id) == kv_layer_idx_fp8_ro(b, page_id);
 }
 
+// Fork family: slots whose first KV page pointer is identical share a prefix (pages[0] is always allocated
+// for a sparse slot). Slots of another family are never scored against the reference's pages.
+__device__ __forceinline__ bool cascade_same_family(const QsaKvView& a, const QsaKvView& b) {
+    if (!a.idx_fp8 || !b.idx_fp8 || a.pages == nullptr || b.pages == nullptr) return false;
+    if (a.layer_idx != b.layer_idx) return false;
+    const uint8_t* a0 = a.pages[0];
+    return a0 != nullptr && a0 == b.pages[0];
+}
+
+// Shared blocks a slot may take from Stage 1: capped by its own live blocks and the scores row width.
+__device__ __forceinline__ uint32_t cascade_eff_shared(int32_t pos, uint32_t shared_blocks, uint32_t scores_stride) {
+    const uint32_t rb = static_cast<uint32_t>(pos + 1) >> 2;
+    return min(shared_blocks, min(rb, scores_stride));
+}
+
 __device__ __forceinline__ uint32_t cascade_find_group_ref(uint32_t group_base,
                                                            uint32_t local_batch,
                                                            const int32_t* __restrict__ slot_positions,
@@ -3347,6 +3362,12 @@ qsa_indexer_cascade_score_shared_fp8tc_kernel(const float* __restrict__ idx_qk_b
             y_off, local_batch, slot_positions, slot_shared_blocks, slot_kv_views, budget);
         sm.s_ref_local = ref_l;
         sm.s_max_shared = 0u;
+        QsaKvView ref_kv0{};
+        uint32_t ref_sb = 0u;
+        if (ref_l < local_batch) {
+            ref_kv0 = slot_kv_views[y_off + ref_l];
+            ref_sb = cascade_eff_shared(slot_positions[y_off + ref_l], slot_shared_blocks[y_off + ref_l], scores_stride);
+        }
         for (uint32_t l = 0u; l < 8u; ++l) {
             sm.s_valid[l] = 0u;
             sm.s_shared_b[l] = 0u;
@@ -3358,9 +3379,10 @@ qsa_indexer_cascade_score_shared_fp8tc_kernel(const float* __restrict__ idx_qk_b
                 const int32_t pos = slot_positions[s];
                 const uint32_t sb = slot_shared_blocks[s];
                 const QsaKvView kv = slot_kv_views[s];
-                if (pos >= 0 && pos + 1 > budget && sb > 0u && kv.idx_fp8 && kv.pages != nullptr) {
+                if (pos >= 0 && pos + 1 > budget && sb > 0u && kv.idx_fp8 && kv.pages != nullptr &&
+                    cascade_same_family(kv, ref_kv0)) {
                     const uint32_t rb = static_cast<uint32_t>(pos + 1) >> 2;
-                    const uint32_t eff_sb = min(sb, min(rb, scores_stride));
+                    const uint32_t eff_sb = min(cascade_eff_shared(pos, sb, scores_stride), ref_sb);
                     if (eff_sb > 0u) {
                         sm.s_valid[l] = 1u;
                         sm.s_shared_b[l] = eff_sb;
@@ -3599,6 +3621,7 @@ qsa_indexer_cascade_score_private_kernel(const float* __restrict__ idx_qk_batch,
         alignas(16) uint8_t s_k[32][144];
         alignas(16) float s_ksc[32];
         uint32_t s_ref_slot;
+        uint32_t s_eff_shared;
         uint8_t s_has_ref;
     };
     __shared__ CascadePrivSmem sm;
@@ -3634,12 +3657,20 @@ qsa_indexer_cascade_score_private_kernel(const float* __restrict__ idx_qk_batch,
         const uint32_t local_batch = min(8u, num_slots - group_base);
         const uint32_t ref_l = cascade_find_group_ref(
             group_base, local_batch, slot_positions, slot_shared_blocks, slot_kv_views, budget);
+        sm.s_has_ref = 0u;
+        sm.s_ref_slot = 0u;
+        sm.s_eff_shared = 0u;
         if (ref_l < local_batch && kv.idx_fp8 && shared_b > 0u) {
-            sm.s_has_ref = 1u;
-            sm.s_ref_slot = group_base + ref_l;
-        } else {
-            sm.s_has_ref = 0u;
-            sm.s_ref_slot = 0u;
+            const uint32_t rs = group_base + ref_l;
+            const QsaKvView rkv = slot_kv_views[rs];
+            // Mirror Stage 1 exactly: same family only, and never past the reference's own shared blocks.
+            const uint32_t ref_sb = cascade_eff_shared(slot_positions[rs], slot_shared_blocks[rs], scores_stride);
+            const uint32_t eff = min(shared_b, ref_sb);
+            if (eff > 0u && cascade_same_family(kv, rkv)) {
+                sm.s_has_ref = 1u;
+                sm.s_ref_slot = rs;
+                sm.s_eff_shared = eff;
+            }
         }
     }
     if (tid < 4u) sm.s_qsc[tid] = 0.0f;
@@ -3647,8 +3678,9 @@ qsa_indexer_cascade_score_private_kernel(const float* __restrict__ idx_qk_batch,
 
     // Quick skip if every page in [0, n_blocks) was already covered by Stage 1.
     const bool has_ref = (sm.s_has_ref != 0u);
+    const uint32_t eff_shared = sm.s_eff_shared;
     const QsaKvView ref_kv = has_ref ? slot_kv_views[sm.s_ref_slot] : QsaKvView{};
-    if (has_ref && shared_b >= n_blocks) {
+    if (has_ref && eff_shared >= n_blocks) {
         bool all_matched = true;
         const uint32_t n_pages = (n_blocks + QsaKvView::kPageIdxMask) >> QsaKvView::kPageIdxShift;
         for (uint32_t p = 0u; p < n_pages; ++p) {
@@ -3765,8 +3797,9 @@ qsa_indexer_cascade_score_private_kernel(const float* __restrict__ idx_qk_batch,
         for (uint32_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
             const uint32_t gb = tile * 32u;
             const uint32_t page_id = gb >> QsaKvView::kPageIdxShift;
-            const bool page_shared_ok = has_ref && cascade_page_matches(kv, ref_kv, page_id);
-            if (page_shared_ok && gb + 32u <= shared_b) continue;
+            // gb < eff_shared keeps page_id inside the reference's shared (allocated) prefix.
+            const bool page_shared_ok = has_ref && gb < eff_shared && cascade_page_matches(kv, ref_kv, page_id);
+            if (page_shared_ok && gb + 32u <= eff_shared) continue;
 
             const uint8_t* ip = kv_layer_idx_fp8_ro(kv, page_id);
             for (uint32_t gl = wid; gl < 32u; gl += 8u) {
@@ -3816,8 +3849,8 @@ qsa_indexer_cascade_score_private_kernel(const float* __restrict__ idx_qk_batch,
                 if (grp == 0u) {
                     const uint32_t g0 = gb + c0;
                     const uint32_t g1 = gb + c1;
-                    if (g0 < n_blocks && !(page_shared_ok && g0 < shared_b)) scores_out[g0] = r0;
-                    if (g1 < n_blocks && !(page_shared_ok && g1 < shared_b)) scores_out[g1] = r1;
+                    if (g0 < n_blocks && !(page_shared_ok && g0 < eff_shared)) scores_out[g0] = r0;
+                    if (g1 < n_blocks && !(page_shared_ok && g1 < eff_shared)) scores_out[g1] = r1;
                 }
             }
             __syncthreads();
@@ -4343,18 +4376,14 @@ __global__ void qsa_gqa_decode_i8_gated_ragged_kernel(const float* __restrict__ 
     pdl_trigger();
 }
 
-bool is_cuda_device_accessible_ptr(const void* ptr) {
-    if (ptr == nullptr) return true;
-    cudaPointerAttributes attr{};
-    const cudaError_t st = cudaPointerGetAttributes(&attr, ptr);
-    if (st != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    return attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged;
-}
+constexpr size_t cascade_stage_i32_bytes(uint32_t n) { return (static_cast<size_t>(n) * sizeof(int32_t) + 63u) & ~size_t{63}; }
+constexpr size_t cascade_stage_kv_bytes(uint32_t n) { return (static_cast<size_t>(n) * sizeof(QsaKvView) + 63u) & ~size_t{63}; }
 
 }  // namespace
+
+uint64_t qsa_cascade_host_stage_bytes(uint32_t num_slots) {
+    return 3u * cascade_stage_i32_bytes(num_slots) + cascade_stage_kv_bytes(num_slots);
+}
 
 bool qsa_indexer_cascade_select_ragged(const float* idx_qk_batch_dev,
                                        uint32_t idx_qk_stride,
@@ -4392,69 +4421,33 @@ bool qsa_indexer_cascade_select_ragged(const float* idx_qk_batch_dev,
     const uint32_t* d_shared = slots.slot_shared_blocks;
     const QsaKvView* d_kv = slots.slot_kv_views;
 
-    uint8_t* temp_stage = nullptr;
-    auto free_temp = [&]() {
-        if (temp_stage != nullptr) {
-            (void) cudaFree(temp_stage);
-            temp_stage = nullptr;
-        }
-    };
-
-    const bool pos_dev = is_cuda_device_accessible_ptr(d_pos);
-    const bool rd_dev = is_cuda_device_accessible_ptr(d_rdelta);
-    const bool sh_dev = is_cuda_device_accessible_ptr(d_shared);
-    const bool kv_dev = is_cuda_device_accessible_ptr(d_kv);
-    if (!pos_dev || !rd_dev || !sh_dev || !kv_dev) {
-        const size_t pos_b = align_up(static_cast<size_t>(n) * sizeof(int32_t), 64u);
-        const size_t rd_b = (d_rdelta != nullptr && !rd_dev) ? pos_b : 0u;
-        const size_t sh_b = (d_shared != nullptr && !sh_dev) ? align_up(static_cast<size_t>(n) * sizeof(uint32_t), 64u) : 0u;
-        const size_t kv_b = align_up(static_cast<size_t>(n) * sizeof(QsaKvView), 64u);
-        const size_t tot = (pos_dev ? 0u : pos_b) + rd_b + sh_b + (kv_dev ? 0u : kv_b);
-        if (cudaMalloc(&temp_stage, tot) != cudaSuccess) {
-            err = "qsa_indexer_cascade_select_ragged: failed to allocate host-marshal staging";
+    // Host-marshaled descriptors (eager tests only): stage into the caller's pre-allocated device buffer.
+    // The engine always passes device tables, so this path never runs inside graph capture.
+    if (slots.host_marshaled) {
+        if (slots.host_stage_dev == nullptr) {
+            err = "qsa_indexer_cascade_select_ragged: host_marshaled requires host_stage_dev";
             return false;
         }
-        size_t off = 0u;
-        if (!pos_dev) {
-            auto* dst = reinterpret_cast<int32_t*>(temp_stage + off);
-            off += pos_b;
-            if (cudaMemcpyAsync(dst, d_pos, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
-                free_temp();
-                err = "qsa_indexer_cascade_select_ragged: H2D slot_positions failed";
-                return false;
-            }
-            d_pos = dst;
+        auto* stage = static_cast<uint8_t*>(slots.host_stage_dev);
+        const size_t i32_b = cascade_stage_i32_bytes(n);
+        auto* dst_pos = reinterpret_cast<int32_t*>(stage);
+        auto* dst_rd = reinterpret_cast<int32_t*>(stage + i32_b);
+        auto* dst_sh = reinterpret_cast<uint32_t*>(stage + 2u * i32_b);
+        auto* dst_kv = reinterpret_cast<QsaKvView*>(stage + 3u * i32_b);
+        auto h2d = [&](void* dst, const void* src, size_t bytes) {
+            return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+        };
+        if (!h2d(dst_pos, d_pos, static_cast<size_t>(n) * sizeof(int32_t)) ||
+            (d_rdelta != nullptr && !h2d(dst_rd, d_rdelta, static_cast<size_t>(n) * sizeof(int32_t))) ||
+            (d_shared != nullptr && !h2d(dst_sh, d_shared, static_cast<size_t>(n) * sizeof(uint32_t))) ||
+            !h2d(dst_kv, d_kv, static_cast<size_t>(n) * sizeof(QsaKvView))) {
+            err = "qsa_indexer_cascade_select_ragged: host descriptor staging failed";
+            return false;
         }
-        if (d_rdelta != nullptr && !rd_dev) {
-            auto* dst = reinterpret_cast<int32_t*>(temp_stage + off);
-            off += rd_b;
-            if (cudaMemcpyAsync(dst, d_rdelta, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
-                free_temp();
-                err = "qsa_indexer_cascade_select_ragged: H2D slot_rope_deltas failed";
-                return false;
-            }
-            d_rdelta = dst;
-        }
-        if (d_shared != nullptr && !sh_dev) {
-            auto* dst = reinterpret_cast<uint32_t*>(temp_stage + off);
-            off += sh_b;
-            if (cudaMemcpyAsync(dst, d_shared, static_cast<size_t>(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
-                free_temp();
-                err = "qsa_indexer_cascade_select_ragged: H2D slot_shared_blocks failed";
-                return false;
-            }
-            d_shared = dst;
-        }
-        if (!kv_dev) {
-            auto* dst = reinterpret_cast<QsaKvView*>(temp_stage + off);
-            off += kv_b;
-            if (cudaMemcpyAsync(dst, d_kv, static_cast<size_t>(n) * sizeof(QsaKvView), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
-                free_temp();
-                err = "qsa_indexer_cascade_select_ragged: H2D slot_kv_views failed";
-                return false;
-            }
-            d_kv = dst;
-        }
+        d_pos = dst_pos;
+        d_rdelta = (d_rdelta != nullptr) ? dst_rd : nullptr;
+        d_shared = (d_shared != nullptr) ? dst_sh : nullptr;
+        d_kv = dst_kv;
     }
 
     const uint32_t n_groups = (n + 7u) >> 3;
@@ -4477,11 +4470,7 @@ bool qsa_indexer_cascade_select_ragged(const float* idx_qk_batch_dev,
                          d_pos, d_rdelta, d_shared, d_kv, n,
                          block_scores_batch_dev, scores_stride, budget,
                          idx_heads, idx_dim, n_rot, eps, theta_scale);
-        if (!ok_sh) {
-            if (temp_stage != nullptr) (void) cudaStreamSynchronize(cs);
-            free_temp();
-            return false;
-        }
+        if (!ok_sh) return false;
     }
 
     const bool ok_priv = qmma_sf
@@ -4499,22 +4488,13 @@ bool qsa_indexer_cascade_select_ragged(const float* idx_qk_batch_dev,
                      d_pos, d_rdelta, d_shared, d_kv, n,
                      block_scores_batch_dev, scores_stride, budget,
                      idx_heads, idx_dim, n_rot, eps, theta_scale);
-    if (!ok_priv) {
-        if (temp_stage != nullptr) (void) cudaStreamSynchronize(cs);
-        free_temp();
-        return false;
-    }
+    if (!ok_priv) return false;
 
-    const bool ok_sel = pdl_launch("qsa_indexer_cascade_radix_compact", err,
-                                   qsa_indexer_cascade_radix_compact_kernel,
-                                   dim3(n), dim3(256u), 0, cs,
-                                   block_scores_batch_dev, scores_stride, d_pos, n, budget,
-                                   out_cells_batch_dev);
-    if (temp_stage != nullptr) {
-        (void) cudaStreamSynchronize(cs);
-        free_temp();
-    }
-    return ok_sel;
+    return pdl_launch("qsa_indexer_cascade_radix_compact", err,
+                      qsa_indexer_cascade_radix_compact_kernel,
+                      dim3(n), dim3(256u), 0, cs,
+                      block_scores_batch_dev, scores_stride, d_pos, n, budget,
+                      out_cells_batch_dev);
 }
 
 bool qsa_prep_qkv_rope_i8_ragged(const float* q_full_all_dev,

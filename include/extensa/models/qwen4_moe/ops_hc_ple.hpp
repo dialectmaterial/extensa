@@ -187,6 +187,23 @@ bool ple_dilated_conv_residual_gated_window(float* hist_dev,
                                             uint32_t branch_split = 0u,
                                             TreeSpecDesc tree = {});
 
+// Ragged multi-slot variant (CUDA-graph safe): slot s owns tokens [slot_tok_off[s], +slot_tok_cnt[s]) of the
+// packed batch and its own [hc*hidden, 9] history at hist_ptrs_dev[s]. Slots with cnt == 0 are no-ops, so one
+// captured graph serves every active-slot combination up to num_slots. Bit-exact with the window kernel per slot.
+bool ple_dilated_conv_residual_gated_ragged(float* const* hist_ptrs_dev,
+                                            const uint32_t* slot_tok_off_dev,
+                                            const uint32_t* slot_tok_cnt_dev,
+                                            uint32_t num_slots,
+                                            const float* norm_dev,
+                                            const float* conv_w_dev,
+                                            const float* val_dev,
+                                            const float* gate_scalars_dev,
+                                            float* R_dev,
+                                            uint32_t hidden,
+                                            uint32_t hc,
+                                            void* stream,
+                                            std::string& err);
+
 // PLE dilated conv1d (kernel=4, dilation=3, 9-row history) + SiLU + in-place R residual + history shift.
 // hist_dev layout: [hc_dim, 9] (channel-major, 9 oldest-to-newest normalized history slots).
 bool ple_dilated_conv_residual(float* hist_dev,

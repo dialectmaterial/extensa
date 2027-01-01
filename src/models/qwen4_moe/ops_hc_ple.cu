@@ -877,6 +877,49 @@ __global__ void ple_dilated_conv_residual_gated_window_kernel(float* __restrict_
     ::extensa::pdl_trigger();
 }
 
+// Ragged per-slot twin of ple_dilated_conv_residual_gated_window_kernel<false> (same op order -> bit-exact).
+__global__ void ple_dilated_conv_residual_gated_ragged_kernel(float* const* __restrict__ hist_ptrs,
+                                                              const uint32_t* __restrict__ slot_tok_off,
+                                                              const uint32_t* __restrict__ slot_tok_cnt,
+                                                              const float* __restrict__ norm,
+                                                              const float* __restrict__ conv_w,
+                                                              const float* __restrict__ val,
+                                                              const float* __restrict__ gate_scalars,
+                                                              float* __restrict__ R,
+                                                              uint32_t hidden,
+                                                              uint32_t hc) {
+    const uint32_t hc_dim = hidden * hc;
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t slot = blockIdx.y;
+    ::extensa::pdl_wait();
+    const uint32_t cnt = slot_tok_cnt[slot];
+    float* hist = hist_ptrs[slot];
+    if (c >= hc_dim || cnt == 0u || hist == nullptr) {
+        ::extensa::pdl_trigger();
+        return;
+    }
+    const uint32_t off = slot_tok_off[slot];
+    const uint32_t stream_c = c / hidden;
+    const uint32_t d = c - stream_c * hidden;
+    float* h = hist + static_cast<size_t>(c) * 9u;
+    float r0 = h[0], r1 = h[1], r2 = h[2], r3 = h[3], r4 = h[4], r5 = h[5], r6 = h[6], r7 = h[7], r8 = h[8];
+    const float* w = conv_w + static_cast<size_t>(c) * 4u;
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const uint32_t t = off + i;
+        const size_t idx = static_cast<size_t>(t) * hc_dim + c;
+        const float cur = norm[idx];
+        const float sum = r0 * w0 + r3 * w1 + r6 * w2 + cur * w3;
+        const float act = sum * sigmoidf(sum);
+        const float g = gate_scalars[static_cast<size_t>(t) * hc + stream_c];
+        const float gated_v = val[static_cast<size_t>(t) * hidden + d] * g;
+        R[idx] += gated_v + act;
+        r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = cur;
+    }
+    h[0] = r0; h[1] = r1; h[2] = r2; h[3] = r3; h[4] = r4; h[5] = r5; h[6] = r6; h[7] = r7; h[8] = r8;
+    ::extensa::pdl_trigger();
+}
+
 __global__ void ple_dilated_conv_residual_kernel(float* __restrict__ hist,
                                                  const float* __restrict__ norm,
                                                  const float* __restrict__ conv_w,
@@ -2422,6 +2465,23 @@ bool ple_dilated_conv_residual_gated_window(float* hist_dev, const float* norm_d
                       dim3((hc_dim + 255u) / 256u), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                       hist_dev, norm_dev, conv_w_dev, val_dev, gate_scalars_dev, R_dev, hidden, hc, batch, write_hist,
                       0u, 0u, 0u, 0u, 0u);
+}
+
+bool ple_dilated_conv_residual_gated_ragged(float* const* hist_ptrs_dev, const uint32_t* slot_tok_off_dev,
+                                            const uint32_t* slot_tok_cnt_dev, uint32_t num_slots,
+                                            const float* norm_dev, const float* conv_w_dev, const float* val_dev,
+                                            const float* gate_scalars_dev, float* R_dev, uint32_t hidden,
+                                            uint32_t hc, void* stream, std::string& err) {
+    if (num_slots == 0u) return true;
+    if (hist_ptrs_dev == nullptr || slot_tok_off_dev == nullptr || slot_tok_cnt_dev == nullptr) {
+        err = "ple_dilated_conv_residual_gated_ragged: null slot table";
+        return false;
+    }
+    const uint32_t hc_dim = hidden * hc;
+    return pdl_launch("ple_dilated_conv_residual_gated_ragged", err, ple_dilated_conv_residual_gated_ragged_kernel,
+                      dim3((hc_dim + 255u) / 256u, num_slots), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      hist_ptrs_dev, slot_tok_off_dev, slot_tok_cnt_dev, norm_dev, conv_w_dev, val_dev,
+                      gate_scalars_dev, R_dev, hidden, hc);
 }
 
 bool ple_dilated_conv_residual(float* hist_dev, const float* norm_dev, const float* conv_w_dev,
