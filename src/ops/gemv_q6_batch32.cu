@@ -1409,6 +1409,83 @@ gemv_bf16_wide_exact_kernel(const uint16_t* __restrict__ w,
     ::extensa::pdl_trigger();
 }
 
+// Fast 4-row-per-CTA exact FP32-accumulate BF16 GEMV for cols <= 2048 (nvec <= 256, e.g. router_gate [256, 2048]):
+// 256 threads/CTA (8 warps) hold 1 uint4 (8 BF16 weights) per row for 4 rows, read x[b] ONCE from L2,
+// and dot all 4 rows in exact FP32 FMA -> 4x less L2 x traffic and 128 CTAs = 1 wave on Blackwell!
+__global__ void __launch_bounds__(256, 4)
+gemv_bf16_wide_exact_4row_kernel(const uint16_t* __restrict__ w,
+                                 const float* __restrict__ x,
+                                 float* __restrict__ y,
+                                 uint32_t batch,
+                                 uint32_t rows,
+                                 uint32_t cols) {
+    const uint32_t r_base = blockIdx.x * 4u;
+    const uint32_t b_base = blockIdx.y * 16u;
+    if (r_base >= rows || b_base >= batch) {
+        ::extensa::pdl_wait();
+        ::extensa::pdl_trigger();
+        return;
+    }
+    const uint32_t b_end = (b_base + 16u < batch) ? (b_base + 16u) : batch;
+    const uint32_t b_cnt = b_end - b_base;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t nvec = cols >> 3;
+    const bool valid_v = (tid < nvec);
+
+    uint4 wr[4];
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t r = r_base + i;
+        wr[i] = (valid_v && r < rows)
+                    ? reinterpret_cast<const uint4*>(w + static_cast<size_t>(r) * cols)[tid]
+                    : make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    ::extensa::pdl_wait();
+    const float* x_coh = detail::pdl_coherent(x);
+
+    __shared__ float s_red[8][4][16];
+
+    for (uint32_t bi = 0u; bi < b_cnt; ++bi) {
+        float4 x0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 x1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (valid_v) {
+            const float* xb = x_coh + static_cast<size_t>(b_base + bi) * cols + static_cast<size_t>(tid) * 8u;
+            x0 = detail::ld_coherent_f4(xb);
+            x1 = detail::ld_coherent_f4(xb + 4u);
+        }
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            float acc = 0.0f;
+            if (valid_v) {
+                const float2 a0 = detail::bf16x2_to_f32x2(wr[i].x);
+                const float2 a1 = detail::bf16x2_to_f32x2(wr[i].y);
+                const float2 a2 = detail::bf16x2_to_f32x2(wr[i].z);
+                const float2 a3 = detail::bf16x2_to_f32x2(wr[i].w);
+                acc = fmaf(a0.x, x0.x, fmaf(a0.y, x0.y, fmaf(a1.x, x0.z, fmaf(a1.y, x0.w,
+                      fmaf(a2.x, x1.x, fmaf(a2.y, x1.y, fmaf(a3.x, x1.z, a3.y * x1.w)))))));
+            }
+            acc = detail::warp_sum(acc);
+            if (lane == 0u) s_red[warp][i][bi] = acc;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64u) {
+        const uint32_t i = tid >> 4;
+        const uint32_t bi = tid & 15u;
+        const uint32_t r = r_base + i;
+        if (bi < b_cnt && r < rows) {
+            const float sum = ((s_red[0][i][bi] + s_red[1][i][bi]) + (s_red[2][i][bi] + s_red[3][i][bi])) +
+                              ((s_red[4][i][bi] + s_red[5][i][bi]) + (s_red[6][i][bi] + s_red[7][i][bi]));
+            y[static_cast<size_t>(b_base + bi) * rows + r] = sum;
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
 // =============================================================================
 // Fused Zero-Memset BF16 Pair GEMV (e.g. GDN in_a + in_b: 64 CTAs x 128 threads)
 // =============================================================================
@@ -2116,6 +2193,13 @@ bool gemv_bf16_wide_exact(const uint16_t* w_bf16_dev,
             }
         }
         return true;
+    }
+    if ((cols >> 3) <= 256u && rows >= 16u) {
+        const uint32_t row_blocks = (rows + 3u) / 4u;
+        const uint32_t b_blocks = (batch + 15u) / 16u;
+        return ::extensa::pdl_launch("gemv_bf16_wide_exact_4row", err, q6_b32_detail::gemv_bf16_wide_exact_4row_kernel,
+                                     dim3(row_blocks, b_blocks), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                                     w_bf16_dev, x_dev, y_dev, batch, rows, cols);
     }
     return ::extensa::pdl_launch("gemv_bf16_wide_exact", err, q6_b32_detail::gemv_bf16_wide_exact_kernel,
                                  dim3(rows), dim3(128u), 0, static_cast<cudaStream_t>(stream),
