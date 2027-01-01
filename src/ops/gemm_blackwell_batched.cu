@@ -1613,16 +1613,7 @@ bool w4a4_batched_moe_nvfp4_gemm(const MoeRoutePlanView& plan,
                                  void* stream,
                                  std::string& err,
                                  bool zero_out) {
-    auto cs = static_cast<cudaStream_t>(stream);
-    if (zero_out && batch > 0u && layout.hidden_size > 0u) {
-        const cudaError_t ze = cudaMemsetAsync(
-            out_f32_dev, 0, static_cast<size_t>(batch) * layout.hidden_size * sizeof(float), cs);
-        if (ze != cudaSuccess) {
-            err = std::string("w4a4_batched_moe_nvfp4_gemm memset: ") + cudaGetErrorString(ze);
-            return false;
-        }
-    }
-    if (batch == 0u || plan.total_pairs == 0u || plan.max_unique == 0u) return true;
+    if (batch == 0u) return true;
     if (!w4a4_batched_gemm_supported(W4A4ScaleMode::Nvfp4_4X)) {
         err = "w4a4_batched_moe_nvfp4_gemm: requires sm_120a GPU and binary with FP4 TC support";
         return false;
@@ -1631,11 +1622,33 @@ bool w4a4_batched_moe_nvfp4_gemm(const MoeRoutePlanView& plan,
         err = "w4a4_batched_moe_nvfp4_gemm: hidden_size and inter_size must be multiples of 128";
         return false;
     }
-    if (!plan.unique_slots || !plan.unique_off || !plan.unique_cnt || !plan.pair_tok || !plan.pair_w ||
-        !x_f32_dev || !out_f32_dev || !scratch_dev) {
-        err = "w4a4_batched_moe_nvfp4_gemm: null buffer";
+    if (!out_f32_dev) {
+        err = "w4a4_batched_moe_nvfp4_gemm: null out_f32_dev";
         return false;
     }
+    const bool has_work = (plan.total_pairs > 0u && plan.max_unique > 0u);
+    if (has_work) {
+        if (!plan.unique_slots || !plan.unique_off || !plan.unique_cnt || !plan.pair_tok || !plan.pair_w ||
+            !x_f32_dev || !scratch_dev) {
+            err = "w4a4_batched_moe_nvfp4_gemm: null buffer";
+            return false;
+        }
+        if ((reinterpret_cast<uintptr_t>(scratch_dev) & 15u) != 0u) {
+            err = "w4a4_batched_moe_nvfp4_gemm: scratch_dev must be 16-byte aligned";
+            return false;
+        }
+    }
+
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (zero_out && layout.hidden_size > 0u) {
+        const cudaError_t ze = cudaMemsetAsync(
+            out_f32_dev, 0, static_cast<size_t>(batch) * layout.hidden_size * sizeof(float), cs);
+        if (ze != cudaSuccess) {
+            err = std::string("w4a4_batched_moe_nvfp4_gemm memset: ") + cudaGetErrorString(ze);
+            return false;
+        }
+    }
+    if (!has_work) return true;
 
     auto* base = static_cast<uint8_t*>(scratch_dev);
     const uint64_t x_data_b = align256(static_cast<uint64_t>(batch) * (layout.hidden_size >> 1));

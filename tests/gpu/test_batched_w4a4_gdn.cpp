@@ -1,6 +1,7 @@
 #include "extensa/core/assert.hpp"
 #include "extensa/core/dispatch_counters.hpp"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
 #include "extensa/ops/fp8_pack.hpp"
 #include "extensa/ops/gemm_blackwell_batched.hpp"
 #include "extensa/ops/rht128.cuh"
@@ -382,7 +383,7 @@ void verify_dense_nvfp4_batched() {
 
         ops::Nvfp4Matrix wmat{d_w_data, d_w_gs, d_w_rs, kRows, kCols, false};
 
-        for (uint32_t batch : {1u, 16u, 24u, 32u, 48u}) {
+        for (uint32_t batch : {1u, 16u, 24u, 32u, 48u, 80u}) {
             std::vector<float> h_x(static_cast<size_t>(batch) * kCols);
             for (float& v : h_x) v = ndist(rng);
             std::vector<float> h_x_ref = h_x;
@@ -450,7 +451,7 @@ void verify_dense_mxfp4_batched() {
     BATCH_CHECK_CUDA(cudaMemcpy(d_w_sc, h_w_sc.data(), h_w_sc.size(), cudaMemcpyHostToDevice));
 
     std::string err;
-    for (uint32_t batch : {1u, 16u, 32u, 48u}) {
+    for (uint32_t batch : {1u, 16u, 32u, 48u, 80u}) {
         std::vector<float> h_x(static_cast<size_t>(batch) * kCols);
         for (float& v : h_x) v = ndist(rng);
         std::vector<float> h_y_ref;
@@ -562,8 +563,10 @@ void verify_exact_e2m1_indexing() {
         std::vector<float> h_got4x(h_ref4x.size());
         BATCH_CHECK_CUDA(cudaMemcpy(h_got4x.data(), d_y, h_got4x.size() * sizeof(float), cudaMemcpyDeviceToHost));
         const VecStats st4 = compare_vectors(h_ref4x, h_got4x);
-        std::printf("[batched_w4a4] exact-E2M1 NVFP4 M=%2u: cos=%.8f rel_l2=%.5f\n", batch, st4.cos_sim, st4.rel_l2);
-        BATCH_CHECK_COND(st4.cos_sim >= 0.999, "exact-E2M1 NVFP4 cos too low: %.8f", st4.cos_sim);
+        std::printf("[batched_w4a4] exact-E2M1 NVFP4 M=%2u: cos=%.8f max_abs=%.2e rel_l2=%.5f\n",
+                    batch, st4.cos_sim, st4.max_abs, st4.rel_l2);
+        BATCH_CHECK_COND(st4.max_abs <= 1e-3, "exact-E2M1 NVFP4 mismatch: %.2e", st4.max_abs);
+        BATCH_CHECK_COND(st4.cos_sim >= 0.99999, "exact-E2M1 NVFP4 cos too low: %.8f", st4.cos_sim);
 
         BATCH_CHECK_CUDA(cudaFree(d_x));
         BATCH_CHECK_CUDA(cudaFree(d_y));
@@ -775,6 +778,249 @@ void verify_moe_nvfp4_batched() {
     for (uint8_t* p : d_slot_ptrs) BATCH_CHECK_CUDA(cudaFree(p));
 }
 
+void verify_moe_nvfp4_sc6_and_guards() {
+    // Packed 6-bit scale (Sc6=true) grouped MoE parity vs legacy u8 (Sc6=false) and FP32 reference,
+    // plus num_unique_dev < max_unique (with poisoned trailing slots) and misaligned scratch_dev non-mutation guard.
+    constexpr uint32_t kHidden = 512u;
+    constexpr uint32_t kInter = 256u;
+    constexpr uint32_t kMaxUnique = 12u;
+    constexpr uint32_t kActiveUnique = 8u;
+    constexpr uint32_t kBatch = 24u;
+    constexpr uint32_t kTopK = 4u;
+
+    auto align256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
+    auto make_layout = [&](bool sc6) {
+        ops::Nvfp4ExpertLayout l{};
+        l.hidden_size = kHidden;
+        l.inter_size = kInter;
+        const uint64_t gu_d = static_cast<uint64_t>(kInter) * (kHidden >> 1);
+        const uint64_t dn_d = static_cast<uint64_t>(kHidden) * (kInter >> 1);
+        const uint64_t gu_su8 = static_cast<uint64_t>(kInter) * (kHidden >> 4);
+        const uint64_t dn_su8 = static_cast<uint64_t>(kHidden) * (kInter >> 4);
+        const uint64_t gu_s = sc6 ? ((gu_su8 * 3ull) >> 2) : gu_su8;
+        const uint64_t dn_s = sc6 ? ((dn_su8 * 3ull) >> 2) : dn_su8;
+        l.gate_data_off = 0ull;
+        l.gate_scale_off = align256(l.gate_data_off + gu_d);
+        l.up_data_off = align256(l.gate_scale_off + gu_s);
+        l.up_scale_off = align256(l.up_data_off + gu_d);
+        l.down_data_off = align256(l.up_scale_off + gu_s);
+        l.down_scale_off = align256(l.down_data_off + dn_d);
+        l.meta_off = align256(l.down_scale_off + dn_s);
+        l.slot_bytes = align256(l.meta_off + 256ull);
+        return l;
+    };
+
+    ops::Nvfp4ExpertLayout u8_lay = make_layout(false);
+    ops::Nvfp4ExpertLayout sc6_lay = make_layout(true);
+    const uint64_t gu_d = static_cast<uint64_t>(kInter) * (kHidden >> 1);
+    const uint64_t dn_d = static_cast<uint64_t>(kHidden) * (kInter >> 1);
+    const uint64_t gu_su8 = static_cast<uint64_t>(kInter) * (kHidden >> 4);
+    const uint64_t dn_su8 = static_cast<uint64_t>(kHidden) * (kInter >> 4);
+
+    std::mt19937 rng(707u);
+    std::normal_distribution<float> ndist(0.0f, 0.35f);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+
+    std::vector<uint8_t*> d_u8_slots(kActiveUnique, nullptr), d_sc6_slots(kActiveUnique, nullptr);
+    std::vector<std::vector<float>> h_wg_deq(kActiveUnique), h_wu_deq(kActiveUnique), h_wd_deq(kActiveUnique);
+
+    for (uint32_t e = 0u; e < kActiveUnique; ++e) {
+        std::vector<uint8_t> h_u8(u8_lay.slot_bytes, 0u);
+        std::vector<uint8_t> h_sc6(sc6_lay.slot_bytes, 0u);
+        // Mix subnormal-containing (lo=0x02) and normal-only (lo=0x22) experts with span <= 58 <= 63.
+        const uint8_t lo = (e % 3u == 0u) ? 0x02u : 0x22u;
+        const uint32_t span = 58u;
+        auto fill_rand = [&](uint64_t off, uint64_t n) {
+            for (uint64_t i = 0; i < n; ++i) h_u8[off + i] = static_cast<uint8_t>(byte_dist(rng));
+        };
+        auto fill_sc = [&](uint64_t off, uint64_t n) {
+            for (uint64_t i = 0; i < n; ++i) h_u8[off + i] = static_cast<uint8_t>(lo + (rng() % span));
+        };
+        fill_rand(u8_lay.gate_data_off, gu_d);
+        fill_rand(u8_lay.up_data_off, gu_d);
+        fill_rand(u8_lay.down_data_off, dn_d);
+        fill_sc(u8_lay.gate_scale_off, gu_su8);
+        fill_sc(u8_lay.up_scale_off, gu_su8);
+        fill_sc(u8_lay.down_scale_off, dn_su8);
+
+        ExpertMetaTestPod meta{1.0f, 0.015f, 1.0f, 0.013f, 1.0f, 0.017f};
+        std::memcpy(h_u8.data() + u8_lay.meta_off, &meta, sizeof(meta));
+
+        std::memcpy(h_sc6.data() + sc6_lay.gate_data_off, h_u8.data() + u8_lay.gate_data_off, gu_d);
+        std::memcpy(h_sc6.data() + sc6_lay.up_data_off, h_u8.data() + u8_lay.up_data_off, gu_d);
+        std::memcpy(h_sc6.data() + sc6_lay.down_data_off, h_u8.data() + u8_lay.down_data_off, dn_d);
+        std::memcpy(h_sc6.data() + sc6_lay.meta_off, &meta, sizeof(meta));
+        const bool ok_pack = ops::pack_expert_slot_sc6(
+            h_sc6.data(),
+            h_u8.data() + u8_lay.gate_scale_off, gu_su8, sc6_lay.gate_scale_off,
+            h_u8.data() + u8_lay.up_scale_off, gu_su8, sc6_lay.up_scale_off,
+            h_u8.data() + u8_lay.down_scale_off, dn_su8, sc6_lay.down_scale_off,
+            sc6_lay.meta_off);
+        BATCH_CHECK_COND(ok_pack, "pack_expert_slot_sc6 failed for synthetic expert %u", e);
+
+        dequant_nvfp4_expert_host(h_u8.data() + u8_lay.gate_data_off, h_u8.data() + u8_lay.gate_scale_off,
+                                  meta.gate_weight_scale2, kInter, kHidden, h_wg_deq[e]);
+        dequant_nvfp4_expert_host(h_u8.data() + u8_lay.up_data_off, h_u8.data() + u8_lay.up_scale_off,
+                                  meta.up_weight_scale2, kInter, kHidden, h_wu_deq[e]);
+        dequant_nvfp4_expert_host(h_u8.data() + u8_lay.down_data_off, h_u8.data() + u8_lay.down_scale_off,
+                                  meta.down_weight_scale2, kHidden, kInter, h_wd_deq[e]);
+
+        BATCH_CHECK_CUDA(cudaMalloc(&d_u8_slots[e], u8_lay.slot_bytes));
+        BATCH_CHECK_CUDA(cudaMalloc(&d_sc6_slots[e], sc6_lay.slot_bytes));
+        BATCH_CHECK_CUDA(cudaMemcpy(d_u8_slots[e], h_u8.data(), u8_lay.slot_bytes, cudaMemcpyHostToDevice));
+        BATCH_CHECK_CUDA(cudaMemcpy(d_sc6_slots[e], h_sc6.data(), sc6_lay.slot_bytes, cudaMemcpyHostToDevice));
+    }
+
+    std::vector<float> h_x(static_cast<size_t>(kBatch) * kHidden);
+    for (float& v : h_x) v = ndist(rng);
+
+    std::vector<std::vector<std::pair<uint32_t, float>>> per_exp(kActiveUnique);
+    std::uniform_int_distribution<uint32_t> edist(0u, kActiveUnique - 1u);
+    std::uniform_real_distribution<float> wdist(0.1f, 0.5f);
+    for (uint32_t t = 0u; t < kBatch; ++t) {
+        for (uint32_t k = 0u; k < kTopK; ++k) {
+            per_exp[edist(rng)].push_back({t, wdist(rng)});
+        }
+    }
+
+    // Build table of size kMaxUnique with poisoned entries at [kActiveUnique..kMaxUnique-1]
+    // to prove num_unique_dev < max_unique is strictly honored!
+    std::vector<const uint8_t*> h_u8_ptrs(kMaxUnique, nullptr), h_sc6_ptrs(kMaxUnique, nullptr);
+    std::vector<uint32_t> h_off(kMaxUnique, 0u), h_cnt(kMaxUnique, 0u), h_pair_tok;
+    std::vector<float> h_pair_w;
+    for (uint32_t e = 0u; e < kActiveUnique; ++e) {
+        h_u8_ptrs[e] = d_u8_slots[e];
+        h_sc6_ptrs[e] = d_sc6_slots[e];
+        h_off[e] = static_cast<uint32_t>(h_pair_tok.size());
+        h_cnt[e] = static_cast<uint32_t>(per_exp[e].size());
+        for (const auto& [tok, rw] : per_exp[e]) {
+            h_pair_tok.push_back(tok);
+            h_pair_w.push_back(rw);
+        }
+    }
+    for (uint32_t e = kActiveUnique; e < kMaxUnique; ++e) {
+        // Poisoned pointers + non-zero count: must NEVER be dereferenced when *num_unique_dev == kActiveUnique.
+        h_u8_ptrs[e] = reinterpret_cast<const uint8_t*>(0x1000ull);
+        h_sc6_ptrs[e] = reinterpret_cast<const uint8_t*>(0x1000ull);
+        h_off[e] = 0u;
+        h_cnt[e] = 17u;
+    }
+    const uint32_t total_pairs = static_cast<uint32_t>(h_pair_tok.size());
+
+    const uint8_t **d_u8_tbl = nullptr, **d_sc6_tbl = nullptr;
+    uint32_t *d_off = nullptr, *d_cnt = nullptr, *d_ptok = nullptr, *d_nu = nullptr;
+    float *d_pw = nullptr, *d_x = nullptr, *d_out_u8 = nullptr, *d_out_sc6 = nullptr;
+    uint8_t* d_scratch = nullptr;
+    const uint64_t scratch_b = ops::w4a4_batched_moe_nvfp4_scratch_bytes(kBatch, total_pairs, kHidden, kInter);
+    BATCH_CHECK_CUDA(cudaMalloc(&d_u8_tbl, kMaxUnique * sizeof(uint8_t*)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_sc6_tbl, kMaxUnique * sizeof(uint8_t*)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_off, kMaxUnique * sizeof(uint32_t)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_cnt, kMaxUnique * sizeof(uint32_t)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_ptok, total_pairs * sizeof(uint32_t)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_pw, total_pairs * sizeof(float)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_nu, sizeof(uint32_t)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_out_u8, h_x.size() * sizeof(float)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_out_sc6, h_x.size() * sizeof(float)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_scratch, scratch_b + 16u));
+
+    BATCH_CHECK_CUDA(cudaMemcpy(d_u8_tbl, h_u8_ptrs.data(), kMaxUnique * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_sc6_tbl, h_sc6_ptrs.data(), kMaxUnique * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_off, h_off.data(), kMaxUnique * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_cnt, h_cnt.data(), kMaxUnique * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_ptok, h_pair_tok.data(), total_pairs * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_pw, h_pair_w.data(), total_pairs * sizeof(float), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_nu, &kActiveUnique, sizeof(uint32_t), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    ops::MoeRoutePlanView plan_u8{d_u8_tbl, d_off, d_cnt, d_ptok, d_pw, nullptr, d_nu, kMaxUnique, total_pairs};
+    ops::MoeRoutePlanView plan_sc6{d_sc6_tbl, d_off, d_cnt, d_ptok, d_pw, nullptr, d_nu, kMaxUnique, total_pairs};
+
+    // Guardrail check: misaligned scratch_dev must fail BEFORE zeroing out_f32_dev.
+    {
+        std::vector<float> sentinel(h_x.size(), 42.25f);
+        BATCH_CHECK_CUDA(cudaMemcpy(d_out_sc6, sentinel.data(), sentinel.size() * sizeof(float), cudaMemcpyHostToDevice));
+        std::string err;
+        BATCH_CHECK_COND(!ops::w4a4_batched_moe_nvfp4_gemm(plan_sc6, sc6_lay, d_x, d_out_sc6, kBatch,
+                                                           d_scratch + 8u, nullptr, err, true),
+                         "misaligned scratch_dev must be rejected");
+        BATCH_CHECK_COND(!err.empty(), "misaligned scratch_dev must populate err");
+        std::vector<float> check_out(h_x.size());
+        BATCH_CHECK_CUDA(cudaMemcpy(check_out.data(), d_out_sc6, check_out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        BATCH_CHECK_COND(check_out[0] == 42.25f && check_out.back() == 42.25f,
+                         "failed MoE call must not zero/mutate out_f32_dev (got %g / %g)",
+                         check_out[0], check_out.back());
+    }
+
+    std::string err;
+    for (int sc = 0; sc < 2; ++sc) {
+        u8_lay.gate_softcap = (sc == 1) ? 10.0f : 0.0f;
+        u8_lay.up_softcap = (sc == 1) ? 14.0f : 0.0f;
+        sc6_lay.gate_softcap = u8_lay.gate_softcap;
+        sc6_lay.up_softcap = u8_lay.up_softcap;
+
+        BATCH_CHECK_OK(ops::w4a4_batched_moe_nvfp4_gemm(plan_u8, u8_lay, d_x, d_out_u8, kBatch, d_scratch, nullptr, err, true));
+        BATCH_CHECK_OK(ops::w4a4_batched_moe_nvfp4_gemm(plan_sc6, sc6_lay, d_x, d_out_sc6, kBatch, d_scratch, nullptr, err, true));
+        BATCH_CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<float> h_out_u8(h_x.size()), h_out_sc6(h_x.size());
+        BATCH_CHECK_CUDA(cudaMemcpy(h_out_u8.data(), d_out_u8, h_out_u8.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        BATCH_CHECK_CUDA(cudaMemcpy(h_out_sc6.data(), d_out_sc6, h_out_sc6.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        const VecStats sc6_vs_u8 = compare_vectors(h_out_u8, h_out_sc6);
+
+        // Also compare against exact FP32 dequantized reference.
+        std::vector<float> h_ref(h_x.size(), 0.0f);
+        for (uint32_t e = 0u; e < kActiveUnique; ++e) {
+            for (const auto& [tok, rw] : per_exp[e]) {
+                const float* xp = h_x.data() + static_cast<size_t>(tok) * kHidden;
+                std::vector<float> inter(kInter, 0.0f);
+                for (uint32_t m = 0u; m < kInter; ++m) {
+                    double ga = 0.0, ua = 0.0;
+                    const float* gp = h_wg_deq[e].data() + static_cast<size_t>(m) * kHidden;
+                    const float* up = h_wu_deq[e].data() + static_cast<size_t>(m) * kHidden;
+                    for (uint32_t c = 0u; c < kHidden; ++c) {
+                        ga += static_cast<double>(xp[c]) * static_cast<double>(gp[c]);
+                        ua += static_cast<double>(xp[c]) * static_cast<double>(up[c]);
+                    }
+                    inter[m] = swiglu_softcap_host(static_cast<float>(ga), static_cast<float>(ua),
+                                                   sc6_lay.gate_softcap, sc6_lay.up_softcap);
+                }
+                for (uint32_t h = 0u; h < kHidden; ++h) {
+                    double da = 0.0;
+                    const float* dp = h_wd_deq[e].data() + static_cast<size_t>(h) * kInter;
+                    for (uint32_t m = 0u; m < kInter; ++m) da += static_cast<double>(inter[m]) * static_cast<double>(dp[m]);
+                    h_ref[static_cast<size_t>(tok) * kHidden + h] += static_cast<float>(da) * rw;
+                }
+            }
+        }
+        const VecStats sc6_vs_ref = compare_vectors(h_ref, h_out_sc6);
+        std::printf("[batched_w4a4] MoE SC6 (nu=%u<%u) softcap=%d: sc6_vs_u8(cos=%.8f max_abs=%.2e) "
+                    "sc6_vs_ref(cos=%.6f rel_l2=%.5f)\n",
+                    kActiveUnique, kMaxUnique, sc, sc6_vs_u8.cos_sim, sc6_vs_u8.max_abs,
+                    sc6_vs_ref.cos_sim, sc6_vs_ref.rel_l2);
+        BATCH_CHECK_COND(sc6_vs_u8.max_abs <= 1e-4, "SC6 vs u8 MoE mismatch: %.2e", sc6_vs_u8.max_abs);
+        BATCH_CHECK_COND(sc6_vs_u8.cos_sim >= 0.999999, "SC6 vs u8 MoE cos too low: %.8f", sc6_vs_u8.cos_sim);
+        BATCH_CHECK_COND(sc6_vs_ref.cos_sim >= 0.985, "SC6 vs FP32 ref cos too low: %.6f", sc6_vs_ref.cos_sim);
+    }
+
+    for (uint32_t e = 0u; e < kActiveUnique; ++e) {
+        BATCH_CHECK_CUDA(cudaFree(d_u8_slots[e]));
+        BATCH_CHECK_CUDA(cudaFree(d_sc6_slots[e]));
+    }
+    BATCH_CHECK_CUDA(cudaFree(d_u8_tbl));
+    BATCH_CHECK_CUDA(cudaFree(d_sc6_tbl));
+    BATCH_CHECK_CUDA(cudaFree(d_off));
+    BATCH_CHECK_CUDA(cudaFree(d_cnt));
+    BATCH_CHECK_CUDA(cudaFree(d_ptok));
+    BATCH_CHECK_CUDA(cudaFree(d_pw));
+    BATCH_CHECK_CUDA(cudaFree(d_nu));
+    BATCH_CHECK_CUDA(cudaFree(d_x));
+    BATCH_CHECK_CUDA(cudaFree(d_out_u8));
+    BATCH_CHECK_CUDA(cudaFree(d_out_sc6));
+    BATCH_CHECK_CUDA(cudaFree(d_scratch));
+}
+
 void verify_ragged_gdn_fp16_parity(uint32_t num_slots, bool inplace_z) {
     constexpr uint32_t kHk = 16u;
     constexpr uint32_t kHv = 32u;
@@ -789,8 +1035,8 @@ void verify_ragged_gdn_fp16_parity(uint32_t num_slots, bool inplace_z) {
     std::normal_distribution<float> ndist(0.0f, 0.25f);
     std::uniform_real_distribution<float> gdist(-2.0f, 0.2f);
 
-    // Ragged token counts: mix of decode (1), ragged prefill chunks (3, 5, 13), and idle slot (0).
-    const uint32_t pattern[] = {1u, 1u, 5u, 1u, 13u, 0u, 3u, 2u};
+    // Ragged token counts: mix of decode (1), ragged prefill chunks (3, 5, 13, 64), and idle slot (0).
+    const uint32_t pattern[] = {1u, 1u, 5u, 1u, 13u, 0u, 64u, 2u};
     std::vector<uint32_t> h_off(num_slots), h_cnt(num_slots);
     uint32_t total_tokens = 0u;
     for (uint32_t s = 0u; s < num_slots; ++s) {
@@ -1212,6 +1458,175 @@ void verify_leapquant_fp8_roundtrip_and_multistep() {
     BATCH_CHECK_CUDA(cudaFree(d_out_fp8));
 }
 
+void verify_ragged_gdn_fp8_inplace_and_guards() {
+    constexpr uint32_t kSlots = 8u;
+    constexpr uint32_t kHk = 16u;
+    constexpr uint32_t kHv = 32u;
+    constexpr uint32_t kHeadDim = 128u;
+    constexpr uint32_t kKeyDim = kHk * kHeadDim;
+    constexpr uint32_t kValDim = kHv * kHeadDim;
+    constexpr uint32_t kQkvStride = 2u * kKeyDim + kValDim;
+    constexpr float kEps = 1e-6f;
+    constexpr size_t kStateElems = static_cast<size_t>(kHv) * kHeadDim * kHeadDim;
+
+    std::mt19937 rng(808u);
+    std::normal_distribution<float> ndist(0.0f, 0.25f);
+    std::uniform_real_distribution<float> gdist(-0.35f, -0.02f);
+    std::uniform_real_distribution<float> bdist(0.05f, 0.4f);
+
+    const uint32_t h_cnt_arr[kSlots] = {1u, 4u, 0u, 1u, 7u, 2u, 1u, 3u};
+    std::vector<uint32_t> h_off(kSlots), h_cnt(kSlots);
+    uint32_t total_tokens = 0u;
+    for (uint32_t s = 0u; s < kSlots; ++s) {
+        h_off[s] = total_tokens;
+        h_cnt[s] = h_cnt_arr[s];
+        total_tokens += h_cnt[s];
+    }
+
+    std::vector<uint8_t*> d_fp8_a(kSlots, nullptr), d_fp8_b(kSlots, nullptr);
+    std::vector<float*> d_sc_a(kSlots, nullptr), d_sc_b(kSlots, nullptr);
+    std::vector<void*> h_pa(kSlots), h_pb(kSlots);
+    uint16_t* d_tmp_f16 = nullptr;
+    BATCH_CHECK_CUDA(cudaMalloc(&d_tmp_f16, kStateElems * sizeof(uint16_t)));
+
+    std::string err;
+    for (uint32_t s = 0u; s < kSlots; ++s) {
+        std::vector<uint16_t> init_f16(kStateElems);
+        for (uint16_t& h : init_f16) h = f32_to_f16_host(ndist(rng));
+        BATCH_CHECK_CUDA(cudaMemcpy(d_tmp_f16, init_f16.data(), kStateElems * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+        BATCH_CHECK_CUDA(cudaMalloc(&d_fp8_a[s], gdn::gdn_fp8_layer_data_bytes(kHv)));
+        BATCH_CHECK_CUDA(cudaMalloc(&d_fp8_b[s], gdn::gdn_fp8_layer_data_bytes(kHv)));
+        BATCH_CHECK_CUDA(cudaMalloc(&d_sc_a[s], gdn::gdn_fp8_layer_scale_bytes(kHv)));
+        BATCH_CHECK_CUDA(cudaMalloc(&d_sc_b[s], gdn::gdn_fp8_layer_scale_bytes(kHv)));
+        BATCH_CHECK_OK(gdn::gdn_state_f16_to_fp8(d_tmp_f16, d_fp8_a[s], d_sc_a[s], kHv, nullptr, err));
+        BATCH_CHECK_CUDA(cudaMemcpy(d_fp8_b[s], d_fp8_a[s], gdn::gdn_fp8_layer_data_bytes(kHv), cudaMemcpyDeviceToDevice));
+        BATCH_CHECK_CUDA(cudaMemcpy(d_sc_b[s], d_sc_a[s], gdn::gdn_fp8_layer_scale_bytes(kHv), cudaMemcpyDeviceToDevice));
+        h_pa[s] = d_fp8_a[s];
+        h_pb[s] = d_fp8_b[s];
+    }
+
+    // 1. Verify in-place out == z in LeapQuant FP8 mode is bit-exact with out != z.
+    std::vector<float> h_qkv(static_cast<size_t>(total_tokens) * kQkvStride);
+    std::vector<float> h_gate(static_cast<size_t>(total_tokens) * kHv);
+    std::vector<float> h_beta(static_cast<size_t>(total_tokens) * kHv);
+    std::vector<float> h_z(static_cast<size_t>(total_tokens) * kValDim);
+    std::vector<float> h_gamma(kHeadDim);
+    for (float& v : h_qkv) v = ndist(rng) * 0.1f;
+    for (float& v : h_gate) v = gdist(rng);
+    for (float& v : h_beta) v = bdist(rng);
+    for (float& v : h_z) v = ndist(rng);
+    for (float& v : h_gamma) v = 0.85f + 0.15f * ndist(rng);
+
+    void **d_pa = nullptr, **d_pb = nullptr;
+    float **d_sca = nullptr, **d_scb = nullptr;
+    uint32_t *d_off = nullptr, *d_cnt = nullptr;
+    float *d_qkv = nullptr, *d_gate = nullptr, *d_beta = nullptr, *d_z_a = nullptr, *d_z_b = nullptr;
+    float *d_out_a = nullptr, *d_gamma = nullptr;
+    BATCH_CHECK_CUDA(cudaMalloc(&d_pa, kSlots * sizeof(void*)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_pb, kSlots * sizeof(void*)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_sca, kSlots * sizeof(float*)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_scb, kSlots * sizeof(float*)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_off, kSlots * sizeof(uint32_t)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_cnt, kSlots * sizeof(uint32_t)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_qkv, (h_qkv.size() + 4u) * sizeof(float)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_gate, h_gate.size() * sizeof(float)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_beta, h_beta.size() * sizeof(float)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_z_a, h_z.size() * sizeof(float)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_z_b, h_z.size() * sizeof(float)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_out_a, h_z.size() * sizeof(float)));
+    BATCH_CHECK_CUDA(cudaMalloc(&d_gamma, kHeadDim * sizeof(float)));
+
+    BATCH_CHECK_CUDA(cudaMemcpy(d_pa, h_pa.data(), kSlots * sizeof(void*), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_pb, h_pb.data(), kSlots * sizeof(void*), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_sca, d_sc_a.data(), kSlots * sizeof(float*), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_scb, d_sc_b.data(), kSlots * sizeof(float*), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_off, h_off.data(), kSlots * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_cnt, h_cnt.data(), kSlots * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_beta, h_beta.data(), h_beta.size() * sizeof(float), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_z_a, h_z.data(), h_z.size() * sizeof(float), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_z_b, h_z.data(), h_z.size() * sizeof(float), cudaMemcpyHostToDevice));
+    BATCH_CHECK_CUDA(cudaMemcpy(d_gamma, h_gamma.data(), kHeadDim * sizeof(float), cudaMemcpyHostToDevice));
+
+    gdn::RaggedGdnSlotTable tab_a{d_pa, d_sca, nullptr, d_off, d_cnt, kSlots, true};
+    gdn::RaggedGdnSlotTable tab_b{d_pb, d_scb, nullptr, d_off, d_cnt, kSlots, true};
+
+    // Host validation guardrails: bad key_dim and misaligned qkv_dev must fail cleanly.
+    {
+        std::string gerr;
+        BATCH_CHECK_COND(!gdn::gdn_recurrent_ragged(tab_a, d_qkv, d_gate, d_beta, d_out_a, total_tokens,
+                                                    kQkvStride, kKeyDim - 128u, kHk, kHv, nullptr, gerr),
+                         "mismatched key_dim != h_k * 128 must fail");
+        BATCH_CHECK_COND(!gerr.empty(), "mismatched key_dim must set err");
+        gerr.clear();
+        BATCH_CHECK_COND(!gdn::gdn_recurrent_ragged(tab_a, d_qkv + 1u, d_gate, d_beta, d_out_a, total_tokens,
+                                                    kQkvStride, kKeyDim, kHk, kHv, nullptr, gerr),
+                         "misaligned qkv_dev must fail");
+        BATCH_CHECK_COND(!gerr.empty(), "misaligned qkv_dev must set err");
+    }
+
+    BATCH_CHECK_OK(gdn::gdn_recurrent_ragged(tab_a, d_qkv, d_gate, d_beta, d_out_a, total_tokens,
+                                             kQkvStride, kKeyDim, kHk, kHv, nullptr, err, d_z_a, d_gamma, kEps));
+    // In-place out == z (d_z_b).
+    BATCH_CHECK_OK(gdn::gdn_recurrent_ragged(tab_b, d_qkv, d_gate, d_beta, d_z_b, total_tokens,
+                                             kQkvStride, kKeyDim, kHk, kHv, nullptr, err, d_z_b, d_gamma, kEps));
+    BATCH_CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<float> h_out_a(h_z.size()), h_out_b(h_z.size());
+    BATCH_CHECK_CUDA(cudaMemcpy(h_out_a.data(), d_out_a, h_out_a.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    BATCH_CHECK_CUDA(cudaMemcpy(h_out_b.data(), d_z_b, h_out_b.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const VecStats inp_st = compare_vectors(h_out_a, h_out_b);
+    std::printf("[ragged_gdn] LeapQuant FP8 inplace_z=1 vs out-of-place: max_abs=%.2e cos=%.8f\n",
+                inp_st.max_abs, inp_st.cos_sim);
+    BATCH_CHECK_COND(inp_st.max_abs == 0.0, "FP8 inplace out==z diff: %.2e", inp_st.max_abs);
+
+    // 2. Non-finite FP8 row amax guard: an Inf element in one lane must NOT turn row scale into Inf
+    //    or NaN-poison the other 127 finite elements in that row.
+    {
+        std::vector<uint16_t> inf_state(kStateElems, f32_to_f16_host(1.5f));
+        inf_state[0] = 0x7C00u;  // +Inf in IEEE-754 binary16
+        BATCH_CHECK_CUDA(cudaMemcpy(d_tmp_f16, inf_state.data(), kStateElems * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        BATCH_CHECK_OK(gdn::gdn_state_f16_to_fp8(d_tmp_f16, d_fp8_a[0], d_sc_a[0], kHv, nullptr, err));
+        BATCH_CHECK_CUDA(cudaDeviceSynchronize());
+        float row0_sc = 0.0f;
+        std::vector<uint8_t> row0_fp8(kHeadDim);
+        BATCH_CHECK_CUDA(cudaMemcpy(&row0_sc, d_sc_a[0], sizeof(float), cudaMemcpyDeviceToHost));
+        BATCH_CHECK_CUDA(cudaMemcpy(row0_fp8.data(), d_fp8_a[0], kHeadDim, cudaMemcpyDeviceToHost));
+        BATCH_CHECK_COND(std::isfinite(row0_sc) && row0_sc > 0.0f,
+                         "non-finite element poisoned FP8 row scale: %g", row0_sc);
+        for (uint32_t dk = 1u; dk < kHeadDim; ++dk) {
+            const float val = fp8_e4m3_to_f32_host(row0_fp8[dk]) * row0_sc;
+            BATCH_CHECK_COND(std::isfinite(val) && std::fabs(val - 1.5f) < 0.15f,
+                             "finite sibling lane %u corrupted by Inf lane: got=%g", dk, val);
+        }
+        std::printf("[ragged_gdn] FP8 non-finite amax guard: row0_sc=%.6f (finite, 127 sibling lanes intact)\n",
+                    row0_sc);
+    }
+
+    for (uint32_t s = 0u; s < kSlots; ++s) {
+        BATCH_CHECK_CUDA(cudaFree(d_fp8_a[s]));
+        BATCH_CHECK_CUDA(cudaFree(d_fp8_b[s]));
+        BATCH_CHECK_CUDA(cudaFree(d_sc_a[s]));
+        BATCH_CHECK_CUDA(cudaFree(d_sc_b[s]));
+    }
+    BATCH_CHECK_CUDA(cudaFree(d_tmp_f16));
+    BATCH_CHECK_CUDA(cudaFree(d_pa));
+    BATCH_CHECK_CUDA(cudaFree(d_pb));
+    BATCH_CHECK_CUDA(cudaFree(d_sca));
+    BATCH_CHECK_CUDA(cudaFree(d_scb));
+    BATCH_CHECK_CUDA(cudaFree(d_off));
+    BATCH_CHECK_CUDA(cudaFree(d_cnt));
+    BATCH_CHECK_CUDA(cudaFree(d_qkv));
+    BATCH_CHECK_CUDA(cudaFree(d_gate));
+    BATCH_CHECK_CUDA(cudaFree(d_beta));
+    BATCH_CHECK_CUDA(cudaFree(d_z_a));
+    BATCH_CHECK_CUDA(cudaFree(d_z_b));
+    BATCH_CHECK_CUDA(cudaFree(d_out_a));
+    BATCH_CHECK_CUDA(cudaFree(d_gamma));
+}
+
 void run_microbenchmarks() {
     cudaEvent_t ev0{}, ev1{};
     BATCH_CHECK_CUDA(cudaEventCreate(&ev0));
@@ -1517,6 +1932,7 @@ void test_batched_w4a4_gdn() {
     verify_ragged_gdn_fp16_parity(32u, false);
     verify_ragged_gdn_fp16_parity(16u, true);
     verify_leapquant_fp8_roundtrip_and_multistep();
+    verify_ragged_gdn_fp8_inplace_and_guards();
 
     // Blackwell sm_120a W4A4 batched GEMM tests.
     const bool sup_4x = w4a4_batched_gemm_supported(W4A4ScaleMode::Nvfp4_4X);
@@ -1527,6 +1943,7 @@ void test_batched_w4a4_gdn() {
     if (sup_4x) {
         verify_dense_nvfp4_batched();
         verify_moe_nvfp4_batched();
+        verify_moe_nvfp4_sc6_and_guards();
     } else {
         std::string err;
         Nvfp4Matrix dummy{nullptr, nullptr, nullptr, 128u, 128u, false};

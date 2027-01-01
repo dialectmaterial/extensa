@@ -3901,15 +3901,18 @@ gdn_recurrent_ragged_kernel(void* const* __restrict__ state_ptrs,
     }
 
     if constexpr (IsFp8) {
+        auto safe_abs = [](float x) -> float { return isfinite(x) ? fabsf(x) : 0.0f; };
 #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
-            float amax = fmaxf(fmaxf(fmaxf(fabsf(s0[r].x), fabsf(s0[r].y)), fmaxf(fabsf(s0[r].z), fabsf(s0[r].w))),
-                               fmaxf(fmaxf(fabsf(s1[r].x), fabsf(s1[r].y)), fmaxf(fabsf(s1[r].z), fabsf(s1[r].w))));
+            float amax = fmaxf(
+                fmaxf(fmaxf(safe_abs(s0[r].x), safe_abs(s0[r].y)), fmaxf(safe_abs(s0[r].z), safe_abs(s0[r].w))),
+                fmaxf(fmaxf(safe_abs(s1[r].x), safe_abs(s1[r].y)), fmaxf(safe_abs(s1[r].z), safe_abs(s1[r].w))));
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            const float new_sc = fmaxf(amax / 448.0f, 1e-12f);
+            const float safe_amax = isfinite(amax) ? amax : 0.0f;
+            const float new_sc = fmaxf(safe_amax / 448.0f, 1e-12f);
             const float inv_sc = 1.0f / new_sc;
             const uint32_t p0 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s0[r].x * inv_sc, s0[r].y * inv_sc));
             const uint32_t p1 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s0[r].z * inv_sc, s0[r].w * inv_sc));
@@ -3947,14 +3950,16 @@ gdn_state_f16_to_fp8_kernel(const uint16_t* __restrict__ src_f16,
     const float4 s0 = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
     const float4 s1 = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
 
-    float amax = fmaxf(fmaxf(fmaxf(fabsf(s0.x), fabsf(s0.y)), fmaxf(fabsf(s0.z), fabsf(s0.w))),
-                       fmaxf(fmaxf(fabsf(s1.x), fabsf(s1.y)), fmaxf(fabsf(s1.z), fabsf(s1.w))));
+    auto safe_abs = [](float x) -> float { return isfinite(x) ? fabsf(x) : 0.0f; };
+    float amax = fmaxf(fmaxf(fmaxf(safe_abs(s0.x), safe_abs(s0.y)), fmaxf(safe_abs(s0.z), safe_abs(s0.w))),
+                       fmaxf(fmaxf(safe_abs(s1.x), safe_abs(s1.y)), fmaxf(safe_abs(s1.z), safe_abs(s1.w))));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
 
-    const float scale = fmaxf(amax / 448.0f, 1e-12f);
+    const float safe_amax = isfinite(amax) ? amax : 0.0f;
+    const float scale = fmaxf(safe_amax / 448.0f, 1e-12f);
     const float inv_scale = 1.0f / scale;
     const uint32_t p0 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s0.x * inv_scale, s0.y * inv_scale));
     const uint32_t p1 = static_cast<uint32_t>(f32x2_to_fp8x2_u16(s0.z * inv_scale, s0.w * inv_scale));
@@ -4053,13 +4058,17 @@ bool gdn_recurrent_ragged(const RaggedGdnSlotTable& slots,
                           const float* gamma_dev,
                           float eps) {
     if (slots.num_slots == 0u || total_tokens == 0u || h_v == 0u) return true;
-    if (h_k == 0u || (h_v % h_k) != 0u || (qkv_stride & 3u) != 0u || (key_dim & 3u) != 0u) {
-        err = "gdn_recurrent_ragged: invalid h_k/h_v or qkv alignment";
+    if (h_k == 0u || (h_v % h_k) != 0u || key_dim != h_k * 128u || (qkv_stride & 3u) != 0u) {
+        err = "gdn_recurrent_ragged: requires h_k > 0, h_v % h_k == 0, key_dim == h_k * 128, qkv_stride % 4 == 0";
         return false;
     }
     if (!slots.state_ptrs || !slots.slot_token_off || !slots.slot_token_cnt ||
         !qkv_dev || !gate_dev || !beta_dev) {
         err = "gdn_recurrent_ragged: null pointer argument";
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(qkv_dev) & 15u) != 0u) {
+        err = "gdn_recurrent_ragged: qkv_dev must be 16-byte aligned";
         return false;
     }
     if (slots.state_is_fp8 && !slots.state_scale_ptrs) {
