@@ -199,10 +199,12 @@ public:
     TestServer(const extensa::tokenizer::TiktokenTokenizer& tok, extensa::server::ServerConfig cfg,
                extensa::server::ServerHooks hooks)
         : cfg_(std::move(cfg)), hooks_(std::move(hooks)) {
-        hooks_.ensure_awake = [](std::string& err) -> extensa::server::ServeEngine* {
-            err = "no engine in this test";
-            return nullptr;
-        };
+        if (!hooks_.ensure_awake) {
+            hooks_.ensure_awake = [](std::string& err) -> extensa::server::ServeEngine* {
+                err = "no engine in this test";
+                return nullptr;
+            };
+        }
         hooks_.is_awake = [] { return true; };
         hooks_.on_listening = [this](uint16_t p) {
             {
@@ -224,8 +226,8 @@ public:
     }
 
     std::string post(const std::string& body, const std::string& extra_headers = {},
-                     const std::string& method = "POST") const {
-        const std::string req = method + " /internal/lora/swap HTTP/1.1\r\nHost: localhost\r\n" + extra_headers +
+                     const std::string& method = "POST", const std::string& path = "/internal/lora/swap") const {
+        const std::string req = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" + extra_headers +
                                 "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
                                 "\r\nConnection: close\r\n\r\n" + body;
         return extensa::tests::send_loopback_http(port_, req);
@@ -319,6 +321,43 @@ void test_swap_http(const fs::path& root, const extensa::tokenizer::TiktokenToke
         EXTENSA_ASSERT(status_of(srv.post(R"({"adapter_dir":""})")) == 401);
         EXTENSA_ASSERT(status_of(srv.post(R"({"adapter_dir":""})", "Authorization: Bearer wrong\r\n")) == 401);
         EXTENSA_ASSERT(status_of(srv.post(R"({"adapter_dir":""})", "Authorization: Bearer swap-secret\r\n")) == 200);
+    }
+
+    // A mid-rewrite failure returns 500 and blocks inference with 503 until a clean swap recovers.
+    {
+        ServeEngine fake_eng{};
+        fake_eng.ctx = &fake_eng;
+        fake_eng.max_ctx_fn = [](const void*) -> uint32_t { return 2048u; };
+        fake_eng.current_pos_fn = [](const void*) -> int32_t { return 0; };
+        fake_eng.active_expert_slots_fn = [](const void*) -> uint32_t { return 0u; };
+        fake_eng.has_drafter_fn = [](const void*) -> bool { return false; };
+        fake_eng.get_stats_fn = [](const void*) -> ServeEngineStats { return {}; };
+        fake_eng.is_cuda_healthy_fn = [](const void*) -> bool { return true; };
+        fake_eng.reset_fn = [](void*, std::string&) -> bool { return true; };
+        ServerHooks mid_hooks;
+        mid_hooks.ensure_awake = [&](std::string&) -> ServeEngine* { return &fake_eng; };
+        mid_hooks.peek_engine = [&]() -> ServeEngine* { return &fake_eng; };
+        mid_hooks.hotswap_lora = [](const LoraSwapRequest& req, LoraSwapResult& out, std::string& err) -> bool {
+            if (req.adapter_dir == "/boom") {
+                err = "LoRA hot-swap failed mid-rewrite (weights are mixed; swap again or restart): injected";
+                return false;
+            }
+            out = {};
+            out.active_adapter_dir = req.adapter_dir;
+            return true;
+        };
+        TestServer srv(tok, ServerConfig{}, mid_hooks);
+        auto resp = srv.post(R"({"adapter_dir":"/boom"})");
+        EXTENSA_ASSERT_MSG(status_of(resp) == 500, resp.c_str());
+        // Chat inference must fail closed with 503 while weights are mixed.
+        resp = srv.post(R"({"messages":[{"role":"user","content":"hi"}]})", {}, "POST", "/v1/chat/completions");
+        EXTENSA_ASSERT_MSG(status_of(resp) == 503, resp.c_str());
+        EXTENSA_ASSERT(http_body_of(resp).find("mixed") != std::string::npos);
+        // Clean revert swap clears the mixed-weights lock so chat requests reach normal validation (400 on bad JSON).
+        resp = srv.post(R"({"adapter_dir":""})");
+        EXTENSA_ASSERT_MSG(status_of(resp) == 200, resp.c_str());
+        resp = srv.post("{bad", {}, "POST", "/v1/chat/completions");
+        EXTENSA_ASSERT_MSG(status_of(resp) == 400, resp.c_str());
     }
 
     // Without --lora-hotswap the endpoint reports that the feature is off.

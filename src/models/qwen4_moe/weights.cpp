@@ -1603,20 +1603,21 @@ bool Qwen4Weights::hotswap_lora(const LoraSwapRequest& req,
 
         // 2-slot double-buffered pipeline: copy_stream streams base BF16 (via GDDR7 D2D when cached, or
         // PCIe Gen5 H2D from the 2 MiB THP pinned shadow) overlapped with compute_stream LoRA merge + pack!
+        auto fail_mid = [&]() -> bool {
+            std::string sync_err;
+            (void) cuda_stream_sync(shadow.copy_stream, sync_err);
+            (void) cuda_stream_sync(shadow.compute_stream, sync_err);
+            shadow.active_lora_targets = touched;
+            lora_loaded = true;
+            err = "LoRA hot-swap failed mid-rewrite (weights are mixed; swap again or restart): " + err;
+            return false;
+        };
         bool slot_busy[2]{false, false};
         size_t idx = 0u;
         for (const auto& name : touched) {
             const auto& t = shadow.targets.at(name);
             const uint32_t slot = static_cast<uint32_t>(idx & 1u);
             const kit::LoraPair* p = adapter.is_loaded() ? adapter.find(name) : nullptr;
-            auto fail_mid = [&]() -> bool {
-                (void) cuda_stream_sync(shadow.copy_stream, err);
-                (void) cuda_stream_sync(shadow.compute_stream, err);
-                shadow.active_lora_targets = touched;
-                lora_loaded = true;
-                err = "LoRA hot-swap failed mid-rewrite (weights are mixed; swap again or restart): " + err;
-                return false;
-            };
 
             uint8_t* d_cached = nullptr;
             if (auto it = shadow.base_vram_ptrs.find(name); it != shadow.base_vram_ptrs.end()) {
@@ -1700,7 +1701,7 @@ bool Qwen4Weights::hotswap_lora(const LoraSwapRequest& req,
             }
             ++idx;
         }
-        if (!cuda_stream_sync(shadow.compute_stream, err)) return false;
+        if (!cuda_stream_sync(shadow.compute_stream, err)) return fail_mid();
         if (pending_slab) {
             shadow.base_vram_slabs.push_back(std::move(pending_slab));
             for (const auto& kv : pending_vram) {

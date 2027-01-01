@@ -1294,12 +1294,13 @@ void test_lora_hotswap_live(const std::string& model_dir, const std::string& lor
     std::printf("[PASS] live LoRA hot-swap (%s, scale hot=%.2f cold=%.2f): swapped_tensors=%u "
                 "first=%.2f ms warm_apply=%.2f ms warm_revert=%.2f ms | "
                 "device weight diff=%llu/%zu B (%.1f MiB bit-exact!) | "
-                "hot vs cold logits max |d|=%.3e (rerun noise %.3e) | adapter changed %llu base logits\n",
+                "hot vs cold logits max |d|=%.3e (rerun noise %.3e, %llu diff) | adapter changed %llu base logits\n",
                 std::filesystem::path(lora_dir).filename().string().c_str(), hot_scale, cold_scale, swapped,
                 first_ms, best_apply_ms, best_revert_ms,
                 static_cast<unsigned long long>(weight_byte_diffs), hot_weight_bytes.size(),
                 static_cast<double>(hot_weight_bytes.size()) / (1024.0 * 1024.0),
-                max_abs, rerun_max, static_cast<unsigned long long>(base_diff));
+                max_abs, rerun_max, static_cast<unsigned long long>(rerun_diff),
+                static_cast<unsigned long long>(base_diff));
     EXTENSA_ASSERT(base_diff > 0u);  // the adapter really took effect
     EXTENSA_ASSERT(hot_scale == cold_scale);
     EXTENSA_ASSERT(weight_byte_diffs == 0u);

@@ -824,7 +824,7 @@ struct Qwen4Engine::BatchRuntimeState {
         constexpr uint32_t M = kBatchMaxWaveTokens;
         const uint64_t scratch_b = align_up(
             std::max(ops::gemv_q6_lmhead_topk_scratch_bytes(lm_cols, 8u, kBatchTopK),
-                     ops::gemv_q6_lmhead_topk_b32_scratch_bytes(M, kBatchTopK)),
+                     ops::gemv_q6_lmhead_topk_b32_scratch_bytes(M, kBatchTopK, lm_cols)),
             256);
         const uint64_t ids_b = align_up(static_cast<uint64_t>(M) * kBatchTopK * sizeof(int32_t), 256);
         const uint64_t vals_b = align_up(static_cast<uint64_t>(M) * kBatchTopK * sizeof(float), 256);
@@ -1700,6 +1700,33 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
     // then one final wave holding every slot's last token with the exact requested outputs.
     if (batch.total_tokens() > kBatchMaxWaveTokens) {
         std::vector<uint32_t> cursors(num_slots, 0u);
+        // Fast path: when slot 0 has a bulk prefill chunk (>= 96 tokens) and bulk GPU prefill is safe
+        // (no borrowed hybrid tail slots, no custom rope_delta), run slot 0's prefix chunk directly through
+        // forward_batch (~25-28K tok/s) instead of 32-token waves (~250 ms/chunk), so arriving short turns
+        // preempt a 32K prefill at the next 512-token boundary in < 0.2 s.
+        constexpr uint32_t kFastSlot0PrefillMin = 96u;
+        const bool all_vram_prefill_ok =
+            (shared_.w->pinned_experts.host_base() == nullptr &&
+             active_expert_slots_ > S::kTotalExperts &&
+             free_slot_cursor_ >= S::kTotalExperts);
+        const bool can_fast_slot0_prefill =
+            !kv_carve_blocked() && active_expert_slots_ >= 320u &&
+            (shared_.w->pinned_experts.host_base() != nullptr || all_vram_prefill_ok);
+        if (can_fast_slot0_prefill) {
+            for (uint32_t si = 0u; si < num_slots; ++si) {
+                const auto& sd = batch.slots[si];
+                if (sd.slot_id != 0u || sd.kind != BatchTokenKind::PrefillChunk || sd.rope_delta != 0) continue;
+                const uint32_t take = sd.compute_logits ? (sd.token_count - 1u) : sd.token_count;
+                if (take < kFastSlot0PrefillMin) continue;
+                if (!batch_slot0_gdn_to_f16(err)) return false;
+                if (batch_) batch_->gdn_fp8_mode = false;
+                if (!forward_batch(batch.token_ids.data() + sd.token_offset, take,
+                                   /*compute_last_logits=*/false, err)) {
+                    return false;
+                }
+                cursors[si] += take;
+            }
+        }
         while (true) {
             uint32_t rem_prefix = 0u;
             for (uint32_t si = 0u; si < num_slots; ++si) {
@@ -1733,20 +1760,51 @@ bool Qwen4Engine::batch_step(const RaggedBatchDesc& batch, BatchStepOutput& out,
             if (!batch_step(sub, sub_out, err)) return false;
         }
         RaggedBatchDesc tail{};
+        std::vector<uint32_t> tail_slot_indices;
         tail.slots.reserve(num_slots);
         tail.token_ids.reserve(num_slots);
+        tail_slot_indices.reserve(num_slots);
         for (uint32_t si = 0u; si < num_slots; ++si) {
             const auto& sd = batch.slots[si];
+            if (cursors[si] >= sd.token_count) continue;
             BatchSlotDesc tsd = sd;
             tsd.pos = slot_pos(sd.slot_id);
             tsd.token_offset = static_cast<uint32_t>(tail.token_ids.size());
             tsd.token_count = 1u;
             tail.slots.push_back(tsd);
+            tail_slot_indices.push_back(si);
             tail.token_ids.push_back(batch.token_ids[sd.token_offset + cursors[si]]);
             if (tsd.kind == BatchTokenKind::Decode) ++tail.active_decode_seqs;
             else ++tail.prefill_chunk_tokens;
         }
-        return batch_step(tail, out, err);
+        if (tail.empty()) {
+            out.sampled_tokens.assign(num_slots, -1);
+            if (out.want_logprobs) out.sampled_logprobs.assign(num_slots, 0.0f);
+            if (out.top_logprobs_k > 0u) out.top_logprobs.assign(num_slots, {});
+            extensa::dispatch::record_dispatch(extensa::dispatch::KernelId::qwen4_batch_step);
+            return true;
+        }
+        if (tail.slots.size() == num_slots) {
+            return batch_step(tail, out, err);
+        }
+        BatchStepOutput tail_out{};
+        tail_out.want_logprobs = out.want_logprobs;
+        tail_out.top_logprobs_k = out.top_logprobs_k;
+        if (!batch_step(tail, tail_out, err)) return false;
+        out.sampled_tokens.assign(num_slots, -1);
+        if (out.want_logprobs) out.sampled_logprobs.assign(num_slots, 0.0f);
+        if (out.top_logprobs_k > 0u) out.top_logprobs.assign(num_slots, {});
+        for (size_t ti = 0u; ti < tail_slot_indices.size(); ++ti) {
+            const uint32_t orig_si = tail_slot_indices[ti];
+            if (ti < tail_out.sampled_tokens.size()) out.sampled_tokens[orig_si] = tail_out.sampled_tokens[ti];
+            if (out.want_logprobs && ti < tail_out.sampled_logprobs.size()) {
+                out.sampled_logprobs[orig_si] = tail_out.sampled_logprobs[ti];
+            }
+            if (out.top_logprobs_k > 0u && ti < tail_out.top_logprobs.size()) {
+                out.top_logprobs[orig_si] = std::move(tail_out.top_logprobs[ti]);
+            }
+        }
+        return true;
     }
 
     if (!b.ensure_workspace(shared_.w->config.indexer_budget, err)) return false;

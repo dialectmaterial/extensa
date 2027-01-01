@@ -1382,9 +1382,14 @@ bool chat_batch_wanted(const ServeEngine& engine, const ServerConfig& cfg, const
     if (batch_unavailable || chat_batch_concurrency(engine, cfg) <= 1u) {
         return false;
     }
-    // A lone n = 1 request keeps the single-user path (speculation, prefix reuse): only a waiting
-    // peer or n > 1 starts a batch.
+    // A lone short n = 1 request keeps the single-user path (speculation, prefix reuse): a waiting
+    // peer, n > 1, or a multi-chunk long prompt (so arriving short turns preempt at chunk boundaries
+    // instead of waiting behind a full monolithic prefill) starts a batch session.
     if (gpu_queue.front_matches([](const ParsedWorkItem& it) { return !it.serial_only && is_chat_completions(it.req); })) {
+        return true;
+    }
+    const uint32_t chunk_cap = cfg.prefill_chunk_tokens ? cfg.prefill_chunk_tokens : kDefaultPrefillChunkTokens;
+    if (first.body.size() >= static_cast<size_t>(chunk_cap) * 8u) {
         return true;
     }
     const auto parsed = json::parse(first.body);
@@ -1929,6 +1934,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
     // Work a batch session popped but could not serve; it runs before anything newer.
     std::deque<ParsedWorkItem> deferred;
     bool batch_unavailable = false;
+    bool lora_mixed_weights = false;
 
     // Both sleep_now and the caller after return flush the live prefix. Reset
     // invalid history first, leaving completed radix checkpoints available.
@@ -1956,6 +1962,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
         metrics.previous_evictions = 0;
         metrics.publish(/*sleep_failed=*/!asleep);
         engine_dirty = !asleep;
+        if (asleep) lora_mixed_weights = false;
         power_state.transition(asleep ? ServerPowerState::Sleeping : ServerPowerState::SleepFailed);
         last_sleep_attempt = asleep ? Clock::time_point::min() : Clock::now();
         if (!asleep) {
@@ -2181,13 +2188,19 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                 pending_compact.reset();
                 metrics.publish();
                 if (ok) {
+                    lora_mixed_weights = false;
                     std::fprintf(stderr, "[extensa-srv] LoRA hot-swap: adapter=%s tensors=%u rank=%u in %.2f ms\n",
                                  swapped.active_adapter_dir.empty() ? "(base)" : swapped.active_adapter_dir.c_str(),
                                  swapped.swapped_tensors, swapped.rank, swapped.elapsed_ms);
                     send_json_response(cfd, 200, "OK", lora_swap_result_json(swapped), cfg.cors_origin);
                 } else {
-                    // A rejected adapter leaves the weights untouched; only a failure mid-rewrite is a 500.
+                    // A rejected adapter leaves the weights untouched; only a failure mid-rewrite is a 500
+                    // and blocks inference until a subsequent /internal/lora/swap cleanly recovers weights.
                     const bool mid_rewrite = serr.find("mid-rewrite") != std::string::npos;
+                    if (mid_rewrite) {
+                        lora_mixed_weights = true;
+                        engine_dirty = true;
+                    }
                     auto* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
                     const bool server_fault = mid_rewrite || (eng && !eng->is_cuda_healthy());
                     send_error_response(cfd, false, server_fault ? 500 : 400,
@@ -2282,6 +2295,11 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                 send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
                                     is_anthropic_path ? "overloaded_error" : "server_error",
                                     "GPU device entered fatal CUDA error state; service unavailable",
+                                    cfg.cors_origin);
+            } else if (lora_mixed_weights) {
+                send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
+                                    is_anthropic_path ? "overloaded_error" : "server_error",
+                                    "LoRA hot-swap failed mid-rewrite; weights are mixed (issue a successful /internal/lora/swap to recover or restart)",
                                     cfg.cors_origin);
             } else {
                 bool ready = true;

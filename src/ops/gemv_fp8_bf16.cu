@@ -2482,10 +2482,21 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
     if (gate_w.bf16_ref == nullptr && up_w.bf16_ref == nullptr && down_w.bf16_ref == nullptr &&
         gate_w.is_nvfp4() && up_w.is_nvfp4() && down_w.is_nvfp4()) {
 #if defined(EXTENSA_OPS_NVFP4_MOE)
-        return shared_expert_fused_nvfp4_batch(
-            gate_w.as_nvfp4(), up_w.as_nvfp4(), down_w.as_nvfp4(),
-            expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, out_dev, gate_scalar_dev,
-            batch, stream, err, /*apply_sigmoid_gate=*/false, x_f16_ready);
+        for (uint32_t off = 0u; off < batch; off += 16u) {
+            const uint32_t cur = (batch - off > 16u) ? 16u : (batch - off);
+            if (!shared_expert_fused_nvfp4_batch(
+                    gate_w.as_nvfp4(), up_w.as_nvfp4(), down_w.as_nvfp4(),
+                    expert_gate_bf16,
+                    x_dev + static_cast<size_t>(off) * gate_w.cols,
+                    x_f16_dev ? (x_f16_dev + static_cast<size_t>(off) * gate_w.cols) : nullptr,
+                    inter_f16_dev,
+                    out_dev + static_cast<size_t>(off) * down_w.rows,
+                    gate_scalar_dev + off,
+                    cur, stream, err, /*apply_sigmoid_gate=*/false, x_f16_ready)) {
+                return false;
+            }
+        }
+        return true;
 #else
         err = "shared_expert_fused_mxfp8_batch: NVFP4 path requires EXTENSA_OPS_NVFP4_MOE";
         return false;

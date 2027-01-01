@@ -1031,7 +1031,7 @@ gemv_q6_lmhead_topk_b32_kernel(const uint8_t* __restrict__ blocks,
                 const uint32_t pos = atomicAdd(&s_cnt[t], 1u);
                 if (pos < 128u) s_cand[t][pos] = k;
                 if (pos >= 64u || (th == 0ull && pos + 1u >= top_k)) {
-                    s_need_compact = 1u;
+                    atomicOr(&s_need_compact, 1u);
                 }
             }
         };
@@ -1148,6 +1148,8 @@ gemv_q6_lmhead_topk_reduce_b32_kernel(const uint64_t* __restrict__ cta_topk,
         }
         __syncthreads();
         const uint32_t cnt = s_cnt;
+        // All warps must finish reading `s_cnt` before any warp starts the next iteration and atomically mutates it.
+        __syncthreads();
         if (cnt > 128u) {
             if (tid >= cnt) s_buf[tid] = 0ull;
             __syncthreads();
@@ -1174,9 +1176,9 @@ gemv_q6_lmhead_topk_reduce_b32_kernel(const uint64_t* __restrict__ cta_topk,
 }
 
 // =============================================================================
-// 2-Term FP32-Exact BF16 Tensor-Core GEMV (sm_80+, zero memsets, zero atomics!)
-// Splits FP32 x = bf16_hi + bf16_lo (~15+ bit mantissa precision, zero router flips)
-// and runs mma.m16n8k16.bf16 with 8 warps cooperating on K!
+// 2-Term BF16 Tensor-Core GEMV (sm_80+, zero memsets, zero atomics!)
+// Splits FP32 x = bf16_hi + bf16_lo (~15-bit mantissa precision) and runs
+// mma.m16n8k16.bf16 with 8 warps cooperating on K (used for GDN in_a/in_b).
 // =============================================================================
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void split_f32x4_bf16_2term(float4 v, uint32_t& hi01, uint32_t& hi23,
@@ -2115,13 +2117,6 @@ bool gemv_bf16_wide_exact(const uint16_t* w_bf16_dev,
         }
         return true;
     }
-    if ((cols & 31u) == 0u && detail::current_device_cc() >= 80) {
-        const uint32_t row_tiles = (rows + 15u) / 16u;
-        const uint32_t b_tiles = (batch + 7u) / 8u;
-        return ::extensa::pdl_launch("gemv_bf16_tc2term_wide", err, q6_b32_detail::gemv_bf16_tc2term_wide_kernel<false>,
-                                     dim3(row_tiles, b_tiles), dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                                     w_bf16_dev, nullptr, x_dev, y_dev, nullptr, batch, rows, cols, row_tiles);
-    }
     return ::extensa::pdl_launch("gemv_bf16_wide_exact", err, q6_b32_detail::gemv_bf16_wide_exact_kernel,
                                  dim3(rows), dim3(128u), 0, static_cast<cudaStream_t>(stream),
                                  w_bf16_dev, x_dev, y_dev, batch, rows, cols);
@@ -2345,11 +2340,17 @@ bool gemv_q6_lmhead_argmax_b32(const Q6Matrix& w,
                                  dim3(batch), dim3(256u), 0, cs, cta_best, out_ids_dev, num_ctas, batch);
 }
 
-uint64_t gemv_q6_lmhead_topk_b32_scratch_bytes(uint32_t batch, uint32_t top_k) {
+uint64_t gemv_q6_lmhead_topk_b32_scratch_bytes(uint32_t batch, uint32_t top_k, uint32_t cols) {
     cache_decode_grid_hint();
     const uint32_t max_ctas = large_blackwell_decode() ? 340u : 128u;
     const uint64_t raw = static_cast<uint64_t>(max_ctas) * batch * top_k * sizeof(uint64_t);
-    return (raw + 255ull) & ~255ull;
+    const uint64_t b32_bytes = (raw + 255ull) & ~255ull;
+    // Also cover the gemv_q6_lmhead_topk_batch fallback (used for sm_75, batch > 32, or non-Q6 weights),
+    // which stores converted FP16 activations ahead of the per-CTA candidate table.
+    const uint32_t fb_cols = (cols > 0u) ? cols : 8192u;
+    const uint32_t fb_batch = (batch > 8u) ? 8u : (batch > 0u ? batch : 1u);
+    const uint64_t fb_bytes = gemv_q6_lmhead_topk_scratch_bytes(fb_cols, fb_batch, top_k);
+    return (b32_bytes > fb_bytes) ? b32_bytes : fb_bytes;
 }
 
 bool gemv_q6_lmhead_topk_b32(const Q6Matrix& w,

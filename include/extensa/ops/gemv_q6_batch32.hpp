@@ -108,7 +108,7 @@ bool gemv_q6_lmhead_argmax_b32(const Q6Matrix& w,
 
 // Single-pass B=2..32 persistent Q6_32 lm_head + exact top-K (1 <= top_k <= 64, both standard
 // Q6Block1024Pod and repacked bitplane layout). Reads the vocab matrix ONCE across all batch <= 32 tokens.
-uint64_t gemv_q6_lmhead_topk_b32_scratch_bytes(uint32_t batch, uint32_t top_k);
+uint64_t gemv_q6_lmhead_topk_b32_scratch_bytes(uint32_t batch, uint32_t top_k, uint32_t cols = 0u);
 
 bool gemv_q6_lmhead_topk_b32(const Q6Matrix& w,
                              const float* x_dev,
@@ -147,7 +147,8 @@ bool gemv_bf16_wide_exact(const uint16_t* w_bf16_dev,
                           std::string& err);
 
 // Fused zero-memset single-launch BF16 pair GEMV for wide verify (1 <= batch <= 32, e.g. GDN in_a + in_b).
-// Launches 2*rows CTAs (1 CTA/row), zero cudaMemsetAsync / atomicAdd, PDL-safe.
+// Uses 2-term BF16 Tensor-Core accumulation (~15-bit mantissa) on sm_80+ with cols % 32 == 0,
+// falling back to exact FP32-accumulate SIMT otherwise. Zero cudaMemsetAsync / atomicAdd, PDL-safe.
 bool gemv_bf16_pair_wide(const uint16_t* w_a_bf16_dev,
                          const uint16_t* w_b_bf16_dev,
                          const float* x_dev,
