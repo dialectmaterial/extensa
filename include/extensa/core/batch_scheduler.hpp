@@ -14,6 +14,9 @@ namespace extensa {
 // Elastic Tail Pool floor: admission on hybrid GPUs never lets GDN state slots push the resident
 // MoE expert cache below this many slots.
 inline constexpr uint32_t kElasticMinResidentExpertSlots = 128u;
+// A prefill left out of this many committed steps in a row gets one chunk ahead of new short
+// prefills (active decodes still go first), so a stream of short turns cannot starve it.
+inline constexpr uint32_t kPrefillStarveSteps = 4u;
 
 enum class ScheduledReqState : uint8_t {
     Queued = 0,
@@ -38,6 +41,7 @@ struct ScheduledRequest {
     int32_t next_pos{0};                // Sequence position of pending_token
     int32_t rope_delta{0};
     bool priority_short{false};         // Eligible for chunk-boundary preemption under long prefill
+    uint32_t prefill_skips{0};          // Consecutive committed steps this prefill was left out of
     bool want_logprobs{false};
     uint32_t top_logprobs_k{0};
     const void* grammar_handle{nullptr};
@@ -91,6 +95,8 @@ public:
                      int32_t eos_id,
                      int32_t eot_id,
                      std::string& err);
+    // Releases the slots of finished and cancelled requests. A slot whose release fails stays
+    // tracked (the engine still owns it) and the call returns false with err set.
     bool release_finished(const SlotOps& ops, std::string& err);
 
     const ScheduledRequest* find(uint32_t req_id) const;

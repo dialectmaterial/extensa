@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <fstream>
@@ -17,6 +18,16 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace extensa::server {
+std::pair<int32_t, double> sample_with_top_logprobs(std::vector<float>&, const SamplingParams&,
+                                                    const std::vector<int32_t>&, int32_t, std::vector<int32_t>&,
+                                                    std::vector<double>&, uint32_t,
+                                                    std::vector<std::pair<int32_t, double>>*);
+std::pair<int32_t, double> sample_with_logprob(std::vector<float>&, const SamplingParams&,
+                                              const std::vector<int32_t>&, int32_t, std::vector<int32_t>&,
+                                              std::vector<double>&);
+}  // namespace extensa::server
 
 namespace {
 
@@ -29,6 +40,7 @@ struct SlotPool {
     uint32_t forks{0};
     uint32_t forked_slots{0};
     uint32_t releases{0};
+    bool fail_release{false};  // the engine refuses to give slots back
 
     explicit SlotPool(uint32_t n) : used(n, false) {}
 
@@ -71,6 +83,10 @@ struct SlotPool {
             };
         }
         o.release_slot = [this](uint32_t slot, std::string& err) {
+            if (fail_release) {
+                err = "injected release failure";
+                return false;
+            }
             if (slot >= used.size() || !used[slot]) {
                 err = "double release";
                 return false;
@@ -517,6 +533,171 @@ int32_t mock_next_token(uint64_t seed, const int32_t* gen, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) h += static_cast<uint32_t>(gen[i]);
     return 'a' + static_cast<int32_t>(h % 26u);
 }
+// The sampled logprob and top_logprobs (single-user traced path) describe one distribution: the
+// post-penalty logits, untempered when greedy, tempered and truncated when sampling.
+void test_sampled_logprob_consistency() {
+    using extensa::server::sample_with_logprob;
+    using extensa::server::sample_with_top_logprobs;
+    const std::vector<float> raw{2.0f, 3.0f, 1.0f, 2.5f, -1.0f, 0.5f};
+    std::vector<int32_t> ids;
+    std::vector<double> mass;
+    std::vector<std::pair<int32_t, double>> top;
+    const auto check_top = [&](const std::pair<int32_t, double>& s, size_t max_len) {
+        EXTENSA_ASSERT(!top.empty() && top.size() <= max_len);
+        double sum = 0.0;
+        bool found = false;
+        for (size_t i = 0; i < top.size(); ++i) {
+            EXTENSA_ASSERT(top[i].second <= 0.0);
+            if (i > 0) EXTENSA_ASSERT(top[i - 1].second >= top[i].second);
+            sum += std::exp(top[i].second);
+            if (top[i].first == s.first) {
+                EXTENSA_ASSERT(top[i].second == s.second);
+                found = true;
+            }
+        }
+        EXTENSA_ASSERT(sum <= 1.0 + 1e-12);
+        return found;
+    };
+
+    // Greedy with repetition penalty: token 1 (3.0 -> 3.0/1.5 = 2.0) drops below token 3 (2.5).
+    SamplingParams greedy;
+    greedy.temperature = 0;
+    greedy.repetition_penalty = 1.5f;
+    const std::vector<int32_t> history{1};
+    auto logits = raw;
+    const auto g = sample_with_top_logprobs(logits, greedy, history, -1, ids, mass, 3, &top);
+    EXTENSA_ASSERT(g.first == 3 && top[0].first == 3 && top[0].second == g.second);
+    double z = 0.0;
+    for (size_t i = 0; i < raw.size(); ++i) z += std::exp(static_cast<double>(i == 1 ? raw[i] / 1.5f : raw[i]));
+    EXTENSA_ASSERT(std::abs(g.second - (2.5 - std::log(z))) < 1e-9 && g.second < 0.0);
+    EXTENSA_ASSERT(check_top(g, 3u));
+    // Ties break to the lower id: tokens 0 and 1 both sit at 2.0 after the penalty.
+    EXTENSA_ASSERT(top[1].first == 0 && top[2].first == 1 && top[1].second == top[2].second);
+    // A blocked token is never listed.
+    logits = raw;
+    const auto b = sample_with_top_logprobs(logits, greedy, history, 3, ids, mass, 6, &top);
+    EXTENSA_ASSERT(b.first == 0 && check_top(b, 5u));
+    for (const auto& entry : top) EXTENSA_ASSERT(entry.first != 3);
+
+    // Sampling with top_k/top_p truncation: the listed tokens are the truncated support, and the
+    // sampled token is always among them with exactly its sampled logprob.
+    SamplingParams sp;
+    sp.temperature = 0.7f;
+    sp.top_k = 3;
+    sp.top_p = 0.9f;
+    sp.repetition_penalty = 1.2f;
+    for (uint64_t seed = 0; seed < 32; ++seed) {
+        sp.seed = seed;
+        logits = raw;
+        const auto s = sample_with_top_logprobs(logits, sp, history, -1, ids, mass, 5, &top);
+        EXTENSA_ASSERT(s.first >= 0 && check_top(s, 3u));
+        // Same draw and logprob as the untraced sampler.
+        logits = raw;
+        const auto plain = sample_with_logprob(logits, sp, history, -1, ids, mass);
+        EXTENSA_ASSERT(plain.first == s.first && plain.second == s.second);
+    }
+    // Untruncated sampling lists the whole support, so the probabilities sum to 1.
+    sp.top_k = 0;
+    sp.top_p = 1.0f;
+    logits = raw;
+    const auto full = sample_with_top_logprobs(logits, sp, history, -1, ids, mass, 6, &top);
+    EXTENSA_ASSERT(check_top(full, 6u) && top.size() == 6u);
+    double sum = 0.0;
+    for (const auto& entry : top) sum += std::exp(entry.second);
+    EXTENSA_ASSERT(std::abs(sum - 1.0) < 1e-9);
+}
+
+// A prefill is never left out of more than kPrefillStarveSteps steps in a row, even while a
+// steady stream of short turns alone would fill every step's token budget.
+void test_prefill_starvation_guard() {
+    BatchPolicy policy{};
+    policy.prefill_chunk_cap = 256u;
+    policy.token_budget = 512u;
+    BatchScheduler sched(policy);
+    SlotPool pool(16);
+    auto ops = pool.ops();
+    std::string err;
+
+    const uint32_t long_id = sched.enqueue(make_req(4096u, 1u));
+    std::vector<uint32_t> shorts;
+    uint32_t gap = 0, max_gap = 0, starved_steps = 0, steps = 0;
+    while (sched.find(long_id)->state == ScheduledReqState::Queued ||
+           sched.find(long_id)->state == ScheduledReqState::Prefilling) {
+        EXTENSA_ASSERT(++steps < 200u);
+        // Keep four 128-token turns (512 tokens) waiting: alone they fill every step's budget.
+        std::erase_if(shorts, [&](uint32_t id) {
+            const auto* r = sched.find(id);
+            return r == nullptr || r->state == ScheduledReqState::Finished;
+        });
+        while (shorts.size() < 4u) shorts.push_back(sched.enqueue(make_req(128u, 1u, 7000)));
+        EXTENSA_ASSERT_MSG(sched.admit_and_fork(ops, 10000u, err), err.c_str());
+        const auto plan = sched.build_next_step();
+        EXTENSA_ASSERT(plan.batch.total_tokens() <= policy.token_budget);
+        const size_t at = index_of(plan, long_id);
+        if (at == SIZE_MAX) {
+            max_gap = std::max(max_gap, ++gap);
+        } else {
+            // A starved prefill gets one full chunk, ahead of every short prefill.
+            if (gap >= kPrefillStarveSteps) {
+                EXTENSA_ASSERT(at == 0u && plan.batch.slots[at].token_count == policy.prefill_chunk_cap);
+                ++starved_steps;
+            }
+            gap = 0;
+        }
+        EXTENSA_ASSERT_MSG(sched.commit_step(plan, sample_all(plan, 'x'), ops, kEos, kEot, err), err.c_str());
+        if (at != SIZE_MAX) EXTENSA_ASSERT(sched.find(long_id)->prefill_skips == 0u);
+    }
+    EXTENSA_ASSERT(sched.find(long_id)->state == ScheduledReqState::Finished);
+    // The short turns really did fill the budget: the long prompt only ran through the guard.
+    EXTENSA_ASSERT(max_gap == kPrefillStarveSteps && starved_steps > 0u);
+    for (const uint32_t id : shorts) (void) sched.cancel(id);
+    EXTENSA_ASSERT(sched.release_finished(ops, err));
+    drain(sched, pool, ops, 10000u, 1u, 200u);
+}
+
+// A slot the engine refuses to release stays tracked (never silently leaked or reused), and the
+// request can be released and forgotten once the engine cooperates again.
+void test_release_failure_keeps_slot() {
+    BatchPolicy policy{};
+    BatchScheduler sched(policy);
+    SlotPool pool(4);
+    auto ops = pool.ops();
+    std::string err;
+
+    const uint32_t a = sched.enqueue(make_req(8u, 1u));
+    const uint32_t b = sched.enqueue(make_req(8u, 4u, 3000));
+    EXTENSA_ASSERT(sched.admit_and_fork(ops, 10000u, err));
+    auto plan = sched.build_next_step();
+    EXTENSA_ASSERT(plan.batch.slots.size() == 2u);
+    const uint32_t a_slot = sched.find(a)->slot_id;
+    pool.fail_release = true;
+    // `a` finishes on its first token (max_new_tokens 1), but its slot cannot be released.
+    EXTENSA_ASSERT(!sched.commit_step(plan, sample_all(plan, 'x'), ops, kEos, kEot, err));
+    EXTENSA_ASSERT(err == "injected release failure");
+    EXTENSA_ASSERT(sched.find(a)->state == ScheduledReqState::Finished);
+    EXTENSA_ASSERT(sched.find(a)->slot_id == a_slot && pool.used[a_slot]);
+    EXTENSA_ASSERT(sched.active_count() == 2u);  // still counts against the concurrency cap
+    EXTENSA_ASSERT(!sched.forget(a));
+    EXTENSA_ASSERT(pool.releases == 0u);
+
+    // Every retry reports the failure and keeps the slot; admission does not paper over it.
+    err.clear();
+    EXTENSA_ASSERT(!sched.release_finished(ops, err) && !err.empty());
+    err.clear();
+    EXTENSA_ASSERT(!sched.admit_and_fork(ops, 10000u, err) && !err.empty());
+    EXTENSA_ASSERT(sched.find(a)->slot_id == a_slot);
+    // A finished request with a stuck slot is never scheduled again.
+    plan = sched.build_next_step();
+    EXTENSA_ASSERT(index_of(plan, a) == SIZE_MAX && index_of(plan, b) != SIZE_MAX);
+
+    pool.fail_release = false;
+    err.clear();
+    EXTENSA_ASSERT(sched.release_finished(ops, err) && err.empty());
+    EXTENSA_ASSERT(sched.find(a)->slot_id == UINT32_MAX && !pool.used[a_slot] && pool.releases == 1u);
+    EXTENSA_ASSERT(sched.forget(a) && sched.find(a) == nullptr);
+    EXTENSA_ASSERT(sched.active_count() == 1u);
+    drain(sched, pool, ops, 10000u, 1u, 50u);
+}
 
 struct MockBatchEngine {
     std::mutex mu;
@@ -525,6 +706,8 @@ struct MockBatchEngine {
     std::atomic<int> acquires{0}, forks{0}, releases{0}, steps{0}, prefill_tokens{0}, pos_errors{0};
     std::atomic<int> serial_prefills{0};
     std::atomic<bool> gate_first_step{false}, gate_open{false}, fail_acquire{false};
+    std::atomic<bool> fail_release{false};
+    std::atomic<int> resets{0};
     std::atomic<int> step_sleep_ms{0};
     // Single-user path state.
     int32_t cur_pos{0};
@@ -549,6 +732,7 @@ extensa::server::ServeEngine make_mock_batch_engine(MockBatchEngine* state) {
     e.get_stats_fn = [](const void*) -> ServeEngineStats { return {}; };
     e.is_cuda_healthy_fn = [](const void*) -> bool { return true; };
     e.reset_fn = [](void* p, std::string&) -> bool {
+        static_cast<MockBatchEngine*>(p)->resets.fetch_add(1);
         static_cast<MockBatchEngine*>(p)->cur_pos = 0;
         return true;
     };
@@ -604,6 +788,10 @@ extensa::server::ServeEngine make_mock_batch_engine(MockBatchEngine* state) {
     };
     e.batch_release_slot_fn = [](void* p, uint32_t slot, std::string& err) -> bool {
         auto* m = static_cast<MockBatchEngine*>(p);
+        if (m->fail_release.load()) {
+            err = "injected release failure";
+            return false;
+        }
         std::lock_guard<std::mutex> lk(m->mu);
         if (slot >= m->slot_len.size() || m->slot_len[slot] < 0) {
             err = "bad release";
@@ -851,7 +1039,25 @@ void test_http_continuous_batching() {
     EXTENSA_ASSERT(post(chat_body(1, R"(,"top_logprobs":3)")).find(" 400 ") != std::string::npos);
     EXTENSA_ASSERT(post(chat_body(1, R"(,"logprobs":true,"top_logprobs":21)")).find(" 400 ") != std::string::npos);
 
-    // 5. An engine that advertises batching but cannot hand out a slot: the request is served on
+    // 5. The engine refuses to release a finished slot: the session fails the batch once with a
+    //    500 instead of retrying forever, resets the engine, and the server keeps serving.
+    {
+        mock.fail_release = true;
+        const int resets0 = mock.resets.load();
+        const std::string failed = post(chat_body(31, R"(,"n":2)"));
+        EXTENSA_ASSERT(failed.find(" 500 ") != std::string::npos);
+        EXTENSA_ASSERT(failed.find("injected release failure") != std::string::npos);
+        mock.fail_release = false;
+        const auto solo2 = extensa::json::parse(http_body_of(post(chat_body(11))));
+        EXTENSA_ASSERT(solo2.ok);
+        EXTENSA_ASSERT(solo2.value.get("choices")->as_array()[0].get("message")->get("content")->as_string() ==
+                       solo_content);
+        EXTENSA_ASSERT(mock.resets.load() > resets0);
+        const auto again = extensa::json::parse(http_body_of(post(chat_body(31, R"(,"n":2)"))));
+        EXTENSA_ASSERT(again.ok && again.value.get("choices")->as_array().size() == 2u);
+    }
+
+    // 6. An engine that advertises batching but cannot hand out a slot: the request is served on
     //    the serial path instead (n=2 as two single-user runs), and the loop stays serial after.
     {
         mock.fail_acquire = true;
@@ -889,6 +1095,10 @@ void test_batch_scheduler() {
     test_group_fork();
     test_cancel_and_finish();
     test_single_user_fast_path();
+    test_sampled_logprob_consistency();
+    test_prefill_starvation_guard();
+    test_release_failure_keeps_slot();
     test_http_continuous_batching();
-    std::printf("[PASS] batch_scheduler (caps, elastic pool, chunk yield, n=K fork, cancel, C=1 path, HTTP batch)\n");
+    std::printf("[PASS] batch_scheduler (caps, elastic pool, chunk yield, n=K fork, cancel, C=1 path, "
+                "logprob consistency, starvation guard, release failure, HTTP batch)\n");
 }

@@ -211,7 +211,7 @@ struct SampleTrace {
     bool include_prompt{false};
     std::vector<int32_t> prompt;
     std::vector<std::pair<int32_t, double>> samples;
-    // OpenAI top_logprobs: the top_k most likely tokens of the raw next-token distribution, per sample.
+    // OpenAI top_logprobs: the top_k most likely tokens of the distribution each token was sampled from.
     uint32_t top_k{0};
     std::vector<std::vector<std::pair<int32_t, double>>> top;
     // Reuse the host row and sampling workspace across decode steps.
@@ -298,8 +298,16 @@ void run_generation(socket_t fd,
                     GenerationResult& res,
                     Metrics& metrics);
 
-// Top-k log-softmax of a raw logit row (ties broken by lower token id), for OpenAI top_logprobs.
-void top_logprobs_of(const std::vector<float>& logits, uint32_t k, std::vector<std::pair<int32_t, double>>& out);
+// Applies the repetition penalty to `logits` in place, samples one token and scores it. The
+// sampled logprob and, when top_out is set, the top_k most likely tokens (ties to the lower id)
+// come from the same distribution: tempered and truncated when sampling, the plain post-penalty
+// softmax when greedy. So the sampled token's entry in top_out equals its logprob, and the listed
+// probabilities sum to at most 1.
+std::pair<int32_t, double> sample_with_top_logprobs(std::vector<float>& logits, const SamplingParams& sp,
+                                                    const std::vector<int32_t>& history, int32_t blocked,
+                                                    std::vector<int32_t>& ids, std::vector<double>& mass,
+                                                    uint32_t top_k,
+                                                    std::vector<std::pair<int32_t, double>>* top_out);
 
 // ---------------------------------------------------------------------------------------------
 // OpenAI /v1/chat/completions, split so the continuous-batching loop and the serial path share one

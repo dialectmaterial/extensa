@@ -221,8 +221,9 @@ bool BatchScheduler::admit_and_fork(const SlotOps& ops, uint32_t available_exper
 SchedulerStepPlan BatchScheduler::build_next_step() {
     SchedulerStepPlan plan;
     auto& batch = plan.batch;
-    // Pass 0: running decodes. Pass 1: short prefills. Pass 2: long prefills, one chunk each.
-    for (int pass = 0; pass < 3; ++pass) {
+    // Pass 0: running decodes. Pass 1: starved prefills (skipped kPrefillStarveSteps steps in a
+    // row), one chunk each. Pass 2: short prefills. Pass 3: long prefills, one chunk each.
+    for (int pass = 0; pass < 4; ++pass) {
         for (const uint32_t id : active_ids_) {
             if (batch.total_tokens() >= policy_.token_budget) break;
             const auto& r = reqs_.at(id);
@@ -231,7 +232,9 @@ SchedulerStepPlan BatchScheduler::build_next_step() {
             if (decode && has_pending_followers(id)) continue;  // holds the shared prefix for forks
             const uint32_t target = prefill_target(r);
             const uint32_t left = decode ? 0u : target - r.prefill_cursor;
-            const int want = decode ? 0 : ((r.priority_short || left <= policy_.prefill_chunk_cap) ? 1 : 2);
+            const bool starved = r.prefill_skips >= kPrefillStarveSteps;
+            const bool short_turn = r.priority_short || left <= policy_.prefill_chunk_cap;
+            const int want = decode ? 0 : (starved ? 1 : (short_turn ? 2 : 3));
             if (want != pass) continue;
 
             BatchSlotDesc s{};
@@ -296,6 +299,13 @@ bool BatchScheduler::commit_step(const SchedulerStepPlan& plan,
                       ? ScheduledReqState::Finished
                       : ScheduledReqState::Decoding;
     };
+    // Starvation guard bookkeeping: every prefill left out of this step waits one step longer.
+    for (const uint32_t id : active_ids_) {
+        auto& r = reqs_.at(id);
+        if (r.state != ScheduledReqState::Prefilling) continue;
+        const bool scheduled = std::find(plan.req_ids.begin(), plan.req_ids.end(), id) != plan.req_ids.end();
+        r.prefill_skips = scheduled ? 0u : r.prefill_skips + 1u;
+    }
     for (size_t i = 0; i < plan.batch.slots.size(); ++i) {
         const auto& s = plan.batch.slots[i];
         auto& r = reqs_.at(s.req_id);
@@ -342,9 +352,12 @@ bool BatchScheduler::release_finished(const SlotOps& ops, std::string& err) {
             released = ops.release_slot(r.slot_id, release_err);
             if (!released && release_err.empty()) release_err = "failed to release slot " + std::to_string(r.slot_id);
         }
-        if (!released && ok) {
-            err = std::move(release_err);
+        if (!released) {
+            // Keep the slot tracked: the engine still owns it, and the caller decides how to recover.
+            if (ok) err = std::move(release_err);
             ok = false;
+            ++it;
+            continue;
         }
         r.slot_id = UINT32_MAX;
         it = active_ids_.erase(it);

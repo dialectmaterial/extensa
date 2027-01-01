@@ -36,11 +36,32 @@
 
 namespace extensa::server {
 
-// Sample and score from the very same distribution, including any truncation.
+namespace {
+
+// OpenAI top_logprobs order: most likely first, ties to the lower id.
+bool top_better(const std::pair<int32_t, double>& a, const std::pair<int32_t, double>& b) {
+    return a.second == b.second ? a.first < b.first : a.second > b.second;
+}
+
+// Small fixed k: one pass keeping a sorted list beats sorting the whole candidate set.
+void keep_top(std::vector<std::pair<int32_t, double>>& out, uint32_t k, std::pair<int32_t, double> cand) {
+    if (out.size() == k && !top_better(cand, out.back())) return;
+    out.insert(std::upper_bound(out.begin(), out.end(), cand, top_better), cand);
+    if (out.size() > k) out.pop_back();
+}
+
+}  // namespace
+
+// Sample and score from the very same distribution, including any truncation. The sampled
+// logprob and the top_k list (when top_out is set) are both read from that one distribution:
+// post-penalty logits, tempered and truncated when sampling, untempered when greedy.
 // Unfiltered rollout requests avoid sorting the vocabulary.
-std::pair<int32_t, double> sample_with_logprob(std::vector<float>& logits, const SamplingParams& sp,
-                                              const std::vector<int32_t>& history, int32_t blocked,
-                                              std::vector<int32_t>& ids, std::vector<double>& mass) {
+std::pair<int32_t, double> sample_with_top_logprobs(std::vector<float>& logits, const SamplingParams& sp,
+                                                    const std::vector<int32_t>& history, int32_t blocked,
+                                                    std::vector<int32_t>& ids, std::vector<double>& mass,
+                                                    uint32_t top_k,
+                                                    std::vector<std::pair<int32_t, double>>* top_out) {
+    if (top_out) top_out->clear();
     if (sp.repetition_penalty != 1.0f) {
         for (int32_t id : history) {
             float& v = logits[id];
@@ -57,52 +78,52 @@ std::pair<int32_t, double> sample_with_logprob(std::vector<float>& logits, const
         return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
     };
     const int32_t best = *std::min_element(ids.begin(), ids.end(), better);
-    if (sp.temperature <= 0) return {best, 0};
+    const double peak = logits[best];
+    const bool want_top = top_out != nullptr && top_k > 0;
+    if (sp.temperature <= 0) {
+        // Greedy: report the model's own (post-penalty) distribution over the allowed tokens.
+        double total = 0;
+        for (int32_t i : ids) total += std::exp(logits[i] - peak);
+        const double log_z = peak + std::log(total);
+        if (want_top) {
+            top_out->reserve(top_k + 1u);
+            for (int32_t i : ids) keep_top(*top_out, top_k, {i, static_cast<double>(logits[i])});
+            for (auto& entry : *top_out) entry.second -= log_z;
+        }
+        return {best, logits[best] - log_z};
+    }
     if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < ids.size()) {
         std::nth_element(ids.begin(), ids.begin() + sp.top_k, ids.end(), better);
         ids.resize(sp.top_k);
     }
     if (sp.top_p < 1) std::sort(ids.begin(), ids.end(), better);
-    const double peak = logits[best];
     auto shifted = [&](int32_t i) { return (logits[i] - peak) / sp.temperature; };
     mass.clear();
     mass.reserve(ids.size());
     double total = 0;
     for (int32_t i : ids) mass.push_back(total += std::exp(shifted(i)));
-    if (sp.top_p < 1) total = *std::lower_bound(mass.begin(), mass.end(), sp.top_p * total);
+    size_t kept = ids.size();
+    if (sp.top_p < 1) {
+        const auto cut = std::lower_bound(mass.begin(), mass.end(), sp.top_p * total);
+        total = *cut;
+        kept = static_cast<size_t>(cut - mass.begin()) + 1u;
+    }
     std::mt19937_64 rng(sp.seed + history.size());
     const double draw = std::min(std::generate_canonical<double, 53>(rng) * total, std::nextafter(total, 0.0));
     const auto id = ids[std::upper_bound(mass.begin(), mass.end(), draw) - mass.begin()];
-    return {id, shifted(id) - std::log(total)};
+    const double log_total = std::log(total);
+    if (want_top) {
+        top_out->reserve(top_k + 1u);
+        for (size_t j = 0; j < kept; ++j) keep_top(*top_out, top_k, {ids[j], shifted(ids[j])});
+        for (auto& entry : *top_out) entry.second -= log_total;
+    }
+    return {id, shifted(id) - log_total};
 }
 
-void top_logprobs_of(const std::vector<float>& logits, uint32_t k, std::vector<std::pair<int32_t, double>>& out) {
-    out.clear();
-    if (k == 0 || logits.empty()) return;
-    double peak = -std::numeric_limits<double>::infinity();
-    for (const float v : logits) {
-        if (std::isfinite(v)) peak = std::max(peak, static_cast<double>(v));
-    }
-    if (!std::isfinite(peak)) return;
-    double total = 0.0;
-    for (const float v : logits) {
-        if (std::isfinite(v)) total += std::exp(static_cast<double>(v) - peak);
-    }
-    const double log_z = peak + std::log(total);
-    // Small fixed k: one pass keeping a sorted top list beats sorting the whole vocabulary.
-    auto better = [](const std::pair<int32_t, double>& a, const std::pair<int32_t, double>& b) {
-        return a.second == b.second ? a.first < b.first : a.second > b.second;
-    };
-    out.reserve(k + 1u);
-    for (int32_t i = 0; i < static_cast<int32_t>(logits.size()); ++i) {
-        const float v = logits[static_cast<size_t>(i)];
-        if (!std::isfinite(v)) continue;
-        const std::pair<int32_t, double> cand{i, static_cast<double>(v)};
-        if (out.size() == k && !better(cand, out.back())) continue;
-        out.insert(std::upper_bound(out.begin(), out.end(), cand, better), cand);
-        if (out.size() > k) out.pop_back();
-    }
-    for (auto& entry : out) entry.second -= log_z;
+std::pair<int32_t, double> sample_with_logprob(std::vector<float>& logits, const SamplingParams& sp,
+                                              const std::vector<int32_t>& history, int32_t blocked,
+                                              std::vector<int32_t>& ids, std::vector<double>& mass) {
+    return sample_with_top_logprobs(logits, sp, history, blocked, ids, mass, 0, nullptr);
 }
 
 namespace {
@@ -838,10 +859,10 @@ void run_generation(socket_t fd,
     auto sample_traced = [&](int32_t& out) {
         auto& trace = *params.trace;
         if (!copy_logits(engine.ctx, trace.logits, res.err)) return false;
-        if (trace.top_k > 0) top_logprobs_of(trace.logits, trace.top_k, trace.top.emplace_back());
         const int32_t blocked = generated.empty() && tekken && thinking_off ? think_start_id : -1;
-        const auto sample = sample_with_logprob(trace.logits, params.sampling, generated, blocked,
-                                                 trace.candidates, trace.mass);
+        auto* top = trace.top_k > 0 ? &trace.top.emplace_back() : nullptr;
+        const auto sample = sample_with_top_logprobs(trace.logits, params.sampling, generated, blocked,
+                                                      trace.candidates, trace.mass, trace.top_k, top);
         if (sample.first < 0) {
             res.err = "no finite logits";
             return false;
@@ -1629,10 +1650,17 @@ public:
                 on_token(*owner.job, owner.choice, out.sampled_tokens[i], lp, top);
             }
             finish_jobs();
+            if (!release_err_.empty()) {
+                // The engine still owns a slot it would not give back: stop batching on it. The
+                // caller resets the engine (out_engine_dirty) before anything else runs on it.
+                fail_all("batch slot release failed: " + release_err_);
+                ok = false;
+                break;
+            }
         }
-        finish_jobs();
+        if (release_err_.empty()) finish_jobs();
         run_serial_fallbacks();
-        return ok;
+        return ok && release_err_.empty();
     }
 
     bool stepped_any() const noexcept { return stepped_any_; }
@@ -1786,9 +1814,8 @@ private:
                 }
             }
         }
-        // Forget requests whose slots are released; keep the rest until release_finished runs.
-        std::string ignored;
-        (void) sched_.release_finished(ops_, ignored);
+        // Forget requests whose slots are released; a failed release keeps its request tracked.
+        release_slots();
         std::erase_if(jobs_, [&](const std::unique_ptr<BatchJob>& job) {
             if (!job->closed) return false;
             bool forgotten = true;
@@ -1882,8 +1909,17 @@ private:
     void fail_all(const std::string& msg) {
         std::fprintf(stderr, "[extensa-srv] batch session error: %s\n", msg.c_str());
         for (auto& job : jobs_) fail_job(*job, msg);
-        std::string ignored;
-        (void) sched_.release_finished(ops_, ignored);
+        release_slots();
+    }
+
+    // One release attempt per call; the first failure is kept so run() stops instead of retrying.
+    void release_slots() {
+        std::string err;
+        if (sched_.release_finished(ops_, err)) return;
+        if (release_err_.empty()) {
+            release_err_ = err.empty() ? "slot release failed" : err;
+            std::fprintf(stderr, "[extensa-srv] batch slot release failed: %s\n", release_err_.c_str());
+        }
     }
 
     // Nothing was admitted yet: hand every request to the single-user path unchanged.
@@ -1926,6 +1962,7 @@ private:
     int32_t eos_{-1};
     int32_t eot_{-1};
     bool stepped_any_{false};
+    std::string release_err_;  // first slot release failure; ends the session and dirties the engine
 };
 
 }  // namespace
