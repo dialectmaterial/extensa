@@ -57,7 +57,7 @@ struct OpsFlags {
     bool prefill_fp8_tc{true};
     bool prefill_fp8_fast_accum{true};
     bool q6_dp4a{false};
-    uint32_t w4a4_batch_min_m{16u};
+    uint32_t w4a4_batch_min_m{64u};
     int gdn_fp8_batch_mode{-1};  // -1 = auto (C >= 16), 0 = off (FP16), 1 = on (FP8)
 };
 
@@ -116,7 +116,7 @@ struct RuntimeConfig {
     int32_t max_concurrency_override{-1};  // -1 = auto, 0 = auto, 1..32 explicit cap
     uint32_t prefill_chunk_tokens{512u};   // 128..8192, default 512
     int gdn_fp8_batch_mode{-1};            // -1 = auto (C >= 16), 0 = off (FP16), 1 = on
-    uint32_t w4a4_batch_min_m{16u};        // 2..64, default 16
+    uint32_t w4a4_batch_min_m{64u};        // 2..64, default 64 (C<=32 uses faster persistent FP16-TC MoE)
     bool lora_hotswap{false};              // opt-in pinned host base shadow
     bool xgrammar_async{true};             // 1-step-ahead background bitmask prep
 

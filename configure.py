@@ -902,6 +902,7 @@ def generate_vulkan(args, target_os):
             "include/extensa/core/io_uring_store.hpp include/extensa/core/nvme_kv_spill.hpp "
             "include/extensa/core/runtime_config.hpp "
             "include/extensa/core/safetensors.hpp include/extensa/core/sampling.hpp "
+            "include/extensa/core/traced_sampler.hpp "
             "include/extensa/core/win_compat.hpp include/extensa/core/win_net.hpp "
             "include/extensa/models/qwen4_moe/shape.hpp include/extensa/ops/vk_igpu_nvfp4.hpp "
             "include/extensa/ops/detail/fp16_scalar.hpp include/extensa/ops/philox.hpp "

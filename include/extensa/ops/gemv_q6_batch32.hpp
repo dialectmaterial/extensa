@@ -106,17 +106,48 @@ bool gemv_q6_lmhead_argmax_b32(const Q6Matrix& w,
                                void* stream,
                                std::string& err);
 
+// Single-pass B=2..32 persistent Q6_32 lm_head + exact top-K (1 <= top_k <= 64, both standard
+// Q6Block1024Pod and repacked bitplane layout). Reads the vocab matrix ONCE across all batch <= 32 tokens.
+uint64_t gemv_q6_lmhead_topk_b32_scratch_bytes(uint32_t batch, uint32_t top_k);
+
+bool gemv_q6_lmhead_topk_b32(const Q6Matrix& w,
+                             const float* x_dev,
+                             const uint16_t* x_f16_dev,
+                             uint32_t batch,
+                             uint32_t top_k,
+                             void* scratch_dev,
+                             int32_t* out_ids_dev,
+                             float* out_vals_dev,
+                             void* stream,
+                             std::string& err);
+
 // Zero-memset Split-K Q6 hc.down (rows=256, cols=8192, 8 blocks) writing 8 unscaled partial planes
 // into `partials_dev` (size 8 * batch * 256 floats), consumed directly by hc_up_silu_mix_wide(..., split_k=8).
+// Optionally fuses `block_inject_bf16` ([4, 8192] BF16 -> `inject_out_dev` [batch, 4] FP32) onto
+// idle SMs in the same kernel launch (zero cudaMemsetAsync, zero atomicAdd, exact FP32).
 bool hc_down_splitk_wide(const Q6Matrix& down,
                          const float* xn_dev,
                          float* partials_dev,
                          uint32_t batch,
                          void* stream,
-                         std::string& err);
+                         std::string& err,
+                         const uint16_t* block_inject_bf16 = nullptr,
+                         float* inject_out_dev = nullptr,
+                         const uint16_t* xn_f16_dev = nullptr);
+
+// Single-pass zero-memset exact FP32-accumulate BF16 GEMV for wide batches (1 <= batch <= 32,
+// e.g. router_gate [256, 2048]): reads BF16 weights ONCE across all batch tokens with PDL.
+bool gemv_bf16_wide_exact(const uint16_t* w_bf16_dev,
+                          const float* x_dev,
+                          float* y_dev,
+                          uint32_t batch,
+                          uint32_t rows,
+                          uint32_t cols,
+                          void* stream,
+                          std::string& err);
 
 // Fused zero-memset single-launch BF16 pair GEMV for wide verify (1 <= batch <= 32, e.g. GDN in_a + in_b).
-// Launches 2*rows CTAs (1 CTA/row, 256 threads cooperating on K), zero cudaMemsetAsync / atomicAdd, PDL-safe.
+// Launches 2*rows CTAs (1 CTA/row), zero cudaMemsetAsync / atomicAdd, PDL-safe.
 bool gemv_bf16_pair_wide(const uint16_t* w_a_bf16_dev,
                          const uint16_t* w_b_bf16_dev,
                          const float* x_dev,
@@ -127,5 +158,12 @@ bool gemv_bf16_pair_wide(const uint16_t* w_a_bf16_dev,
                          uint32_t cols,
                          void* stream,
                          std::string& err);
+
+// PDL-chained FP32 -> FP16 vector conversion (keeps Blackwell PDL overlap unbroken before wide TC kernels).
+bool convert_f32_to_f16_pdl(const float* src_dev,
+                            uint16_t* dst_dev,
+                            uint32_t n,
+                            void* stream,
+                            std::string& err);
 
 }  // namespace extensa::ops

@@ -1111,6 +1111,41 @@ void test_real_qwen4_batch_suite(const std::string& model_dir) {
                         static_cast<unsigned long long>(graph_cnt));
             EXTENSA_ASSERT(step_cnt == kBenchSteps);
             if (graphs_on) EXTENSA_ASSERT(graph_cnt == kBenchSteps);
+
+            // Profile 4 eager steps with CUDA events for exact per-stage GPU ms breakdown!
+            constexpr uint32_t kProfSteps = 4u;
+            eng.reset_stats();
+            eng.set_profile(true);
+            for (uint32_t ps = 0u; ps < kProfSteps; ++ps) run_one_c32(stochastic);
+            eng.set_profile(false);
+            const auto& bp = eng.stats().batch_prof;
+            const double inv = (bp.steps > 0u) ? (1.0 / static_cast<double>(bp.steps)) : 0.0;
+            const double avg_uniq = (bp.moe_layers_total > 0u)
+                                        ? (static_cast<double>(bp.unique_experts_total) /
+                                           static_cast<double>(bp.moe_layers_total))
+                                        : 0.0;
+            const double hc_tot = (bp.hc_norm_ms + bp.hc_down_ms + bp.hc_up_ms + bp.hc_inject_ms) * inv;
+            const double gdn_tot = (bp.gdn_proj_ms + bp.gdn_ab_ms + bp.gdn_ragged_ms + bp.gdn_out_ms) * inv;
+            const double qsa_tot = (bp.qsa_proj_ms + bp.qsa_ragged_ms + bp.qsa_out_ms) * inv;
+            const double rtr_tot = (bp.router_gate_ms + bp.router_plan_ms) * inv;
+            const double sum_gpu = hc_tot + gdn_tot + qsa_tot + rtr_tot +
+                                   (bp.shared_exp_ms + bp.routed_moe_ms + bp.combine_norm_ms +
+                                    bp.ple_embed_ms + bp.final_hc_ms + bp.lm_head_ms +
+                                    bp.slot0_fp8_conv_ms + bp.h2d_pack_ms) * inv;
+            std::printf("[PROF] C=32 %s (avg/step over %llu steps, avg_uniq_exp=%.1f/256): "
+                        "sum=%.2f ms | hc=%.2f (norm=%.2f down=%.2f up=%.2f inj=%.2f) | "
+                        "gdn=%.2f (qkvz=%.2f ab=%.2f rag=%.2f out=%.2f) | "
+                        "qsa=%.2f (proj=%.2f rag=%.2f out=%.2f) | "
+                        "rtr=%.2f (gate=%.2f plan=%.2f) | shared=%.2f | moe=%.2f | "
+                        "comb=%.2f | ple=%.2f | fhc=%.2f | lmh=%.2f | s0fp8=%.2f | h2d=%.2f\n",
+                        stochastic ? "T=0.7" : "greedy", static_cast<unsigned long long>(bp.steps), avg_uniq,
+                        sum_gpu, hc_tot, bp.hc_norm_ms * inv, bp.hc_down_ms * inv, bp.hc_up_ms * inv,
+                        bp.hc_inject_ms * inv, gdn_tot, bp.gdn_proj_ms * inv, bp.gdn_ab_ms * inv,
+                        bp.gdn_ragged_ms * inv, bp.gdn_out_ms * inv, qsa_tot, bp.qsa_proj_ms * inv,
+                        bp.qsa_ragged_ms * inv, bp.qsa_out_ms * inv, rtr_tot, bp.router_gate_ms * inv,
+                        bp.router_plan_ms * inv, bp.shared_exp_ms * inv, bp.routed_moe_ms * inv,
+                        bp.combine_norm_ms * inv, bp.ple_embed_ms * inv, bp.final_hc_ms * inv,
+                        bp.lm_head_ms * inv, bp.slot0_fp8_conv_ms * inv, bp.h2d_pack_ms * inv);
         }
 
         // Bucketed graph stability (graphs on): rotating slot ids and C = 13 -> 14 -> 15 -> 16 all replay ONE bucket=16
@@ -1190,7 +1225,9 @@ void test_lora_hotswap_live(const std::string& model_dir, const std::string& lor
     };
 
     std::vector<float> base_logits, hot_logits, cold_logits;
-    double first_ms = 0.0, best_ms = 1e30;
+    std::vector<std::string> target_names;
+    std::vector<uint8_t> hot_weight_bytes, cold_weight_bytes;
+    double first_ms = 0.0, best_apply_ms = 1e30, best_revert_ms = 1e30;
     float hot_scale = 0.0f, cold_scale = 0.0f;
     std::vector<float> cold2_logits;
     uint32_t swapped = 0u;
@@ -1200,19 +1237,25 @@ void test_lora_hotswap_live(const std::string& model_dir, const std::string& lor
         Qwen4Engine eng;
         init_engine(w, eng);
         decode_logits(eng, base_logits);
-        for (uint32_t it = 0u; it < 3u; ++it) {
+        for (uint32_t it = 0u; it < 4u; ++it) {
             LoraSwapRequest to_base{};  // empty dir = unmerged base
             LoraSwapResult rb{};
-            if (it > 0u) EXTENSA_ASSERT_MSG(eng.lora_hotswap(to_base, rb, err), err.c_str());
+            if (it > 0u) {
+                EXTENSA_ASSERT_MSG(eng.lora_hotswap(to_base, rb, err), err.c_str());
+                if (it >= 2u) best_revert_ms = std::min(best_revert_ms, rb.elapsed_ms);
+            }
             LoraSwapRequest req{};
             req.adapter_dir = lora_dir;
             LoraSwapResult res{};
             EXTENSA_ASSERT_MSG(eng.lora_hotswap(req, res, err), err.c_str());
             if (it == 0u) first_ms = res.elapsed_ms;
-            best_ms = std::min(best_ms, res.elapsed_ms);
+            else best_apply_ms = std::min(best_apply_ms, res.elapsed_ms);
             swapped = res.swapped_tensors;
             hot_scale = res.effective_scale;
         }
+        target_names = w.active_lora_target_names();
+        EXTENSA_ASSERT(target_names.size() == swapped && !target_names.empty());
+        EXTENSA_ASSERT_MSG(w.snapshot_dense_target_bytes(target_names, hot_weight_bytes, err), err.c_str());
         decode_logits(eng, hot_logits);
         eng.release();
     }
@@ -1221,10 +1264,16 @@ void test_lora_hotswap_live(const std::string& model_dir, const std::string& lor
         w.lora_dir = lora_dir;
         Qwen4Engine eng;
         init_engine(w, eng);
+        EXTENSA_ASSERT_MSG(w.snapshot_dense_target_bytes(target_names, cold_weight_bytes, err), err.c_str());
         decode_logits(eng, cold_logits);
         decode_logits(eng, cold2_logits);
         cold_scale = w.lora_effective_scale;
         eng.release();
+    }
+    EXTENSA_ASSERT(hot_weight_bytes.size() == cold_weight_bytes.size() && !hot_weight_bytes.empty());
+    uint64_t weight_byte_diffs = 0u;
+    for (size_t i = 0u; i < hot_weight_bytes.size(); ++i) {
+        if (hot_weight_bytes[i] != cold_weight_bytes[i]) ++weight_byte_diffs;
     }
     // The engine is not bit-repeatable run-to-run (float-atomic reduction order), so the cold rerun on the same
     // merged weights gives the noise floor the hot-vs-cold difference is reported against.
@@ -1242,17 +1291,21 @@ void test_lora_hotswap_live(const std::string& model_dir, const std::string& lor
         max_abs = std::max(max_abs, static_cast<double>(std::fabs(hot_logits[i] - cold_logits[i])));
         if (hot_logits[i] != base_logits[i]) ++base_diff;
     }
-    std::printf("[PASS] live LoRA hot-swap (%s, scale hot=%.2f cold=%.2f): swapped_tensors=%u first=%.2f ms best=%.2f ms "
-                "| hot vs cold --lora: %llu/%zu bit mismatches, max |d|=%.3e | cold rerun noise: %llu diffs, max |d|=%.3e "
-                "| adapter changed %llu base logits\n",
-                std::filesystem::path(lora_dir).filename().string().c_str(), hot_scale, cold_scale, swapped, first_ms,
-                best_ms, static_cast<unsigned long long>(mismatches), hot_logits.size(), max_abs,
-                static_cast<unsigned long long>(rerun_diff), rerun_max, static_cast<unsigned long long>(base_diff));
+    std::printf("[PASS] live LoRA hot-swap (%s, scale hot=%.2f cold=%.2f): swapped_tensors=%u "
+                "first=%.2f ms warm_apply=%.2f ms warm_revert=%.2f ms | "
+                "device weight diff=%llu/%zu B (%.1f MiB bit-exact!) | "
+                "hot vs cold logits max |d|=%.3e (rerun noise %.3e) | adapter changed %llu base logits\n",
+                std::filesystem::path(lora_dir).filename().string().c_str(), hot_scale, cold_scale, swapped,
+                first_ms, best_apply_ms, best_revert_ms,
+                static_cast<unsigned long long>(weight_byte_diffs), hot_weight_bytes.size(),
+                static_cast<double>(hot_weight_bytes.size()) / (1024.0 * 1024.0),
+                max_abs, rerun_max, static_cast<unsigned long long>(base_diff));
     EXTENSA_ASSERT(base_diff > 0u);  // the adapter really took effect
     EXTENSA_ASSERT(hot_scale == cold_scale);
-    // Measurement only: logits-level exactness is masked by the rerun noise floor printed above.
+    EXTENSA_ASSERT(weight_byte_diffs == 0u);
     (void) mismatches;
-    EXTENSA_ASSERT(best_ms < 100.0);  // regression guard; see the hot-swap latency note in the report
+    EXTENSA_ASSERT(best_apply_ms < 15.0);
+    EXTENSA_ASSERT(best_revert_ms < 15.0);
 }
 }  // namespace
 

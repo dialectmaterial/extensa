@@ -27,7 +27,8 @@ bool hc_up_silu_mix_wide(const Fp8Matrix& up,
                          std::string& err,
                          uint16_t* mixed_f16_out = nullptr,
                          uint32_t split_k = 1u,
-                         const float* down_row_scales = nullptr);
+                         const float* down_row_scales = nullptr,
+                         uint16_t* lo_f16_scratch = nullptr);
 
 // Device-side top-8 router + unique-expert hit planner for wide verify windows (1 <= batch <= 32).
 // Bit-exact with moe_router_top8_and_plan_batch (top-8-before-softmax, lower-id tie-breaking).

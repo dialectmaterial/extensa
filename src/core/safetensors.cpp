@@ -601,35 +601,56 @@ const uint8_t* SafeTensorsArchive::tensor_ptr(const TensorInfo& t, std::string& 
     return shards_[t.shard_index].mapped + t.file_offset;
 }
 
-bool SafeTensorsArchive::read_tensor(const TensorInfo& t, void* dst, std::string& err) const {
-    EXTENSA_ASSERT(t.shard_index < shards_.size());
+bool SafeTensorsArchive::read_shard_range(uint32_t shard_index,
+                                          uint64_t file_offset,
+                                          uint64_t nbytes,
+                                          void* dst,
+                                          std::string& err) const {
+    if (nbytes == 0u) return true;
+    if (shard_index >= shards_.size()) {
+        err = "read_shard_range: shard_index out of range";
+        return false;
+    }
+    const auto& shard = shards_[shard_index];
+    if (dst == nullptr) {
+        err = "read_shard_range: null destination pointer";
+        return false;
+    }
+    if (file_offset > shard.file_size || nbytes > shard.file_size - file_offset) {
+        err = "read_shard_range: range exceeds shard file size";
+        return false;
+    }
 #ifdef _WIN32
     std::string rerr;
-    if (!win32_pread_exact(static_cast<HANDLE>(shards_[t.shard_index].file_handle),
-                           dst, t.nbytes, t.file_offset, rerr)) {
-        err = "ReadFile failed on tensor " + t.name + ": " + rerr;
+    if (!win32_pread_exact(static_cast<HANDLE>(shard.file_handle), dst, nbytes, file_offset, rerr)) {
+        err = "ReadFile failed on shard " + shard.path + ": " + rerr;
         return false;
     }
     return true;
 #else
-    const int fd = shards_[t.shard_index].fd;
+    const int fd = shard.fd;
     uint8_t* out = static_cast<uint8_t*>(dst);
-    uint64_t done = 0;
-    while (done < t.nbytes) {
-        const ssize_t n = ::pread(fd, out + done, t.nbytes - done, static_cast<off_t>(t.file_offset + done));
+    uint64_t done = 0u;
+    while (done < nbytes) {
+        const ssize_t n = ::pread(fd, out + done, nbytes - done, static_cast<off_t>(file_offset + done));
         if (n < 0) {
             if (errno == EINTR) continue;
-            err = "pread failed on tensor " + t.name + ": " + std::strerror(errno);
+            err = "pread failed on shard " + shard.path + ": " + std::strerror(errno);
             return false;
         }
         if (n == 0) {
-            err = "short pread on tensor " + t.name;
+            err = "short pread on shard " + shard.path;
             return false;
         }
         done += static_cast<uint64_t>(n);
     }
     return true;
 #endif
+}
+
+bool SafeTensorsArchive::read_tensor(const TensorInfo& t, void* dst, std::string& err) const {
+    EXTENSA_ASSERT(t.shard_index < shards_.size());
+    return read_shard_range(t.shard_index, t.file_offset, t.nbytes, dst, err);
 }
 
 bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,

@@ -1142,10 +1142,11 @@ struct Qwen4Weights::PreloadState {
 };
 
 // Pinned host BF16 copy of every LoRA-eligible dense layer projection, plus the device buffers each one
-// is packed into. Exists only with --lora-hotswap, so plain --lora keeps 0 B of extra host RAM.
+// is packed into and reusable async double-buffered staging resources. Exists only with --lora-hotswap,
+// so plain --lora keeps 0 B of extra host RAM and 0 B of extra VRAM.
 struct Qwen4Weights::LoraHotswapShadow {
     struct Target {
-        uint64_t offset{0};  // byte offset into `base`
+        uint64_t offset{0};  // byte offset into `base_arena`
         uint32_t rows{0};
         uint32_t cols{0};
         ops::Q6Matrix* q6{nullptr};
@@ -1155,38 +1156,128 @@ struct Qwen4Weights::LoraHotswapShadow {
 
         uint64_t bf16_bytes() const noexcept { return uint64_t(rows) * cols * sizeof(uint16_t); }
 
-        // Writes merged BF16 `src` into the existing device buffers with the quantizer load() used,
-        // so a swapped adapter is bit-identical to a cold --lora load of the same adapter.
-        bool pack(const uint16_t* src, std::string& err) const {
+        // Writes merged BF16 `src` into the existing device buffers on `stream` with the exact quantizer
+        // load() used, so a swapped adapter is 100% bit-identical to a cold --lora load.
+        bool pack(const uint16_t* src, void* stream, std::string& err) const {
             uint16_t* bf16 = raw ? *raw : q6 ? q6->bf16_ref : fp8 ? fp8->bf16_ref : mx->bf16_ref;
-            if (bf16) return cuda_copy_d2d_async(bf16, src, bf16_bytes(), nullptr, err);
-            if (q6) return ops::quantize_bf16_to_q6_32(src, q6->blocks, q6->row_scales, rows, cols, err);
+            if (bf16) return cuda_copy_d2d_async(bf16, src, bf16_bytes(), stream, err);
+            if (q6) return ops::quantize_bf16_to_q6_32(src, q6->blocks, q6->row_scales, rows, cols, err, stream);
             if (fp8) {
                 if (fp8->nvfp4_gscales) {
                     return ops::quantize_bf16_to_nvfp4_mse(src, fp8->data, fp8->nvfp4_gscales, fp8->row_scales,
-                                                           rows, cols, err);
+                                                           rows, cols, err, stream);
                 }
-                if (fp8->q6_256) return ops::quantize_bf16_to_q6_256(src, fp8->data, fp8->row_scales, rows, cols, err);
-                return ops::quantize_bf16_to_fp8_rowwise(src, fp8->data, fp8->row_scales, rows, cols, err);
+                if (fp8->q6_256) {
+                    return ops::quantize_bf16_to_q6_256(src, fp8->data, fp8->row_scales, rows, cols, err, stream);
+                }
+                return ops::quantize_bf16_to_fp8_rowwise(src, fp8->data, fp8->row_scales, rows, cols, err, stream);
             }
             if (mx->nvfp4_rscales) {
-                return ops::quantize_bf16_to_nvfp4_mse(src, mx->data, mx->scales, mx->nvfp4_rscales, rows, cols, err);
+                return ops::quantize_bf16_to_nvfp4_mse(src, mx->data, mx->scales, mx->nvfp4_rscales,
+                                                       rows, cols, err, stream);
             }
-            return ops::quantize_bf16_to_mxfp8_block32(src, mx->data, mx->scales, rows, cols, err);
+            return ops::quantize_bf16_to_mxfp8_block32(src, mx->data, mx->scales, rows, cols, err, stream);
         }
     };
 
-    void* base{nullptr};
+    PinnedArena base_arena;
     uint64_t total_bytes{0};
+    uint64_t max_target_bytes{0};
     std::map<std::string, Target, std::less<>> targets;
     LoraAdapter::BaseShapes shapes;
     std::set<std::string, std::less<>> active_lora_targets;  // tensors that currently hold a merged delta
 
+    // Lazily allocated reusable async 2-slot pipeline resources (zero cudaMalloc/cudaFree on warm swaps!).
+    void* copy_stream{nullptr};
+    void* compute_stream{nullptr};
+    void* ev_h2d_done[2]{nullptr, nullptr};
+    void* ev_compute_done[2]{nullptr, nullptr};
+    void* ev_adapter_ready{nullptr};
+    void* h_adapter_pinned{nullptr};
+    uint64_t h_adapter_cap{0};
+    VramArena pipe_vram;
+    // Optional VRAM mirror of immutable base BF16 target weights, populated lazily only when the GPU
+    // has >= 4 GiB free VRAM headroom after caching (0 B VRAM on 8-24 GB GPUs; avoids the PCIe H2D
+    // ceiling on 32 GB+ GPUs while still reading/uploading/merging/quantizing every adapter fresh!).
+    std::vector<std::unique_ptr<VramArena>> base_vram_slabs;
+    std::unordered_map<std::string, uint8_t*> base_vram_ptrs;
+    uint64_t ctx_epoch{0};
+
     LoraHotswapShadow() = default;
     LoraHotswapShadow(const LoraHotswapShadow&) = delete;
     LoraHotswapShadow& operator=(const LoraHotswapShadow&) = delete;
+
+    void release_pipeline() {
+        if (ev_adapter_ready) { cuda_event_destroy(ev_adapter_ready); ev_adapter_ready = nullptr; }
+        for (int i = 0; i < 2; ++i) {
+            if (ev_h2d_done[i]) { cuda_event_destroy(ev_h2d_done[i]); ev_h2d_done[i] = nullptr; }
+            if (ev_compute_done[i]) { cuda_event_destroy(ev_compute_done[i]); ev_compute_done[i] = nullptr; }
+        }
+        if (copy_stream) { cuda_stream_destroy(copy_stream); copy_stream = nullptr; }
+        if (compute_stream) { cuda_stream_destroy(compute_stream); compute_stream = nullptr; }
+        pipe_vram.release();
+        base_vram_ptrs.clear();
+        for (auto& slab : base_vram_slabs) {
+            if (slab) slab->release();
+        }
+        base_vram_slabs.clear();
+        if (h_adapter_pinned) {
+            cuda_free_pinned_small(h_adapter_pinned);
+            h_adapter_pinned = nullptr;
+            h_adapter_cap = 0u;
+        }
+        ctx_epoch = 0u;
+    }
+
     ~LoraHotswapShadow() {
-        if (base) cuda_free_pinned_small(base);
+        release_pipeline();
+        base_arena.release();
+    }
+
+    bool ensure_pipeline(uint64_t slot_bytes, uint64_t adapter_bytes, std::string& err) {
+        const uint64_t ep = cuda_context_epoch();
+        if (ctx_epoch != 0u && ctx_epoch != ep) {
+            // Context was reset: drop stale handles without calling cudaFree on dead pointers.
+            copy_stream = nullptr;
+            compute_stream = nullptr;
+            ev_h2d_done[0] = ev_h2d_done[1] = nullptr;
+            ev_compute_done[0] = ev_compute_done[1] = nullptr;
+            ev_adapter_ready = nullptr;
+            h_adapter_pinned = nullptr;
+            h_adapter_cap = 0u;
+            pipe_vram.release();
+            base_vram_ptrs.clear();
+            base_vram_slabs.clear();
+            ctx_epoch = 0u;
+        }
+        if (!copy_stream) {
+            if (!cuda_stream_create(copy_stream, err) || !cuda_stream_create(compute_stream, err) ||
+                !cuda_event_create_disable_timing(ev_h2d_done[0], err) ||
+                !cuda_event_create_disable_timing(ev_h2d_done[1], err) ||
+                !cuda_event_create_disable_timing(ev_compute_done[0], err) ||
+                !cuda_event_create_disable_timing(ev_compute_done[1], err) ||
+                !cuda_event_create_disable_timing(ev_adapter_ready, err)) {
+                release_pipeline();
+                return false;
+            }
+            ctx_epoch = ep;
+        }
+        if (adapter_bytes > h_adapter_cap) {
+            if (h_adapter_pinned) {
+                cuda_free_pinned_small(h_adapter_pinned);
+                h_adapter_pinned = nullptr;
+                h_adapter_cap = 0u;
+            }
+            const uint64_t alloc_b = align_up(adapter_bytes, 4096u);
+            if (!cuda_alloc_pinned_small(h_adapter_pinned, alloc_b, err)) return false;
+            h_adapter_cap = alloc_b;
+        }
+        const uint64_t need_vram = 2ull * align_up(slot_bytes, 256u) + align_up(adapter_bytes, 256u) + 4096ull;
+        if (pipe_vram.capacity() < need_vram) {
+            pipe_vram.release();
+            if (!pipe_vram.init(need_vram, err)) return false;
+        }
+        return true;
     }
 
     static bool eligible(const DenseLoadTask& t) {
@@ -1216,6 +1307,7 @@ struct Qwen4Weights::LoraHotswapShadow {
                     err = "LoRA hot-swap shadow byte size mismatch for " + t.name;
                     return false;
                 }
+                max_target_bytes = std::max(max_target_bytes, target.bf16_bytes());
                 targets.emplace(t.name, target);
                 shapes.emplace(t.name, std::pair{rows, cols});
                 total_bytes += align_up(t.info->nbytes, 256);
@@ -1229,13 +1321,14 @@ struct Qwen4Weights::LoraHotswapShadow {
             }
             for (const auto& entry : adapter.pairs()) active_lora_targets.insert(entry.first);
         }
-        return total_bytes == 0 || cuda_alloc_pinned_small(base, total_bytes, err);
+        // Use 2 MiB THP PinnedArena for maximum PCIe Gen5 x16 DMA throughput and safe laptop headroom.
+        return total_bytes == 0 || base_arena.init(total_bytes, /*gpu_mapped=*/false, err);
     }
 
     void capture(const std::string& name, const uint8_t* src, uint64_t nbytes) {
         const auto it = targets.find(name);
         if (it == targets.end()) return;
-        std::memcpy(static_cast<uint8_t*>(base) + it->second.offset, src, nbytes);
+        std::memcpy(base_arena.host_base() + it->second.offset, src, nbytes);
     }
 };
 
@@ -1260,6 +1353,117 @@ uint64_t Qwen4Weights::lora_hotswap_shadow_bytes() const noexcept {
     return lora_shadow_ ? lora_shadow_->total_bytes : 0ull;
 }
 
+std::vector<std::string> Qwen4Weights::active_lora_target_names() const {
+    if (!lora_shadow_) return {};
+    return {lora_shadow_->active_lora_targets.begin(), lora_shadow_->active_lora_targets.end()};
+}
+
+bool Qwen4Weights::snapshot_dense_target_bytes(const std::vector<std::string>& names,
+                                               std::vector<uint8_t>& out_bytes,
+                                               std::string& err) const {
+    using S = Qwen4A3BShape;
+    out_bytes.clear();
+    auto append_dev = [&](const void* dptr, uint64_t bytes) -> bool {
+        if (bytes == 0u) return true;
+        if (dptr == nullptr) {
+            err = "snapshot_dense_target_bytes: null device pointer";
+            return false;
+        }
+        const size_t old_sz = out_bytes.size();
+        out_bytes.resize(old_sz + static_cast<size_t>(bytes));
+        return cuda_copy_d2h(out_bytes.data() + old_sz, dptr, bytes, err);
+    };
+    auto append_q6 = [&](const ops::Q6Matrix& m) -> bool {
+        if (m.bf16_ref != nullptr) {
+            return append_dev(m.bf16_ref, static_cast<uint64_t>(m.rows) * m.cols * sizeof(uint16_t));
+        }
+        if (m.is_nvfp4()) {
+            const auto nv = m.as_nvfp4();
+            return append_dev(nv.data, nv.data_bytes()) && append_dev(nv.group_scales, nv.group_scale_bytes()) &&
+                   append_dev(nv.row_scales, nv.row_scale_bytes());
+        }
+        return append_dev(m.blocks, m.data_bytes()) && append_dev(m.row_scales, m.row_scale_bytes());
+    };
+    auto append_fp8 = [&](const ops::Fp8Matrix& m) -> bool {
+        if (m.bf16_ref != nullptr) {
+            return append_dev(m.bf16_ref, static_cast<uint64_t>(m.rows) * m.cols * sizeof(uint16_t));
+        }
+        if (m.is_nvfp4()) {
+            const auto nv = m.as_nvfp4();
+            return append_dev(nv.data, nv.data_bytes()) && append_dev(nv.group_scales, nv.group_scale_bytes()) &&
+                   append_dev(nv.row_scales, nv.row_scale_bytes());
+        }
+        if (m.is_q6_256()) {
+            return append_dev(m.data, m.q6_256_data_bytes()) && append_dev(m.row_scales, m.scale_bytes());
+        }
+        return append_dev(m.data, m.data_bytes()) && append_dev(m.row_scales, m.scale_bytes());
+    };
+    auto append_mx = [&](const ops::MxFp8Matrix& m) -> bool {
+        if (m.bf16_ref != nullptr) {
+            return append_dev(m.bf16_ref, static_cast<uint64_t>(m.rows) * m.cols * sizeof(uint16_t));
+        }
+        if (m.is_nvfp4()) {
+            const auto nv = m.as_nvfp4();
+            return append_dev(nv.data, nv.data_bytes()) && append_dev(nv.group_scales, nv.group_scale_bytes()) &&
+                   append_dev(nv.row_scales, nv.row_scale_bytes());
+        }
+        return append_dev(m.data, m.data_bytes()) && append_dev(m.scales, m.scale_bytes());
+    };
+
+    constexpr std::string_view kPrefix = "model.language_model.layers.";
+    for (const std::string& name : names) {
+        std::string_view sv = name;
+        if (!sv.starts_with(kPrefix)) {
+            err = "snapshot_dense_target_bytes: unsupported tensor name: " + name;
+            return false;
+        }
+        sv.remove_prefix(kPrefix.size());
+        const size_t dot = sv.find('.');
+        if (dot == std::string_view::npos) {
+            err = "snapshot_dense_target_bytes: malformed layer name: " + name;
+            return false;
+        }
+        uint32_t l = 0u;
+        for (size_t i = 0u; i < dot; ++i) {
+            if (sv[i] < '0' || sv[i] > '9') {
+                err = "snapshot_dense_target_bytes: non-numeric layer index: " + name;
+                return false;
+            }
+            l = l * 10u + static_cast<uint32_t>(sv[i] - '0');
+        }
+        if (l >= S::kNumLayers) {
+            err = "snapshot_dense_target_bytes: layer index out of range: " + name;
+            return false;
+        }
+        const std::string_view suf = sv.substr(dot + 1u);
+        const auto& lw = layers[l];
+        bool ok = false;
+        if (suf == "attn_hyper_connection.input_mix_weight_down.weight") ok = append_q6(lw.attn_hc.down);
+        else if (suf == "attn_hyper_connection.input_mix_weight_up.weight") ok = append_fp8(lw.attn_hc.up);
+        else if (suf == "mlp_hyper_connection.input_mix_weight_down.weight") ok = append_q6(lw.mlp_hc.down);
+        else if (suf == "mlp_hyper_connection.input_mix_weight_up.weight") ok = append_fp8(lw.mlp_hc.up);
+        else if (suf == "linear_attn.in_proj_qkv.weight") ok = append_q6(lw.gdn_qkv);
+        else if (suf == "linear_attn.in_proj_z.weight") ok = append_q6(lw.gdn_z);
+        else if (suf == "linear_attn.out_proj.weight") ok = append_q6(lw.gdn_out);
+        else if (suf == "linear_attn.in_proj_a.weight") ok = append_dev(lw.gdn_in_a, static_cast<uint64_t>(S::kGdnValHeads) * S::kHiddenSize * sizeof(uint16_t));
+        else if (suf == "linear_attn.in_proj_b.weight") ok = append_dev(lw.gdn_in_b, static_cast<uint64_t>(S::kGdnValHeads) * S::kHiddenSize * sizeof(uint16_t));
+        else if (suf == "self_attn.q_proj.weight") ok = append_q6(lw.qsa_q);
+        else if (suf == "self_attn.k_proj.weight") ok = append_q6(lw.qsa_k);
+        else if (suf == "self_attn.v_proj.weight") ok = append_q6(lw.qsa_v);
+        else if (suf == "self_attn.o_proj.weight") ok = append_q6(lw.qsa_o);
+        else if (suf == "self_attn.indexer.index_qk_proj.weight") ok = append_q6(lw.idx_qk);
+        else if (suf == "mlp.shared_expert.gate_proj.weight") ok = append_mx(lw.shared_gate);
+        else if (suf == "mlp.shared_expert.up_proj.weight") ok = append_mx(lw.shared_up);
+        else if (suf == "mlp.shared_expert.down_proj.weight") ok = append_mx(lw.shared_down);
+        else {
+            err = "snapshot_dense_target_bytes: unrecognized dense target: " + name;
+            return false;
+        }
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool Qwen4Weights::hotswap_lora(const LoraSwapRequest& req,
                                 LoraSwapResult& out,
                                 void* stream,
@@ -1273,8 +1477,9 @@ bool Qwen4Weights::hotswap_lora(const LoraSwapRequest& req,
     const auto start = Clock::now();
     auto& shadow = *lora_shadow_;
 
-    // 1. Validate the new adapter completely before any GPU weight changes.
+    // 1. Validate the new adapter completely before any GPU weight changes (metadata-only, zero mmap!).
     LoraAdapter adapter;
+    const auto t_val0 = Clock::now();
     if (!req.adapter_dir.empty()) {
         if (!(req.scale > 0.0f) || !std::isfinite(req.scale)) {
             err = "LoRA scale must be a positive finite number";
@@ -1283,6 +1488,8 @@ bool Qwen4Weights::hotswap_lora(const LoraSwapRequest& req,
         if (!adapter.load(req.adapter_dir, req.scale, err, req.allow_unapplied)) return false;
         if (!adapter.validate_targets(shadow.shapes, req.allow_unapplied, err)) return false;
     }
+    const double ms_meta = std::chrono::duration<double, std::milli>(Clock::now() - t_val0).count();
+    double ms_pread = 0.0, ms_gpu = 0.0;
 
     // 2. Rewrite only tensors that change: those holding the old delta and those receiving the new one.
     std::set<std::string, std::less<>> next;
@@ -1292,31 +1499,215 @@ bool Qwen4Weights::hotswap_lora(const LoraSwapRequest& req,
     std::set<std::string, std::less<>> touched = shadow.active_lora_targets;
     touched.insert(next.begin(), next.end());
 
-    uint64_t largest = 0;
-    for (const auto& name : touched) largest = std::max(largest, shadow.targets.at(name).bf16_bytes());
-
+    uint32_t applied_pairs = 0u;
     if (!touched.empty()) {
-        // Drain the caller's stream first: the load-time quantizers run on the default stream.
-        VramArena staging;
-        const uint64_t staging_bytes = align_up(largest, 256) + align_up(adapter.max_ab_bytes(), 256) + (64ull << 10);
-        if (!cuda_stream_sync(stream, err) || !staging.init(staging_bytes, err)) return false;
+        uint64_t largest = 0u;
+        for (const auto& name : touched) largest = std::max(largest, shadow.targets.at(name).bf16_bytes());
+
+        // Compute contiguous payload span per adapter shard so the entire adapter is read in ONE contiguous
+        // pread into a reusable pinned host buffer and uploaded to GPU in ONE async H2D copy!
+        const size_t num_sh = adapter.is_loaded() ? adapter.archive().shards().size() : 0u;
+        std::vector<uint64_t> sh_min(num_sh, UINT64_MAX);
+        std::vector<uint64_t> sh_max(num_sh, 0u);
+        std::vector<uint64_t> sh_buf_off(num_sh, 0u);
+        uint64_t total_adapter_bytes = 0u;
+        if (adapter.is_loaded()) {
+            for (const auto& name : touched) {
+                const kit::LoraPair* p = adapter.find(name);
+                if (!p) continue;
+                auto mark = [&](const TensorInfo* ti) {
+                    sh_min[ti->shard_index] = std::min(sh_min[ti->shard_index], ti->file_offset);
+                    sh_max[ti->shard_index] = std::max(sh_max[ti->shard_index], ti->file_offset + ti->nbytes);
+                };
+                mark(p->a);
+                mark(p->b);
+            }
+            for (size_t s = 0u; s < num_sh; ++s) {
+                if (sh_min[s] < sh_max[s]) {
+                    sh_buf_off[s] = total_adapter_bytes;
+                    total_adapter_bytes += align_up(sh_max[s] - sh_min[s], 256u);
+                }
+            }
+        }
+
+        // Ensure reusable streams, events, pinned host adapter buffer, and 2-slot VRAM staging (zero malloc on warm swaps!).
+        const uint64_t slot_stride = align_up(std::max(largest, shadow.max_target_bytes), 256u);
+        if (!shadow.ensure_pipeline(slot_stride, total_adapter_bytes, err)) return false;
+
+        // Read entire adapter payload(s) in ONE contiguous pread per shard into reusable pinned host buffer.
+        const auto t_pr0 = Clock::now();
+        auto* h_adp = static_cast<uint8_t*>(shadow.h_adapter_pinned);
+        for (size_t s = 0u; s < num_sh; ++s) {
+            if (sh_min[s] < sh_max[s]) {
+                if (!adapter.archive().read_shard_range(static_cast<uint32_t>(s), sh_min[s],
+                                                        sh_max[s] - sh_min[s], h_adp + sh_buf_off[s], err)) {
+                    return false;
+                }
+            }
+        }
+        ms_pread = std::chrono::duration<double, std::milli>(Clock::now() - t_pr0).count();
+
+        // Drain caller stream once before overwriting dense weights in place.
+        const auto t_g0 = Clock::now();
+        if (!cuda_stream_sync(stream, err)) return false;
+
+        shadow.pipe_vram.reset();
+        uint16_t* d_slot[2] = {
+            static_cast<uint16_t*>(shadow.pipe_vram.alloc(slot_stride, 256u)),
+            static_cast<uint16_t*>(shadow.pipe_vram.alloc(slot_stride, 256u)),
+        };
+        uint8_t* d_adp = (total_adapter_bytes > 0u)
+                             ? static_cast<uint8_t*>(shadow.pipe_vram.alloc(total_adapter_bytes, 256u))
+                             : nullptr;
+
+        if (total_adapter_bytes > 0u) {
+            if (!cuda_copy_h2d_async(d_adp, h_adp, total_adapter_bytes, shadow.copy_stream, err) ||
+                !cuda_event_record(shadow.ev_adapter_ready, shadow.copy_stream, err) ||
+                !cuda_stream_wait_event(shadow.compute_stream, shadow.ev_adapter_ready, err)) {
+                return false;
+            }
+        }
+
+        // Optionally mirror immutable base BF16 weights for uncached `touched` targets in VRAM when the GPU
+        // has ample free headroom (>= 4 GiB left free after caching). Low-VRAM GPUs stay at 0 B extra VRAM
+        // and stream from the pinned host shadow via the 2-slot PCIe pipeline.
+        std::unique_ptr<VramArena> pending_slab;
+        std::unordered_map<std::string, uint8_t*> pending_vram;
+        {
+            uint64_t missing_bytes = 0u;
+            for (const auto& name : touched) {
+                if (!shadow.base_vram_ptrs.contains(name)) {
+                    missing_bytes += align_up(shadow.targets.at(name).bf16_bytes(), 256u);
+                }
+            }
+            if (missing_bytes > 0u) {
+                constexpr uint64_t kBaseCacheHeadroomBytes = 4ull << 30;  // Keep >= 4 GiB free for C=32 & KV
+                uint64_t free_b = 0u, total_b = 0u;
+                std::string qerr;
+                if (query_vram_usage(free_b, total_b, qerr) &&
+                    free_b >= missing_bytes + kBaseCacheHeadroomBytes) {
+                    auto slab = std::make_unique<VramArena>();
+                    std::string aerr;
+                    if (slab->init(missing_bytes, aerr)) {
+                        pending_vram.reserve(touched.size());
+                        for (const auto& name : touched) {
+                            if (shadow.base_vram_ptrs.contains(name)) continue;
+                            const uint64_t nb = align_up(shadow.targets.at(name).bf16_bytes(), 256u);
+                            pending_vram.emplace(name, static_cast<uint8_t*>(slab->alloc(nb, 256u)));
+                        }
+                        pending_slab = std::move(slab);
+                    }
+                }
+            }
+        }
+
+        // 2-slot double-buffered pipeline: copy_stream streams base BF16 (via GDDR7 D2D when cached, or
+        // PCIe Gen5 H2D from the 2 MiB THP pinned shadow) overlapped with compute_stream LoRA merge + pack!
+        bool slot_busy[2]{false, false};
+        size_t idx = 0u;
         for (const auto& name : touched) {
             const auto& t = shadow.targets.at(name);
-            staging.reset();
-            auto* tmp = static_cast<uint16_t*>(staging.alloc(t.bf16_bytes(), 256));
-            const auto* src = static_cast<const uint8_t*>(shadow.base) + t.offset;
-            if (!cuda_copy_h2d_async(tmp, src, t.bf16_bytes(), nullptr, err) ||
-                !adapter.maybe_merge_gpu(tmp, name, t.rows, t.cols, staging, nullptr, err) || !t.pack(tmp, err)) {
-                // Part of the set is rewritten; the rest still holds the previous adapter.
+            const uint32_t slot = static_cast<uint32_t>(idx & 1u);
+            const kit::LoraPair* p = adapter.is_loaded() ? adapter.find(name) : nullptr;
+            auto fail_mid = [&]() -> bool {
+                (void) cuda_stream_sync(shadow.copy_stream, err);
+                (void) cuda_stream_sync(shadow.compute_stream, err);
                 shadow.active_lora_targets = touched;
                 lora_loaded = true;
                 err = "LoRA hot-swap failed mid-rewrite (weights are mixed; swap again or restart): " + err;
                 return false;
+            };
+
+            uint8_t* d_cached = nullptr;
+            if (auto it = shadow.base_vram_ptrs.find(name); it != shadow.base_vram_ptrs.end()) {
+                d_cached = it->second;
+            }
+            uint8_t* d_pending = nullptr;
+            if (!d_cached) {
+                if (auto it = pending_vram.find(name); it != pending_vram.end()) {
+                    d_pending = it->second;
+                }
+            }
+
+            if (d_cached != nullptr && p == nullptr) {
+                // Warm revert / untouched base target: immutable base BF16 is already in VRAM; pack read-only!
+                if (!t.pack(reinterpret_cast<const uint16_t*>(d_cached), shadow.compute_stream, err)) {
+                    return fail_mid();
+                }
+            } else {
+                if (d_pending != nullptr) {
+                    if (!shadow.base_arena.copy_h2d_async(d_pending, t.offset, t.bf16_bytes(),
+                                                          shadow.copy_stream, err)) {
+                        return fail_mid();
+                    }
+                }
+                const uint16_t* pack_src = nullptr;
+                if (p != nullptr) {
+                    if (slot_busy[slot]) {
+                        if (!cuda_stream_wait_event(shadow.copy_stream, shadow.ev_compute_done[slot], err)) {
+                            return fail_mid();
+                        }
+                    }
+                    const bool copy_ok = (d_cached != nullptr)
+                        ? cuda_copy_d2d_async(d_slot[slot], d_cached, t.bf16_bytes(), shadow.copy_stream, err)
+                        : (d_pending != nullptr)
+                              ? cuda_copy_d2d_async(d_slot[slot], d_pending, t.bf16_bytes(), shadow.copy_stream, err)
+                              : shadow.base_arena.copy_h2d_async(d_slot[slot], t.offset, t.bf16_bytes(),
+                                                                 shadow.copy_stream, err);
+                    if (!copy_ok ||
+                        !cuda_event_record(shadow.ev_h2d_done[slot], shadow.copy_stream, err) ||
+                        !cuda_stream_wait_event(shadow.compute_stream, shadow.ev_h2d_done[slot], err)) {
+                        return fail_mid();
+                    }
+                    const uint8_t* d_a =
+                        d_adp + sh_buf_off[p->a->shard_index] + (p->a->file_offset - sh_min[p->a->shard_index]);
+                    const uint8_t* d_b =
+                        d_adp + sh_buf_off[p->b->shard_index] + (p->b->file_offset - sh_min[p->b->shard_index]);
+                    if (!kit::lora_merge_bf16_inplace(d_slot[slot], d_a, p->a->dtype, d_b, p->b->dtype,
+                                                      t.rows, t.cols, p->rank, p->scale, shadow.compute_stream,
+                                                      err, p->b_row_offset)) {
+                        return fail_mid();
+                    }
+                    ++applied_pairs;
+                    pack_src = d_slot[slot];
+                } else if (d_pending != nullptr) {
+                    if (!cuda_event_record(shadow.ev_h2d_done[slot], shadow.copy_stream, err) ||
+                        !cuda_stream_wait_event(shadow.compute_stream, shadow.ev_h2d_done[slot], err)) {
+                        return fail_mid();
+                    }
+                    pack_src = reinterpret_cast<const uint16_t*>(d_pending);
+                } else {
+                    if (slot_busy[slot]) {
+                        if (!cuda_stream_wait_event(shadow.copy_stream, shadow.ev_compute_done[slot], err)) {
+                            return fail_mid();
+                        }
+                    }
+                    if (!shadow.base_arena.copy_h2d_async(d_slot[slot], t.offset, t.bf16_bytes(),
+                                                          shadow.copy_stream, err) ||
+                        !cuda_event_record(shadow.ev_h2d_done[slot], shadow.copy_stream, err) ||
+                        !cuda_stream_wait_event(shadow.compute_stream, shadow.ev_h2d_done[slot], err)) {
+                        return fail_mid();
+                    }
+                    pack_src = d_slot[slot];
+                }
+                if (!t.pack(pack_src, shadow.compute_stream, err)) return fail_mid();
+                if (pack_src == d_slot[slot]) {
+                    if (!cuda_event_record(shadow.ev_compute_done[slot], shadow.compute_stream, err)) {
+                        return fail_mid();
+                    }
+                    slot_busy[slot] = true;
+                }
+            }
+            ++idx;
+        }
+        if (!cuda_stream_sync(shadow.compute_stream, err)) return false;
+        if (pending_slab) {
+            shadow.base_vram_slabs.push_back(std::move(pending_slab));
+            for (const auto& kv : pending_vram) {
+                shadow.base_vram_ptrs.emplace(kv.first, kv.second);
             }
         }
-        // Reusing one staging buffer is safe: every copy, merge and pack is ordered on the default stream.
-        if (!cuda_stream_sync(nullptr, err)) return false;
-        staging.release();
+        ms_gpu = std::chrono::duration<double, std::milli>(Clock::now() - t_g0).count();
     }
 
     // 3. Publish the new state.
@@ -1328,17 +1719,21 @@ bool Qwen4Weights::hotswap_lora(const LoraSwapRequest& req,
     lora_rank = lora_loaded ? adapter.config().r : 0u;
     lora_alpha = lora_loaded ? adapter.config().lora_alpha : 0.0f;
     lora_effective_scale = lora_loaded ? adapter.default_effective_scale() : 0.0f;
-    lora_merged_pairs = static_cast<uint32_t>(adapter.applied_count());
+    lora_merged_pairs = applied_pairs;
     lora_total_pairs = static_cast<uint32_t>(adapter.pair_count());
     lora_base_model = lora_loaded ? adapter.config().base_model_name_or_path : std::string{};
-    lora_merge_sec = adapter.merge_sec();
+    lora_merge_sec = std::chrono::duration<double>(Clock::now() - start).count();
     adapter.close();
 
     out.swapped_tensors = static_cast<uint32_t>(touched.size());
     out.rank = lora_rank;
     out.effective_scale = lora_effective_scale;
-    out.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    out.elapsed_ms = lora_merge_sec * 1000.0;
     out.active_adapter_dir = lora_dir;
+    if (load_profile_enabled()) {
+        std::fprintf(stderr, "[lora-hotswap-prof] dir='%s' tensors=%u total=%.2fms (meta=%.2f pread=%.2f gpu=%.2f)\n",
+                     lora_dir.c_str(), out.swapped_tensors, out.elapsed_ms, ms_meta, ms_pread, ms_gpu);
+    }
     return true;
 }
 

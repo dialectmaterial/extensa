@@ -14,7 +14,7 @@ inline constexpr uint32_t kMaxBatchConcurrencyAllVram = 32u;
 inline constexpr uint32_t kMaxBatchConcurrencyHybrid = 4u;
 inline constexpr uint32_t kDefaultPrefillChunkTokens = 512u;
 inline constexpr uint32_t kDefaultGdnFp8MinConcurrency = 16u;
-inline constexpr uint32_t kDefaultW4A4BatchMinM = 16u;
+inline constexpr uint32_t kDefaultW4A4BatchMinM = 64u;
 // Each extra active FP16 GDN recurrent-state slot (~31.88 MiB) trades 20 cached MoE expert slots on hybrid 8 GB GPUs.
 inline constexpr uint32_t kElasticGdnExpertSlotsPerSeq = 20u;
 inline constexpr std::array<uint32_t, 7> kBatchGraphBuckets = {2u, 4u, 8u, 12u, 16u, 24u, 32u};

@@ -63,6 +63,33 @@ struct EngineStats {
     double prof_miss_dma_ms{0.0};
     double prof_moe_gpu_ms{0.0};
     double prof_lm_head_ms{0.0};
+    // Fine-grained multi-slot batch stage profile (populated only when set_profile(true))
+    struct BatchStageProfile {
+        uint64_t steps{0};
+        uint64_t unique_experts_total{0};
+        uint64_t moe_layers_total{0};
+        double h2d_pack_ms{0.0};
+        double slot0_fp8_conv_ms{0.0};
+        double ple_embed_ms{0.0};
+        double hc_norm_ms{0.0};
+        double hc_down_ms{0.0};
+        double hc_up_ms{0.0};
+        double hc_inject_ms{0.0};
+        double gdn_proj_ms{0.0};
+        double gdn_ab_ms{0.0};
+        double gdn_ragged_ms{0.0};
+        double gdn_out_ms{0.0};
+        double qsa_proj_ms{0.0};
+        double qsa_ragged_ms{0.0};
+        double qsa_out_ms{0.0};
+        double router_gate_ms{0.0};
+        double router_plan_ms{0.0};
+        double shared_exp_ms{0.0};
+        double routed_moe_ms{0.0};
+        double combine_norm_ms{0.0};
+        double final_hc_ms{0.0};
+        double lm_head_ms{0.0};
+    } batch_prof{};
     // DFlash2 speculative decoding counters
     uint64_t spec_rounds{0};
     uint64_t spec_drafted{0};

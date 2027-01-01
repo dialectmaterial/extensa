@@ -96,6 +96,13 @@ public:
     // Direct pread into dst (useful for tiny tensors without mmap'ing a whole 5 GB shard).
     bool read_tensor(const TensorInfo& t, void* dst, std::string& err) const;
 
+    // Direct pread of a contiguous byte range from shard_index into dst (zero mmap/page-fault overhead).
+    bool read_shard_range(uint32_t shard_index,
+                          uint64_t file_offset,
+                          uint64_t nbytes,
+                          void* dst,
+                          std::string& err) const;
+
     // Multi-threaded coalesced O_DIRECT shard reader (with automatic buffered pread / Win32 fallback).
     // Saturates PCIe NVMe + LUKS kcryptd with 0 OS page-cache bloat and handles arbitrary unaligned offsets.
     bool read_spans_parallel(uint32_t shard_index,

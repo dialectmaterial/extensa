@@ -909,6 +909,16 @@ w4a4_batched_dense_mxfp4_kernel(const uint8_t* __restrict__ x_fp4,
 // 4. Blackwell sm_120a Batched Grouped MoE NVFP4 GEMM (scale_vec::4X, TM=32)
 // =============================================================================
 
+__global__ void w4a4_batched_zero_f32_kernel(float* __restrict__ dst, uint32_t n) {
+    const uint32_t idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (idx + 3u < n) {
+        *reinterpret_cast<float4*>(dst + idx) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        for (uint32_t i = idx; i < n; ++i) dst[i] = 0.0f;
+    }
+    ::extensa::pdl_trigger();
+}
+
 __global__ void __launch_bounds__(256)
 build_batched_moe_tile_table_t32_kernel(const uint32_t* __restrict__ unique_off,
                                         const uint32_t* __restrict__ unique_cnt,
@@ -917,16 +927,17 @@ build_batched_moe_tile_table_t32_kernel(const uint32_t* __restrict__ unique_off,
                                         uint32_t max_tiles,
                                         int4* __restrict__ tiles_out,
                                         uint32_t* __restrict__ tiles_n_out) {
+    ::extensa::pdl_wait();
     __shared__ uint32_t s_warp_sum[8];
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
-    const uint32_t nu = num_unique_dev ? min(*num_unique_dev, max_unique) : max_unique;
+    const uint32_t nu = num_unique_dev ? min(detail::ld_coherent_u32(num_unique_dev), max_unique) : max_unique;
 
     uint32_t base_tile = 0u;
     for (uint32_t u_base = 0u; u_base < nu; u_base += 256u) {
         const uint32_t u = u_base + tid;
-        const uint32_t cnt = (u < nu) ? unique_cnt[u] : 0u;
+        const uint32_t cnt = (u < nu) ? detail::ld_coherent_u32(unique_cnt + u) : 0u;
         const uint32_t nt = (cnt + 31u) >> 5;
 
         uint32_t x = nt;
@@ -952,7 +963,7 @@ build_batched_moe_tile_table_t32_kernel(const uint32_t* __restrict__ unique_off,
         const uint32_t warp_excl = (warp > 0u) ? s_warp_sum[warp - 1u] : 0u;
         const uint32_t excl = base_tile + warp_excl + (x - nt);
         if (nt > 0u) {
-            const uint32_t off0 = unique_off[u];
+            const uint32_t off0 = detail::ld_coherent_u32(unique_off + u);
             for (uint32_t k = 0u; k < nt; ++k) {
                 const uint32_t idx = excl + k;
                 if (idx < max_tiles) {
@@ -971,6 +982,7 @@ build_batched_moe_tile_table_t32_kernel(const uint32_t* __restrict__ unique_off,
     if (tid == 0u) {
         *tiles_n_out = (base_tile < max_tiles) ? base_tile : max_tiles;
     }
+    ::extensa::pdl_trigger();
 }
 
 template <bool HasSoftcap, bool Sc6>
@@ -995,16 +1007,13 @@ w4a4_batched_moe_gate_up_t32_kernel(const uint8_t* const* __restrict__ unique_sl
                                     float gate_softcap,
                                     float up_softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
+    ::extensa::pdl_wait();
     const uint32_t ntiles_n = inter_size >> 6;  // inter_size / 64
-    const uint32_t tile_idx = blockIdx.x / ntiles_n;
-    if (tile_idx >= *tiles_n) return;
-
-    const int4 tile = tiles[tile_idx];
-    const uint32_t u_idx = static_cast<uint32_t>(tile.x);
-    const uint32_t pb = static_cast<uint32_t>(tile.y);
-    const int n = tile.z;
-    const uint32_t n_tile = blockIdx.x - tile_idx * ntiles_n;
-    const uint32_t m0 = n_tile * 64u;
+    const uint32_t total_work = detail::ld_coherent_u32(tiles_n) * ntiles_n;
+    if (blockIdx.x >= total_work) {
+        ::extensa::pdl_trigger();
+        return;
+    }
 
     struct PipeSmem {
         alignas(128) unsigned char a[2][32 * 64];     //  4096 B
@@ -1032,207 +1041,220 @@ w4a4_batched_moe_gate_up_t32_kernel(const uint8_t* const* __restrict__ unique_sl
     const int wm = warp >> 2;  // 0..1 -> 16 tokens/warp
     const int wn = warp & 3;   // 0..1 = Gate [0..63], 2..3 = Up [0..63]
 
-    if (tid < n) {
-        const uint32_t tok = pair_tok[pb + static_cast<uint32_t>(tid)];
-        s_tok[tid] = tok;
-        s_a_rs[tid] = __ldg(x_rs + tok);
-    }
-    __syncthreads();
-
     const uint32_t code_row = batched_opaque_u32(hidden_size >> 1);
     const uint32_t scale_row = batched_opaque_u32(hidden_size >> 4);
     const uint32_t scale_row_sc6 = batched_opaque_u32(((hidden_size >> 4) * 3u) >> 2);
     const int ks_total = static_cast<int>(hidden_size >> 7);
 
-    const uint8_t* slot = unique_slots[u_idx];
-    const uint32_t sc6_bases = Sc6 ? *reinterpret_cast<const uint32_t*>(slot + meta_off + 28u) : 0u;
-    const uint32_t g_base = sc6_bases & 0xFFu;
-    const uint32_t u_base = (sc6_bases >> 8) & 0xFFu;
-    const uint8_t* wg_tile = slot + gate_data_off + static_cast<size_t>(m0) * code_row;
-    const uint8_t* wu_tile = slot + up_data_off + static_cast<size_t>(m0) * code_row;
-    const uint8_t* sg_tile = slot + gate_scale_off + static_cast<size_t>(m0) * (Sc6 ? scale_row_sc6 : scale_row);
-    const uint8_t* su_tile = slot + up_scale_off + static_cast<size_t>(m0) * (Sc6 ? scale_row_sc6 : scale_row);
-
     const int ar = tid >> 2;  // 0..63
     const int ac = tid & 3;   // 0..3
-    const uint32_t src_a = (ar < n) ? s_tok[ar] : 0u;
-    const int ab = (ar < n) ? 16 : 0;
-    const uint32_t sc_a_src = (tid < 32 && tid < n) ? s_tok[tid] : 0u;
-    const int sc_a_b = (tid < 32 && tid < n) ? 8 : 0;
     const uint64_t pol_first = l2::policy<l2::Evict::first>();
     const uint64_t pol_none = 0ull;
-
-    auto stage_tile = [&](int stage, int ks) {
-        unsigned char* as_p = smem.pipe.a[stage];
-        unsigned char* ws_p = smem.pipe.w[stage];
-        unsigned char* scas = smem.pipe.sca[stage];
-        unsigned char* scws = smem.pipe.scw[stage];
-        const size_t koff = static_cast<size_t>(ks) * 64u + static_cast<size_t>(ac) * 16u;
-        if (ar < 32) {
-            l2::cp_async16_z<l2::Evict::none>(
-                as_p + batched_swz64(ar, ac), x_c + static_cast<size_t>(src_a) * code_row + koff, ab, pol_none);
-        }
-        l2::cp_async16<l2::Evict::first>(
-            ws_p + batched_swz64(ar, ac), wg_tile + static_cast<size_t>(ar) * code_row + koff, pol_first);
-        l2::cp_async16<l2::Evict::first>(
-            ws_p + batched_swz64(ar + 64, ac), wu_tile + static_cast<size_t>(ar) * code_row + koff, pol_first);
-        if (tid < 32) {
-            batched_cp_async8(scas + tid * 8,
-                              x_s + static_cast<size_t>(sc_a_src) * scale_row + static_cast<size_t>(ks) * 8u, sc_a_b);
-        } else if (tid >= 128 && tid < 192) {
-            const int r = tid - 128;
-            if constexpr (Sc6) {
-                *reinterpret_cast<uint2*>(scws + r * 8) =
-                    batched_sc6_load_8_u2(sg_tile + static_cast<size_t>(r) * scale_row_sc6 + static_cast<size_t>(ks) * 6u,
-                                          g_base);
-            } else {
-                batched_cp_async8(scws + r * 8,
-                                  sg_tile + static_cast<size_t>(r) * scale_row + static_cast<size_t>(ks) * 8u, 8);
-            }
-        } else if (tid >= 192) {
-            const int r = tid - 192;
-            if constexpr (Sc6) {
-                *reinterpret_cast<uint2*>(scws + (r + 64) * 8) =
-                    batched_sc6_load_8_u2(su_tile + static_cast<size_t>(r) * scale_row_sc6 + static_cast<size_t>(ks) * 6u,
-                                          u_base);
-            } else {
-                batched_cp_async8(scws + (r + 64) * 8,
-                                  su_tile + static_cast<size_t>(r) * scale_row + static_cast<size_t>(ks) * 8u, 8);
-            }
-        }
-        batched_cp_commit();
-    };
-
-    stage_tile(0, 0);
-    if (ks_total > 1) stage_tile(1, 1);
-
-    float acc[4][4] = {};
     const int wm_base = wm * 16;
     const int wn_base = wn * 32;
-    const bool m_valid = (wm_base < n);
     const int sa_row = wm_base + mg + (mc & 1) * 8;
     const int sb_row = wn_base + mc * 8 + mg;
 
 #pragma unroll 1
-    for (int ks = 0; ks < ks_total; ++ks) {
-        const int stage = ks & 1;
-        if (ks + 1 < ks_total) batched_cp_wait<1>();
-        else batched_cp_wait<0>();
+    for (uint32_t work = blockIdx.x; work < total_work; work += gridDim.x) {
+        const uint32_t tile_idx = work / ntiles_n;
+        const uint32_t n_tile = work - tile_idx * ntiles_n;
+        const int4 tile = tiles[tile_idx];
+        const uint32_t u_idx = static_cast<uint32_t>(tile.x);
+        const uint32_t pb = static_cast<uint32_t>(tile.y);
+        const int n = tile.z;
+        const uint32_t m0 = n_tile * 64u;
+
+        if (tid < n) {
+            const uint32_t tok = detail::ld_coherent_u32(pair_tok + pb + static_cast<uint32_t>(tid));
+            s_tok[tid] = tok;
+            s_a_rs[tid] = detail::ld_coherent_f32(x_rs + tok);
+        }
         __syncthreads();
+
+        const uint8_t* slot = unique_slots[u_idx];
+        const uint32_t sc6_bases = Sc6 ? *reinterpret_cast<const uint32_t*>(slot + meta_off + 28u) : 0u;
+        const uint32_t g_base = sc6_bases & 0xFFu;
+        const uint32_t u_base = (sc6_bases >> 8) & 0xFFu;
+        const uint8_t* wg_tile = slot + gate_data_off + static_cast<size_t>(m0) * code_row;
+        const uint8_t* wu_tile = slot + up_data_off + static_cast<size_t>(m0) * code_row;
+        const uint8_t* sg_tile = slot + gate_scale_off + static_cast<size_t>(m0) * (Sc6 ? scale_row_sc6 : scale_row);
+        const uint8_t* su_tile = slot + up_scale_off + static_cast<size_t>(m0) * (Sc6 ? scale_row_sc6 : scale_row);
+
+        const uint32_t src_a = (ar < n) ? s_tok[ar] : 0u;
+        const int ab = (ar < n) ? 16 : 0;
+        const uint32_t sc_a_src = (tid < 32 && tid < n) ? s_tok[tid] : 0u;
+        const int sc_a_b = (tid < 32 && tid < n) ? 8 : 0;
+
+        auto stage_tile = [&](int stage, int ks) {
+            unsigned char* as_p = smem.pipe.a[stage];
+            unsigned char* ws_p = smem.pipe.w[stage];
+            unsigned char* scas = smem.pipe.sca[stage];
+            unsigned char* scws = smem.pipe.scw[stage];
+            const size_t koff = static_cast<size_t>(ks) * 64u + static_cast<size_t>(ac) * 16u;
+            if (ar < 32) {
+                l2::cp_async16_z<l2::Evict::none>(
+                    as_p + batched_swz64(ar, ac), x_c + static_cast<size_t>(src_a) * code_row + koff, ab, pol_none);
+            }
+            l2::cp_async16<l2::Evict::first>(
+                ws_p + batched_swz64(ar, ac), wg_tile + static_cast<size_t>(ar) * code_row + koff, pol_first);
+            l2::cp_async16<l2::Evict::first>(
+                ws_p + batched_swz64(ar + 64, ac), wu_tile + static_cast<size_t>(ar) * code_row + koff, pol_first);
+            if (tid < 32) {
+                batched_cp_async8(scas + tid * 8,
+                                  x_s + static_cast<size_t>(sc_a_src) * scale_row + static_cast<size_t>(ks) * 8u, sc_a_b);
+            } else if (tid >= 128 && tid < 192) {
+                const int r = tid - 128;
+                if constexpr (Sc6) {
+                    *reinterpret_cast<uint2*>(scws + r * 8) =
+                        batched_sc6_load_8_u2(sg_tile + static_cast<size_t>(r) * scale_row_sc6 + static_cast<size_t>(ks) * 6u,
+                                              g_base);
+                } else {
+                    batched_cp_async8(scws + r * 8,
+                                      sg_tile + static_cast<size_t>(r) * scale_row + static_cast<size_t>(ks) * 8u, 8);
+                }
+            } else if (tid >= 192) {
+                const int r = tid - 192;
+                if constexpr (Sc6) {
+                    *reinterpret_cast<uint2*>(scws + (r + 64) * 8) =
+                        batched_sc6_load_8_u2(su_tile + static_cast<size_t>(r) * scale_row_sc6 + static_cast<size_t>(ks) * 6u,
+                                              u_base);
+                } else {
+                    batched_cp_async8(scws + (r + 64) * 8,
+                                      su_tile + static_cast<size_t>(r) * scale_row + static_cast<size_t>(ks) * 8u, 8);
+                }
+            }
+            batched_cp_commit();
+        };
+
+        stage_tile(0, 0);
+        if (ks_total > 1) stage_tile(1, 1);
+
+        float acc[4][4] = {};
+        const bool m_valid = (wm_base < n);
+
+#pragma unroll 1
+        for (int ks = 0; ks < ks_total; ++ks) {
+            const int stage = ks & 1;
+            if (ks + 1 < ks_total) batched_cp_wait<1>();
+            else batched_cp_wait<0>();
+            __syncthreads();
+
+            if (m_valid) {
+                const unsigned char* as_p = smem.pipe.a[stage];
+                const unsigned char* ws_p = smem.pipe.w[stage];
+                const unsigned char* scas = smem.pipe.sca[stage];
+                const unsigned char* scws = smem.pipe.scw[stage];
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    const uint32_t sfa = *reinterpret_cast<const uint32_t*>(scas + sa_row * 8 + kk * 4);
+                    const uint32_t sfb = *reinterpret_cast<const uint32_t*>(scws + sb_row * 8 + kk * 4);
+                    unsigned a0, a1, a2, a3;
+                    batched_ldmatrix_x4(a0, a1, a2, a3,
+                                        batched_smem_u32(as_p + batched_swz64(wm_base + (lane & 15), kk * 2 + (lane >> 4))));
+                    unsigned b_reg[4][2];
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int br = wn_base + nt * 8 + (lane & 7);
+                        const int bseg = kk * 2 + ((lane >> 3) & 1);
+                        batched_ldmatrix_x2(b_reg[nt][0], b_reg[nt][1],
+                                            batched_smem_u32(ws_p + batched_swz64(br, bseg)));
+                    }
+                    batched_mma_nvfp4_4x<0, 0>(acc[0][0], acc[0][1], acc[0][2], acc[0][3],
+                                               a0, a1, a2, a3, b_reg[0][0], b_reg[0][1], sfa, sfb);
+                    batched_mma_nvfp4_4x<0, 1>(acc[1][0], acc[1][1], acc[1][2], acc[1][3],
+                                               a0, a1, a2, a3, b_reg[1][0], b_reg[1][1], sfa, sfb);
+                    batched_mma_nvfp4_4x<0, 2>(acc[2][0], acc[2][1], acc[2][2], acc[2][3],
+                                               a0, a1, a2, a3, b_reg[2][0], b_reg[2][1], sfa, sfb);
+                    batched_mma_nvfp4_4x<0, 3>(acc[3][0], acc[3][1], acc[3][2], acc[3][3],
+                                               a0, a1, a2, a3, b_reg[3][0], b_reg[3][1], sfa, sfb);
+                }
+            }
+
+            __syncthreads();
+            if (ks + 2 < ks_total) {
+                stage_tile(stage, ks + 2);
+            }
+        }
+
+        const auto* meta = reinterpret_cast<const detail::ExpertMetaPod*>(slot + meta_off);
+        const bool is_up = (wn >= 2);
+        const float w_s2 = is_up ? meta->up_weight_scale2 : meta->gate_weight_scale2;
+        const int col_base = (wn & 1) * 32;
+        float (*dst_mat)[68] = is_up ? smem.epi.up : smem.epi.gate;
 
         if (m_valid) {
-            const unsigned char* as_p = smem.pipe.a[stage];
-            const unsigned char* ws_p = smem.pipe.w[stage];
-            const unsigned char* scas = smem.pipe.sca[stage];
-            const unsigned char* scws = smem.pipe.scw[stage];
 #pragma unroll
-            for (int kk = 0; kk < 2; ++kk) {
-                const uint32_t sfa = *reinterpret_cast<const uint32_t*>(scas + sa_row * 8 + kk * 4);
-                const uint32_t sfb = *reinterpret_cast<const uint32_t*>(scws + sb_row * 8 + kk * 4);
-                unsigned a0, a1, a2, a3;
-                batched_ldmatrix_x4(a0, a1, a2, a3,
-                                    batched_smem_u32(as_p + batched_swz64(wm_base + (lane & 15), kk * 2 + (lane >> 4))));
-                unsigned b_reg[4][2];
+            for (int rhalf = 0; rhalf < 2; ++rhalf) {
+                const int loc_r = wm_base + mg + rhalf * 8;
+                if (loc_r >= n) continue;
+                const float sc = w_s2 * s_a_rs[loc_r];
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
-                    const int br = wn_base + nt * 8 + (lane & 7);
-                    const int bseg = kk * 2 + ((lane >> 3) & 1);
-                    batched_ldmatrix_x2(b_reg[nt][0], b_reg[nt][1],
-                                        batched_smem_u32(ws_p + batched_swz64(br, bseg)));
+                    const int cl = col_base + nt * 8 + mc * 2;
+                    dst_mat[loc_r][cl] = acc[nt][2 * rhalf] * sc;
+                    dst_mat[loc_r][cl + 1] = acc[nt][2 * rhalf + 1] * sc;
                 }
-                batched_mma_nvfp4_4x<0, 0>(acc[0][0], acc[0][1], acc[0][2], acc[0][3],
-                                           a0, a1, a2, a3, b_reg[0][0], b_reg[0][1], sfa, sfb);
-                batched_mma_nvfp4_4x<0, 1>(acc[1][0], acc[1][1], acc[1][2], acc[1][3],
-                                           a0, a1, a2, a3, b_reg[1][0], b_reg[1][1], sfa, sfb);
-                batched_mma_nvfp4_4x<0, 2>(acc[2][0], acc[2][1], acc[2][2], acc[2][3],
-                                           a0, a1, a2, a3, b_reg[2][0], b_reg[2][1], sfa, sfb);
-                batched_mma_nvfp4_4x<0, 3>(acc[3][0], acc[3][1], acc[3][2], acc[3][3],
-                                           a0, a1, a2, a3, b_reg[3][0], b_reg[3][1], sfa, sfb);
             }
         }
-
         __syncthreads();
-        if (ks + 2 < ks_total) {
-            stage_tile(stage, ks + 2);
-        }
-    }
 
-    const auto* meta = reinterpret_cast<const detail::ExpertMetaPod*>(slot + meta_off);
-    const bool is_up = (wn >= 2);
-    const float w_s2 = is_up ? meta->up_weight_scale2 : meta->gate_weight_scale2;
-    const int col_base = (wn & 1) * 32;
-    float (*dst_mat)[68] = is_up ? smem.epi.up : smem.epi.gate;
-
-    if (m_valid) {
+        if (tid < 128) {
+            const int q_row = tid >> 2;
+            const int q_grp = tid & 3;
+            float v[16];
+            float bmax = 0.0f;
+            if (q_row < n) {
+                const float4* g4 = reinterpret_cast<const float4*>(&smem.epi.gate[q_row][q_grp * 16]);
+                const float4* u4 = reinterpret_cast<const float4*>(&smem.epi.up[q_row][q_grp * 16]);
 #pragma unroll
-        for (int rhalf = 0; rhalf < 2; ++rhalf) {
-            const int loc_r = wm_base + mg + rhalf * 8;
-            if (loc_r >= n) continue;
-            const float sc = w_s2 * s_a_rs[loc_r];
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int cl = col_base + nt * 8 + mc * 2;
-                dst_mat[loc_r][cl] = acc[nt][2 * rhalf] * sc;
-                dst_mat[loc_r][cl + 1] = acc[nt][2 * rhalf + 1] * sc;
-            }
-        }
-    }
-    __syncthreads();
-
-    // Warps 0..3 (128 threads = 32 rows x 4 groups of 16) apply SwiGLU + quantize to NVFP4.
-    if (tid < 128) {
-        const int q_row = tid >> 2;
-        const int q_grp = tid & 3;
-        float v[16];
-        float bmax = 0.0f;
-        if (q_row < n) {
-            const float4* g4 = reinterpret_cast<const float4*>(&smem.epi.gate[q_row][q_grp * 16]);
-            const float4* u4 = reinterpret_cast<const float4*>(&smem.epi.up[q_row][q_grp * 16]);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float4 gf = g4[j];
-                const float4 uf = u4[j];
-                float r0, r1, r2, r3;
-                if constexpr (HasSoftcap) {
-                    r0 = detail::gated_swiglu_act(gf.x, uf.x, gate_softcap, up_softcap);
-                    r1 = detail::gated_swiglu_act(gf.y, uf.y, gate_softcap, up_softcap);
-                    r2 = detail::gated_swiglu_act(gf.z, uf.z, gate_softcap, up_softcap);
-                    r3 = detail::gated_swiglu_act(gf.w, uf.w, gate_softcap, up_softcap);
-                } else {
-                    r0 = (gf.x / (1.0f + expf(-gf.x))) * uf.x;
-                    r1 = (gf.y / (1.0f + expf(-gf.y))) * uf.y;
-                    r2 = (gf.z / (1.0f + expf(-gf.z))) * uf.z;
-                    r3 = (gf.w / (1.0f + expf(-gf.w))) * uf.w;
+                for (int j = 0; j < 4; ++j) {
+                    const float4 gf = g4[j];
+                    const float4 uf = u4[j];
+                    float r0, r1, r2, r3;
+                    if constexpr (HasSoftcap) {
+                        r0 = detail::gated_swiglu_act(gf.x, uf.x, gate_softcap, up_softcap);
+                        r1 = detail::gated_swiglu_act(gf.y, uf.y, gate_softcap, up_softcap);
+                        r2 = detail::gated_swiglu_act(gf.z, uf.z, gate_softcap, up_softcap);
+                        r3 = detail::gated_swiglu_act(gf.w, uf.w, gate_softcap, up_softcap);
+                    } else {
+                        r0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
+                        r1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
+                        r2 = (gf.z / (1.0f + __expf(-gf.z))) * uf.z;
+                        r3 = (gf.w / (1.0f + __expf(-gf.w))) * uf.w;
+                    }
+                    v[j * 4 + 0] = r0;
+                    v[j * 4 + 1] = r1;
+                    v[j * 4 + 2] = r2;
+                    v[j * 4 + 3] = r3;
+                    bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(r0), fabsf(r1)), fmaxf(fabsf(r2), fabsf(r3))));
                 }
-                v[j * 4 + 0] = r0;
-                v[j * 4 + 1] = r1;
-                v[j * 4 + 2] = r2;
-                v[j * 4 + 3] = r3;
-                bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(r0), fabsf(r1)), fmaxf(fabsf(r2), fabsf(r3))));
+            }
+            float bmax64 = bmax;
+            bmax64 = fmaxf(bmax64, __shfl_xor_sync(0xffffffffu, bmax64, 1));
+            bmax64 = fmaxf(bmax64, __shfl_xor_sync(0xffffffffu, bmax64, 2));
+            const float s2_blk = (bmax64 > 0.0f) ? (bmax64 / (6.0f * 240.0f)) : 0.0f;
+
+            uint8_t sh = 0u;
+            if (q_row < n) {
+                const size_t p = static_cast<size_t>(pb + static_cast<uint32_t>(q_row));
+                const size_t coff = p * (inter_size >> 1) + (m0 >> 1) + static_cast<size_t>(q_grp) * 8u;
+                batched_quant_block16_46(v, bmax, s2_blk, inter_c + coff, sh);
+            }
+            const uint32_t sh0 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sh), (lane & ~3) | 0);
+            const uint32_t sh1 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sh), (lane & ~3) | 1);
+            const uint32_t sh2 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sh), (lane & ~3) | 2);
+            const uint32_t sh3 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sh), (lane & ~3) | 3);
+            if (q_row < n && q_grp == 0) {
+                const size_t p = static_cast<size_t>(pb + static_cast<uint32_t>(q_row));
+                const size_t soff = p * (inter_size >> 4) + (m0 >> 4);
+                *reinterpret_cast<uint32_t*>(inter_s + soff) = sh0 | (sh1 << 8) | (sh2 << 16) | (sh3 << 24);
+                inter_s2_blk[p * (inter_size >> 6) + n_tile] = s2_blk;
             }
         }
-        float bmax64 = bmax;
-        bmax64 = fmaxf(bmax64, __shfl_xor_sync(0xffffffffu, bmax64, 1));
-        bmax64 = fmaxf(bmax64, __shfl_xor_sync(0xffffffffu, bmax64, 2));
-        const float s2_blk = (bmax64 > 0.0f) ? (bmax64 / (6.0f * 240.0f)) : 0.0f;
-
-        uint8_t sh = 0u;
-        if (q_row < n) {
-            const size_t p = static_cast<size_t>(pb + static_cast<uint32_t>(q_row));
-            const size_t coff = p * (inter_size >> 1) + (m0 >> 1) + static_cast<size_t>(q_grp) * 8u;
-            batched_quant_block16_46(v, bmax, s2_blk, inter_c + coff, sh);
-        }
-        const uint32_t sh0 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sh), (lane & ~3) | 0);
-        const uint32_t sh1 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sh), (lane & ~3) | 1);
-        const uint32_t sh2 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sh), (lane & ~3) | 2);
-        const uint32_t sh3 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sh), (lane & ~3) | 3);
-        if (q_row < n && q_grp == 0) {
-            const size_t p = static_cast<size_t>(pb + static_cast<uint32_t>(q_row));
-            const size_t soff = p * (inter_size >> 4) + (m0 >> 4);
-            *reinterpret_cast<uint32_t*>(inter_s + soff) = sh0 | (sh1 << 8) | (sh2 << 16) | (sh3 << 24);
-            inter_s2_blk[p * (inter_size >> 6) + n_tile] = s2_blk;
-        }
+        if (work + gridDim.x < total_work) __syncthreads();
     }
+    ::extensa::pdl_trigger();
 #else
     (void)unique_slots; (void)pair_tok; (void)tiles; (void)tiles_n;
     (void)x_c; (void)x_s; (void)x_rs; (void)inter_c; (void)inter_s; (void)inter_s2_blk;
@@ -1260,16 +1282,13 @@ w4a4_batched_moe_down_accum_t32_kernel(const uint8_t* const* __restrict__ unique
                                        uint64_t down_scale_off,
                                        uint64_t meta_off) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
+    ::extensa::pdl_wait();
     const uint32_t ntiles_n = hidden_size >> 7;  // hidden_size / 128
-    const uint32_t tile_idx = blockIdx.x / ntiles_n;
-    if (tile_idx >= *tiles_n) return;
-
-    const int4 tile = tiles[tile_idx];
-    const uint32_t u_idx = static_cast<uint32_t>(tile.x);
-    const uint32_t pb = static_cast<uint32_t>(tile.y);
-    const int n = tile.z;
-    const uint32_t n_tile = blockIdx.x - tile_idx * ntiles_n;
-    const uint32_t n0 = n_tile * 128u;
+    const uint32_t total_work = detail::ld_coherent_u32(tiles_n) * ntiles_n;
+    if (blockIdx.x >= total_work) {
+        ::extensa::pdl_trigger();
+        return;
+    }
 
     struct PipeSmem {
         alignas(128) unsigned char a[2][32 * 64];     //  4096 B
@@ -1297,154 +1316,168 @@ w4a4_batched_moe_down_accum_t32_kernel(const uint8_t* const* __restrict__ unique
     const int wm = warp >> 2;  // 0..1 -> 16 tokens/warp
     const int wn = warp & 3;   // 0..3 -> 32 hidden cols/warp
 
-    const uint8_t* slot = unique_slots[u_idx];
-    const auto* meta = reinterpret_cast<const detail::ExpertMetaPod*>(slot + meta_off);
-    const float d_sc2 = meta->down_weight_scale2;
-    if (tid < n) {
-        const uint32_t p = pb + static_cast<uint32_t>(tid);
-        s_tok[tid] = pair_tok[p];
-        s_w[tid] = pair_w[p] * d_sc2;
-    }
-    __syncthreads();
-
     const uint32_t code_row = batched_opaque_u32(inter_size >> 1);
     const uint32_t scale_row = batched_opaque_u32(inter_size >> 4);
     const uint32_t scale_row_sc6 = batched_opaque_u32(((inter_size >> 4) * 3u) >> 2);
     const uint32_t num_k64 = batched_opaque_u32(inter_size >> 6);
     const int ks_total = static_cast<int>(inter_size >> 7);
 
-    const uint32_t sc6_bases = Sc6 ? *reinterpret_cast<const uint32_t*>(slot + meta_off + 28u) : 0u;
-    const uint32_t d_base = (sc6_bases >> 16) & 0xFFu;
-    const uint8_t* w_code_tile = slot + down_data_off + static_cast<size_t>(n0) * code_row;
-    const uint8_t* w_scale_tile = slot + down_scale_off + static_cast<size_t>(n0) * (Sc6 ? scale_row_sc6 : scale_row);
-
     const int ar = tid >> 2;  // 0..63
     const int ac = tid & 3;   // 0..3
-    const uint32_t src_p = (ar < n) ? (pb + static_cast<uint32_t>(ar)) : pb;
-    const int ab = (ar < n) ? 16 : 0;
-    const uint32_t sc_a_p = (tid < 32 && tid < n) ? (pb + static_cast<uint32_t>(tid)) : pb;
-    const int sc_a_b = (tid < 32 && tid < n) ? 8 : 0;
     const int sc_w_r = tid - 128;
     const uint64_t pol_first = l2::policy<l2::Evict::first>();
     const uint64_t pol_none = 0ull;
-
-    auto stage_tile = [&](int stage, int ks) {
-        unsigned char* as_p = smem.pipe.a[stage];
-        unsigned char* ws_p = smem.pipe.w[stage];
-        unsigned char* scas = smem.pipe.sca[stage];
-        unsigned char* scws = smem.pipe.scw[stage];
-        const size_t koff = static_cast<size_t>(ks) * 64u + static_cast<size_t>(ac) * 16u;
-        if (ar < 32) {
-            l2::cp_async16_z<l2::Evict::none>(
-                as_p + batched_swz64(ar, ac), inter_c + static_cast<size_t>(src_p) * code_row + koff, ab, pol_none);
-        }
-        l2::cp_async16<l2::Evict::first>(
-            ws_p + batched_swz64(ar, ac), w_code_tile + static_cast<size_t>(ar) * code_row + koff, pol_first);
-        l2::cp_async16<l2::Evict::first>(
-            ws_p + batched_swz64(ar + 64, ac), w_code_tile + static_cast<size_t>(ar + 64) * code_row + koff, pol_first);
-        if (tid < 32) {
-            batched_cp_async8(scas + tid * 8,
-                              inter_s + static_cast<size_t>(sc_a_p) * scale_row + static_cast<size_t>(ks) * 8u, sc_a_b);
-            batched_cp_async8(&smem.pipe.s2_blk[stage][tid][0],
-                              inter_s2_blk + static_cast<size_t>(sc_a_p) * num_k64 + static_cast<size_t>(ks) * 2u,
-                              sc_a_b);
-        } else if (sc_w_r >= 0) {
-            if constexpr (Sc6) {
-                *reinterpret_cast<uint2*>(scws + sc_w_r * 8) =
-                    batched_sc6_load_8_u2(
-                        w_scale_tile + static_cast<size_t>(sc_w_r) * scale_row_sc6 + static_cast<size_t>(ks) * 6u,
-                        d_base);
-            } else {
-                batched_cp_async8(scws + sc_w_r * 8,
-                                  w_scale_tile + static_cast<size_t>(sc_w_r) * scale_row + static_cast<size_t>(ks) * 8u,
-                                  8);
-            }
-        }
-        batched_cp_commit();
-    };
-
-    stage_tile(0, 0);
-    if (ks_total > 1) stage_tile(1, 1);
-
-    float acc[4][4] = {};
     const int wm_base = wm * 16;
     const int wn_base = wn * 32;
-    const bool m_valid = (wm_base < n);
     const int sa_row = wm_base + mg + (mc & 1) * 8;
     const int sb_row = wn_base + mc * 8 + mg;
 
 #pragma unroll 1
-    for (int ks = 0; ks < ks_total; ++ks) {
-        const int stage = ks & 1;
-        if (ks + 1 < ks_total) batched_cp_wait<1>();
-        else batched_cp_wait<0>();
+    for (uint32_t work = blockIdx.x; work < total_work; work += gridDim.x) {
+        const uint32_t tile_idx = work / ntiles_n;
+        const uint32_t n_tile = work - tile_idx * ntiles_n;
+        const int4 tile = tiles[tile_idx];
+        const uint32_t u_idx = static_cast<uint32_t>(tile.x);
+        const uint32_t pb = static_cast<uint32_t>(tile.y);
+        const int n = tile.z;
+        const uint32_t n0 = n_tile * 128u;
+
+        const uint8_t* slot = unique_slots[u_idx];
+        const auto* meta = reinterpret_cast<const detail::ExpertMetaPod*>(slot + meta_off);
+        const float d_sc2 = meta->down_weight_scale2;
+        if (tid < n) {
+            const uint32_t p = pb + static_cast<uint32_t>(tid);
+            s_tok[tid] = detail::ld_coherent_u32(pair_tok + p);
+            s_w[tid] = detail::ld_coherent_f32(pair_w + p) * d_sc2;
+        }
         __syncthreads();
+
+        const uint32_t sc6_bases = Sc6 ? *reinterpret_cast<const uint32_t*>(slot + meta_off + 28u) : 0u;
+        const uint32_t d_base = (sc6_bases >> 16) & 0xFFu;
+        const uint8_t* w_code_tile = slot + down_data_off + static_cast<size_t>(n0) * code_row;
+        const uint8_t* w_scale_tile = slot + down_scale_off + static_cast<size_t>(n0) * (Sc6 ? scale_row_sc6 : scale_row);
+
+        const uint32_t src_p = (ar < n) ? (pb + static_cast<uint32_t>(ar)) : pb;
+        const int ab = (ar < n) ? 16 : 0;
+        const uint32_t sc_a_p = (tid < 32 && tid < n) ? (pb + static_cast<uint32_t>(tid)) : pb;
+        const int sc_a_b = (tid < 32 && tid < n) ? 8 : 0;
+
+        auto stage_tile = [&](int stage, int ks) {
+            unsigned char* as_p = smem.pipe.a[stage];
+            unsigned char* ws_p = smem.pipe.w[stage];
+            unsigned char* scas = smem.pipe.sca[stage];
+            unsigned char* scws = smem.pipe.scw[stage];
+            const size_t koff = static_cast<size_t>(ks) * 64u + static_cast<size_t>(ac) * 16u;
+            if (ar < 32) {
+                l2::cp_async16_z<l2::Evict::none>(
+                    as_p + batched_swz64(ar, ac), inter_c + static_cast<size_t>(src_p) * code_row + koff, ab, pol_none);
+            }
+            l2::cp_async16<l2::Evict::first>(
+                ws_p + batched_swz64(ar, ac), w_code_tile + static_cast<size_t>(ar) * code_row + koff, pol_first);
+            l2::cp_async16<l2::Evict::first>(
+                ws_p + batched_swz64(ar + 64, ac), w_code_tile + static_cast<size_t>(ar + 64) * code_row + koff, pol_first);
+            if (tid < 32) {
+                batched_cp_async8(scas + tid * 8,
+                                  inter_s + static_cast<size_t>(sc_a_p) * scale_row + static_cast<size_t>(ks) * 8u, sc_a_b);
+                batched_cp_async8(&smem.pipe.s2_blk[stage][tid][0],
+                                  inter_s2_blk + static_cast<size_t>(sc_a_p) * num_k64 + static_cast<size_t>(ks) * 2u,
+                                  sc_a_b);
+            } else if (sc_w_r >= 0) {
+                if constexpr (Sc6) {
+                    *reinterpret_cast<uint2*>(scws + sc_w_r * 8) =
+                        batched_sc6_load_8_u2(
+                            w_scale_tile + static_cast<size_t>(sc_w_r) * scale_row_sc6 + static_cast<size_t>(ks) * 6u,
+                            d_base);
+                } else {
+                    batched_cp_async8(scws + sc_w_r * 8,
+                                      w_scale_tile + static_cast<size_t>(sc_w_r) * scale_row + static_cast<size_t>(ks) * 8u,
+                                      8);
+                }
+            }
+            batched_cp_commit();
+        };
+
+        stage_tile(0, 0);
+        if (ks_total > 1) stage_tile(1, 1);
+
+        float acc[4][4] = {};
+        const bool m_valid = (wm_base < n);
+
+#pragma unroll 1
+        for (int ks = 0; ks < ks_total; ++ks) {
+            const int stage = ks & 1;
+            if (ks + 1 < ks_total) batched_cp_wait<1>();
+            else batched_cp_wait<0>();
+            __syncthreads();
+
+            if (m_valid) {
+                const unsigned char* as_p = smem.pipe.a[stage];
+                const unsigned char* ws_p = smem.pipe.w[stage];
+                const unsigned char* scas = smem.pipe.sca[stage];
+                const unsigned char* scws = smem.pipe.scw[stage];
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    const uint32_t sfa = *reinterpret_cast<const uint32_t*>(scas + sa_row * 8 + kk * 4);
+                    const uint32_t sfb = *reinterpret_cast<const uint32_t*>(scws + sb_row * 8 + kk * 4);
+                    const float s2_0 = smem.pipe.s2_blk[stage][wm_base + mg][kk];
+                    const float s2_1 = smem.pipe.s2_blk[stage][wm_base + mg + 8][kk];
+
+                    unsigned a0, a1, a2, a3;
+                    batched_ldmatrix_x4(a0, a1, a2, a3,
+                                        batched_smem_u32(as_p + batched_swz64(wm_base + (lane & 15), kk * 2 + (lane >> 4))));
+                    unsigned b_reg[4][2];
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int br = wn_base + nt * 8 + (lane & 7);
+                        const int bseg = kk * 2 + ((lane >> 3) & 1);
+                        batched_ldmatrix_x2(b_reg[nt][0], b_reg[nt][1],
+                                            batched_smem_u32(ws_p + batched_swz64(br, bseg)));
+                    }
+                    batched_static_for<4>([&](auto nt_c) {
+                        constexpr int nt = nt_c.value;
+                        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+                        batched_mma_nvfp4_4x<0, nt>(t0, t1, t2, t3, a0, a1, a2, a3,
+                                                    b_reg[nt][0], b_reg[nt][1], sfa, sfb);
+                        acc[nt][0] = fmaf(t0, s2_0, acc[nt][0]);
+                        acc[nt][1] = fmaf(t1, s2_0, acc[nt][1]);
+                        acc[nt][2] = fmaf(t2, s2_1, acc[nt][2]);
+                        acc[nt][3] = fmaf(t3, s2_1, acc[nt][3]);
+                    });
+                }
+            }
+
+            __syncthreads();
+            if (ks + 2 < ks_total) {
+                stage_tile(stage, ks + 2);
+            }
+        }
 
         if (m_valid) {
-            const unsigned char* as_p = smem.pipe.a[stage];
-            const unsigned char* ws_p = smem.pipe.w[stage];
-            const unsigned char* scas = smem.pipe.sca[stage];
-            const unsigned char* scws = smem.pipe.scw[stage];
 #pragma unroll
-            for (int kk = 0; kk < 2; ++kk) {
-                const uint32_t sfa = *reinterpret_cast<const uint32_t*>(scas + sa_row * 8 + kk * 4);
-                const uint32_t sfb = *reinterpret_cast<const uint32_t*>(scws + sb_row * 8 + kk * 4);
-                const float s2_0 = smem.pipe.s2_blk[stage][wm_base + mg][kk];
-                const float s2_1 = smem.pipe.s2_blk[stage][wm_base + mg + 8][kk];
-
-                unsigned a0, a1, a2, a3;
-                batched_ldmatrix_x4(a0, a1, a2, a3,
-                                    batched_smem_u32(as_p + batched_swz64(wm_base + (lane & 15), kk * 2 + (lane >> 4))));
-                unsigned b_reg[4][2];
+            for (int rhalf = 0; rhalf < 2; ++rhalf) {
+                const int loc_r = wm_base + mg + rhalf * 8;
+                if (loc_r >= n) continue;
+                const float w = s_w[loc_r];
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
-                    const int br = wn_base + nt * 8 + (lane & 7);
-                    const int bseg = kk * 2 + ((lane >> 3) & 1);
-                    batched_ldmatrix_x2(b_reg[nt][0], b_reg[nt][1],
-                                        batched_smem_u32(ws_p + batched_swz64(br, bseg)));
+                    const int cl = wn_base + nt * 8 + mc * 2;
+                    smem.epi.out_tile[loc_r][cl] = acc[nt][2 * rhalf] * w;
+                    smem.epi.out_tile[loc_r][cl + 1] = acc[nt][2 * rhalf + 1] * w;
                 }
-                batched_static_for<4>([&](auto nt_c) {
-                    constexpr int nt = nt_c.value;
-                    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-                    batched_mma_nvfp4_4x<0, nt>(t0, t1, t2, t3, a0, a1, a2, a3,
-                                                b_reg[nt][0], b_reg[nt][1], sfa, sfb);
-                    acc[nt][0] = fmaf(t0, s2_0, acc[nt][0]);
-                    acc[nt][1] = fmaf(t1, s2_0, acc[nt][1]);
-                    acc[nt][2] = fmaf(t2, s2_1, acc[nt][2]);
-                    acc[nt][3] = fmaf(t3, s2_1, acc[nt][3]);
-                });
             }
         }
-
         __syncthreads();
-        if (ks + 2 < ks_total) {
-            stage_tile(stage, ks + 2);
-        }
-    }
 
-    if (m_valid) {
-#pragma unroll
-        for (int rhalf = 0; rhalf < 2; ++rhalf) {
-            const int loc_r = wm_base + mg + rhalf * 8;
-            if (loc_r >= n) continue;
-            const float w = s_w[loc_r];
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int cl = wn_base + nt * 8 + mc * 2;
-                smem.epi.out_tile[loc_r][cl] = acc[nt][2 * rhalf] * w;
-                smem.epi.out_tile[loc_r][cl + 1] = acc[nt][2 * rhalf + 1] * w;
-            }
+        const uint32_t r2_off = (static_cast<uint32_t>(tid) & 63u) * 2u;  // 0, 2, ..., 126
+        const int t_lane = tid >> 6;                                      // 0..3
+        for (int lt = t_lane; lt < n; lt += 4) {
+            const uint32_t tok = s_tok[lt];
+            const float2 v = *reinterpret_cast<const float2*>(&smem.epi.out_tile[lt][r2_off]);
+            detail::moe_out_add2(out, nullptr, static_cast<size_t>(tok) * hidden_size + n0 + r2_off, v.x, v.y);
         }
+        if (work + gridDim.x < total_work) __syncthreads();
     }
-    __syncthreads();
-
-    const uint32_t r2_off = (static_cast<uint32_t>(tid) & 63u) * 2u;  // 0, 2, ..., 126
-    const int t_lane = tid >> 6;                                      // 0..3
-    for (int lt = t_lane; lt < n; lt += 4) {
-        const uint32_t tok = s_tok[lt];
-        const float2 v = *reinterpret_cast<const float2*>(&smem.epi.out_tile[lt][r2_off]);
-        detail::moe_out_add2(out, nullptr, static_cast<size_t>(tok) * hidden_size + n0 + r2_off, v.x, v.y);
-    }
+    ::extensa::pdl_trigger();
 #else
     (void)unique_slots; (void)pair_tok; (void)pair_w; (void)tiles; (void)tiles_n;
     (void)inter_c; (void)inter_s; (void)inter_s2_blk; (void)out;
@@ -1641,10 +1674,10 @@ bool w4a4_batched_moe_nvfp4_gemm(const MoeRoutePlanView& plan,
 
     auto cs = static_cast<cudaStream_t>(stream);
     if (zero_out && layout.hidden_size > 0u) {
-        const cudaError_t ze = cudaMemsetAsync(
-            out_f32_dev, 0, static_cast<size_t>(batch) * layout.hidden_size * sizeof(float), cs);
-        if (ze != cudaSuccess) {
-            err = std::string("w4a4_batched_moe_nvfp4_gemm memset: ") + cudaGetErrorString(ze);
+        const uint32_t total_out = batch * layout.hidden_size;
+        if (!::extensa::pdl_launch("w4a4_batched_zero_f32", err, w4a4_batched_zero_f32_kernel,
+                                   dim3((total_out + 1023u) / 1024u), dim3(256u), 0, cs,
+                                   out_f32_dev, total_out)) {
             return false;
         }
     }
@@ -1674,62 +1707,61 @@ bool w4a4_batched_moe_nvfp4_gemm(const MoeRoutePlanView& plan,
         return false;
     }
 
-    build_batched_moe_tile_table_t32_kernel<<<1u, 256u, 0, cs>>>(
-        plan.unique_off, plan.unique_cnt, plan.max_unique, plan.num_unique_dev, max_tiles, tiles_dev, tiles_n_dev);
-    if (!check_cuda_err("build_batched_moe_tile_table_t32_kernel", err)) return false;
+    if (!::extensa::pdl_launch("build_batched_moe_tile_table_t32", err, build_batched_moe_tile_table_t32_kernel,
+                               dim3(1u), dim3(256u), 0, cs,
+                               plan.unique_off, plan.unique_cnt, plan.max_unique, plan.num_unique_dev,
+                               max_tiles, tiles_dev, tiles_n_dev)) {
+        return false;
+    }
 
-    const uint32_t grid_gu = (layout.inter_size >> 6) * max_tiles;
+    const uint32_t max_ctas = large_blackwell_decode() ? 340u : 128u;
+    const uint32_t max_gu = (layout.inter_size >> 6) * max_tiles;
+    const uint32_t grid_gu = (max_gu < max_ctas) ? max_gu : max_ctas;
     const bool has_softcap = (layout.gate_softcap > 0.0f || layout.up_softcap > 0.0f);
     const bool use_sc6 = is_sc6_expert_layout(layout);
 
+    auto launch_gu = [&]<bool HS, bool SC6>() -> bool {
+        return ::extensa::pdl_launch("w4a4_batched_moe_gate_up_t32", err,
+                                     w4a4_batched_moe_gate_up_t32_kernel<HS, SC6>,
+                                     dim3(grid_gu), dim3(256u), 0, cs,
+                                     plan.unique_slots, plan.pair_tok, tiles_dev, tiles_n_dev,
+                                     x_c, x_s, x_rs, inter_c, inter_s, inter_s2_blk,
+                                     layout.hidden_size, layout.inter_size,
+                                     layout.gate_data_off, layout.gate_scale_off,
+                                     layout.up_data_off, layout.up_scale_off, layout.meta_off,
+                                     HS ? layout.gate_softcap : 0.0f, HS ? layout.up_softcap : 0.0f);
+    };
+    bool ok_gu = false;
     if (use_sc6) {
-        if (has_softcap) {
-            w4a4_batched_moe_gate_up_t32_kernel<true, true><<<grid_gu, 256u, 0, cs>>>(
-                plan.unique_slots, plan.pair_tok, tiles_dev, tiles_n_dev,
-                x_c, x_s, x_rs, inter_c, inter_s, inter_s2_blk,
-                layout.hidden_size, layout.inter_size,
-                layout.gate_data_off, layout.gate_scale_off, layout.up_data_off, layout.up_scale_off, layout.meta_off,
-                layout.gate_softcap, layout.up_softcap);
-        } else {
-            w4a4_batched_moe_gate_up_t32_kernel<false, true><<<grid_gu, 256u, 0, cs>>>(
-                plan.unique_slots, plan.pair_tok, tiles_dev, tiles_n_dev,
-                x_c, x_s, x_rs, inter_c, inter_s, inter_s2_blk,
-                layout.hidden_size, layout.inter_size,
-                layout.gate_data_off, layout.gate_scale_off, layout.up_data_off, layout.up_scale_off, layout.meta_off,
-                0.0f, 0.0f);
-        }
-    } else if (has_softcap) {
-        w4a4_batched_moe_gate_up_t32_kernel<true, false><<<grid_gu, 256u, 0, cs>>>(
-            plan.unique_slots, plan.pair_tok, tiles_dev, tiles_n_dev,
-            x_c, x_s, x_rs, inter_c, inter_s, inter_s2_blk,
-            layout.hidden_size, layout.inter_size,
-            layout.gate_data_off, layout.gate_scale_off, layout.up_data_off, layout.up_scale_off, layout.meta_off,
-            layout.gate_softcap, layout.up_softcap);
+        ok_gu = has_softcap ? launch_gu.template operator()<true, true>() : launch_gu.template operator()<false, true>();
     } else {
-        w4a4_batched_moe_gate_up_t32_kernel<false, false><<<grid_gu, 256u, 0, cs>>>(
-            plan.unique_slots, plan.pair_tok, tiles_dev, tiles_n_dev,
-            x_c, x_s, x_rs, inter_c, inter_s, inter_s2_blk,
-            layout.hidden_size, layout.inter_size,
-            layout.gate_data_off, layout.gate_scale_off, layout.up_data_off, layout.up_scale_off, layout.meta_off,
-            0.0f, 0.0f);
+        ok_gu = has_softcap ? launch_gu.template operator()<true, false>() : launch_gu.template operator()<false, false>();
     }
-    if (!check_cuda_err("w4a4_batched_moe_gate_up_t32_kernel", err)) return false;
+    if (!ok_gu) return false;
 
-    const uint32_t grid_dn = (layout.hidden_size >> 7) * max_tiles;
+    const uint32_t max_dn = (layout.hidden_size >> 7) * max_tiles;
+    const uint32_t grid_dn = (max_dn < max_ctas) ? max_dn : max_ctas;
     if (use_sc6) {
-        w4a4_batched_moe_down_accum_t32_kernel<true><<<grid_dn, 256u, 0, cs>>>(
-            plan.unique_slots, plan.pair_tok, plan.pair_w, tiles_dev, tiles_n_dev,
-            inter_c, inter_s, inter_s2_blk, out_f32_dev,
-            layout.hidden_size, layout.inter_size,
-            layout.down_data_off, layout.down_scale_off, layout.meta_off);
+        if (!::extensa::pdl_launch("w4a4_batched_moe_down_accum_t32", err,
+                                   w4a4_batched_moe_down_accum_t32_kernel<true>,
+                                   dim3(grid_dn), dim3(256u), 0, cs,
+                                   plan.unique_slots, plan.pair_tok, plan.pair_w, tiles_dev, tiles_n_dev,
+                                   inter_c, inter_s, inter_s2_blk, out_f32_dev,
+                                   layout.hidden_size, layout.inter_size,
+                                   layout.down_data_off, layout.down_scale_off, layout.meta_off)) {
+            return false;
+        }
     } else {
-        w4a4_batched_moe_down_accum_t32_kernel<false><<<grid_dn, 256u, 0, cs>>>(
-            plan.unique_slots, plan.pair_tok, plan.pair_w, tiles_dev, tiles_n_dev,
-            inter_c, inter_s, inter_s2_blk, out_f32_dev,
-            layout.hidden_size, layout.inter_size,
-            layout.down_data_off, layout.down_scale_off, layout.meta_off);
+        if (!::extensa::pdl_launch("w4a4_batched_moe_down_accum_t32", err,
+                                   w4a4_batched_moe_down_accum_t32_kernel<false>,
+                                   dim3(grid_dn), dim3(256u), 0, cs,
+                                   plan.unique_slots, plan.pair_tok, plan.pair_w, tiles_dev, tiles_n_dev,
+                                   inter_c, inter_s, inter_s2_blk, out_f32_dev,
+                                   layout.hidden_size, layout.inter_size,
+                                   layout.down_data_off, layout.down_scale_off, layout.meta_off)) {
+            return false;
+        }
     }
-    if (!check_cuda_err("w4a4_batched_moe_down_accum_t32_kernel", err)) return false;
 
     extensa::dispatch::record_dispatch(extensa::dispatch::KernelId::w4a4_batched_gemm_4x);
     return true;

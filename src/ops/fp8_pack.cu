@@ -113,10 +113,11 @@ bool quantize_bf16_to_fp8_rowwise(const void* src_bf16_dev,
                                   float* dst_scales_dev,
                                   uint32_t rows,
                                   uint32_t cols,
-                                  std::string& err) {
+                                  std::string& err,
+                                  void* stream) {
     if (rows == 0 || cols == 0) return true;
     constexpr uint32_t kThreads = 256;
-    bf16_to_fp8_rowwise_kernel<<<rows, kThreads>>>(
+    bf16_to_fp8_rowwise_kernel<<<rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_fp8_dev, dst_scales_dev, rows, cols);
     const cudaError_t st = cudaGetLastError();
     if (st != cudaSuccess) {
@@ -131,7 +132,8 @@ bool quantize_bf16_to_mxfp8_block32(const void* src_bf16_dev,
                                     uint8_t* dst_scales_dev,
                                     uint32_t rows,
                                     uint32_t cols,
-                                    std::string& err) {
+                                    std::string& err,
+                                    void* stream) {
     if (rows == 0 || cols == 0) return true;
     if ((cols & 31u) != 0) {
         err = "quantize_bf16_to_mxfp8_block32 requires cols % 32 == 0";
@@ -140,7 +142,7 @@ bool quantize_bf16_to_mxfp8_block32(const void* src_bf16_dev,
     constexpr uint32_t kThreads = 256u;  // 8 warps = 8 blocks of 32 elements per CTA
     const uint64_t total_blocks = static_cast<uint64_t>(rows) * (cols >> 5);
     const uint32_t grid = static_cast<uint32_t>((total_blocks + 7ull) >> 3);
-    bf16_to_mxfp8_block32_kernel<<<grid, kThreads>>>(
+    bf16_to_mxfp8_block32_kernel<<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_fp8_dev, dst_scales_dev, total_blocks);
     const cudaError_t st = cudaGetLastError();
     if (st != cudaSuccess) {
@@ -764,13 +766,14 @@ bool quantize_bf16_to_nvfp4_mse(const void* src_bf16_dev,
                                 float* dst_row_scales_dev,
                                 uint32_t rows,
                                 uint32_t cols,
-                                std::string& err) {
+                                std::string& err,
+                                void* stream) {
     if (rows == 0 || cols == 0) return true;
     if ((cols & 15u) != 0) {
         err = "quantize_bf16_to_nvfp4_mse requires cols % 16 == 0";
         return false;
     }
-    bf16_to_nvfp4_mse_kernel<<<rows, 256u>>>(
+    bf16_to_nvfp4_mse_kernel<<<rows, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_data_dev, dst_group_scales_dev, dst_row_scales_dev,
         rows, cols);
     const cudaError_t st = cudaGetLastError();
@@ -823,7 +826,8 @@ bool quantize_bf16_to_q6_32(const void* src_bf16_dev,
                             float* dst_row_scales_dev,
                             uint32_t rows,
                             uint32_t cols,
-                            std::string& err) {
+                            std::string& err,
+                            void* stream) {
     if (rows == 0 || cols == 0) return true;
     if ((cols & 1023u) != 0) {
         err = "quantize_bf16_to_q6_32 requires cols % 1024 == 0";
@@ -833,11 +837,12 @@ bool quantize_bf16_to_q6_32(const void* src_bf16_dev,
     q6_unregister_bitplane(dst_blocks_dev);
     const char* ceil_env = std::getenv("EXTENSA_Q6_CEIL_SCALE");
     const bool ceil_scale = ceil_env && *ceil_env && std::atoi(ceil_env) != 0;
+    auto cs = static_cast<cudaStream_t>(stream);
     if (ceil_scale) {
-        bf16_to_q6_32_kernel<true><<<rows, 256u>>>(
+        bf16_to_q6_32_kernel<true><<<rows, 256u, 0, cs>>>(
             static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_blocks_dev, dst_row_scales_dev, rows, cols);
     } else {
-        bf16_to_q6_32_kernel<false><<<rows, 256u>>>(
+        bf16_to_q6_32_kernel<false><<<rows, 256u, 0, cs>>>(
             static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_blocks_dev, dst_row_scales_dev, rows, cols);
     }
     const cudaError_t st = cudaGetLastError();
@@ -853,13 +858,14 @@ bool quantize_bf16_to_q6_256(const void* src_bf16_dev,
                              float* dst_row_scales_dev,
                              uint32_t rows,
                              uint32_t cols,
-                             std::string& err) {
+                             std::string& err,
+                             void* stream) {
     if (rows == 0u || cols == 0u) return true;
     if ((cols & 255u) != 0u) {
         err = "quantize_bf16_to_q6_256 requires cols % 256 == 0";
         return false;
     }
-    bf16_to_q6_256_kernel<<<rows, 256u>>>(
+    bf16_to_q6_256_kernel<<<rows, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_blocks_dev, dst_row_scales_dev, rows, cols);
     const cudaError_t st = cudaGetLastError();
     if (st != cudaSuccess) {

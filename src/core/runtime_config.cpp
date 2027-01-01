@@ -304,7 +304,7 @@ RuntimeConfig RuntimeConfig::from_env() {
         }
     }
     cfg.w4a4_batch_min_m = static_cast<uint32_t>(
-        env::parse_env_i64("EXTENSA_W4A4_BATCH_MIN_M", 16, 2, 64, /*clamp=*/true));
+        env::parse_env_i64("EXTENSA_W4A4_BATCH_MIN_M", 64, 2, 64, /*clamp=*/true));
     cfg.lora_hotswap = env::parse_env_bool("EXTENSA_LORA_HOTSWAP", false);
     cfg.xgrammar_async = env::parse_env_bool("EXTENSA_XGRAMMAR_ASYNC", true);
 

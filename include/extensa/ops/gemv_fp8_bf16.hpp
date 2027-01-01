@@ -144,10 +144,10 @@ bool shared_expert_fused_fp8_batch(const Fp8Matrix& gate_w,
                                    void* stream,
                                    std::string& err);
 
-// Fused Block-32 MXFP8 Shared Expert for 1 <= batch <= 16:
+// Fused Block-32 MXFP8 Shared Expert for 1 <= batch <= 32:
 //   W8A16 FP16 Tensor Core (mma.sync.aligned.m16n8k16) with per-32-K FP32 UE8M0 scaling
 //   (zero activation quantization error, zero FP16 scale underflow, full sm_120a/121a/89/86 parity).
-//   Supports dense_bf16 fallback when bf16_ref != nullptr.
+//   Single weight read across up to 32 tokens (NTiles = 1/2/4). Supports dense_bf16 fallback when bf16_ref != nullptr.
 // Writes x_f16_dev [batch, hidden_size] (FP16, reusable by MoE!), out_dev [batch, hidden_size], gate_scalar_dev [batch].
 // inter_f16_dev needs >= batch * gate_w.rows * sizeof(uint16_t) bytes.
 bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,

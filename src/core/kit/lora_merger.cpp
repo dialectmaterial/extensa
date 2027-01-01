@@ -867,7 +867,19 @@ bool LoraMergerBase::validate_targets(const BaseShapes& shapes, bool allow_missi
                   std::to_string(it->second.second) + "]";
             return false;
         }
-        if (!archive_.tensor_ptr(*pair.a, err) || !archive_.tensor_ptr(*pair.b, err)) return false;
+        const auto check_bounds = [&](const TensorInfo* ti) -> bool {
+            if (ti == nullptr || ti->shard_index >= archive_.shards().size()) {
+                err = "LoRA tensor shard out of bounds for " + name;
+                return false;
+            }
+            const uint64_t fsz = archive_.shards()[ti->shard_index].file_size;
+            if (ti->file_offset > fsz || ti->nbytes > fsz - ti->file_offset) {
+                err = "LoRA tensor offset out of bounds for " + name;
+                return false;
+            }
+            return true;
+        };
+        if (!check_bounds(pair.a) || !check_bounds(pair.b)) return false;
     }
     return true;
 }

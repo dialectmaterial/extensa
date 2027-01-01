@@ -290,6 +290,12 @@ struct Qwen4Weights : Qwen4HostWeights {
     bool has_lora_hotswap_shadow() const noexcept;
     uint64_t lora_hotswap_shadow_bytes() const noexcept;
     bool hotswap_lora(const LoraSwapRequest& req, LoraSwapResult& out, void* stream, std::string& err);
+    // Names of dense targets currently holding a merged LoRA delta (non-empty when --lora-hotswap is active).
+    std::vector<std::string> active_lora_target_names() const;
+    // Copy packed device weight bytes for each named LoRA-eligible dense target (for bit-exact hot-vs-cold checks).
+    bool snapshot_dense_target_bytes(const std::vector<std::string>& names,
+                                     std::vector<uint8_t>& out_bytes,
+                                     std::string& err) const;
 
     // Optional pure-CPU/NVMe preload that runs concurrently while the GPU wakes from PCIe D3cold.
     // Opens safetensors headers, initializes PLE io_uring, reserves the 2 MiB THP host arena, and

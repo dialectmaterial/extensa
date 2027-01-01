@@ -54,7 +54,8 @@ bool quantize_bf16_to_nvfp4_mse(const void* src_bf16_dev,
                                 float* dst_row_scales_dev,
                                 uint32_t rows,
                                 uint32_t cols,
-                                std::string& err);
+                                std::string& err,
+                                void* stream = nullptr);
 
 // Per-row FP8-E4M3 tensor quantized on load from BF16.
 // Original value ≈ float(data[r, c]) * row_scales[r].
@@ -98,7 +99,8 @@ bool quantize_bf16_to_fp8_rowwise(const void* src_bf16_dev,
                                   float* dst_scales_dev,
                                   uint32_t rows,
                                   uint32_t cols,
-                                  std::string& err);
+                                  std::string& err,
+                                  void* stream = nullptr);
 
 // Block-32 OCP MXFP8-E4M3 tensor quantized on load from BF16.
 // Original value ≈ float(data[r, c]) * 2^(int(scales[r, c / 32]) - 127).
@@ -127,7 +129,8 @@ bool quantize_bf16_to_mxfp8_block32(const void* src_bf16_dev,
                                     uint8_t* dst_scales_dev,
                                     uint32_t rows,
                                     uint32_t cols,
-                                    std::string& err);
+                                    std::string& err,
+                                    void* stream = nullptr);
 
 // Q6_32 (6-bit uniform signed [-31..+31], group=32 FP8-E4M3 scales, per-row F32 scale):
 // Sector-aligned Q6Block1024 layout: 800 bytes = EXACTLY 25 x 32-byte GDDR7 sectors (0% sector amplification!).
@@ -161,7 +164,8 @@ bool quantize_bf16_to_q6_32(const void* src_bf16_dev,
                             float* dst_row_scales_dev,
                             uint32_t rows,
                             uint32_t cols,
-                            std::string& err);
+                            std::string& err,
+                            void* stream = nullptr);
 
 // Q6_256 (6-bit uniform signed [-31..+31], group=32 FP8-E4M3 scales, 200 B / 256 weights + F32 row scale):
 // Covers projections with cols % 256 == 0 (e.g. Mistral 5 gdp.wo cols=1536, moe.up_proj cols=768).
@@ -185,6 +189,7 @@ bool quantize_bf16_to_q6_256(const void* src_bf16_dev,
                              float* dst_row_scales_dev,
                              uint32_t rows,
                              uint32_t cols,
-                             std::string& err);
+                             std::string& err,
+                             void* stream = nullptr);
 
 }  // namespace extensa::ops
