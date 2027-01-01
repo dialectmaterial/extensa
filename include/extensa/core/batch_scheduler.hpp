@@ -11,6 +11,13 @@
 
 namespace extensa {
 
+// Elastic Tail Pool floor: admission on hybrid GPUs never lets GDN state slots push the resident
+// MoE expert cache below this many slots.
+inline constexpr uint32_t kElasticMinResidentExpertSlots = 128u;
+// A prefill left out of this many committed steps in a row gets one chunk ahead of new short
+// prefills (active decodes still go first), so a stream of short turns cannot starve it.
+inline constexpr uint32_t kPrefillStarveSteps = 4u;
+
 enum class ScheduledReqState : uint8_t {
     Queued = 0,
     Prefilling,
@@ -31,8 +38,10 @@ struct ScheduledRequest {
     std::vector<int32_t> generated_tokens;
     uint32_t max_new_tokens{256};
     int32_t pending_token{-1};          // Next decode token to feed
+    int32_t next_pos{0};                // Sequence position of pending_token
     int32_t rope_delta{0};
     bool priority_short{false};         // Eligible for chunk-boundary preemption under long prefill
+    uint32_t prefill_skips{0};          // Consecutive committed steps this prefill was left out of
     bool want_logprobs{false};
     uint32_t top_logprobs_k{0};
     const void* grammar_handle{nullptr};
@@ -67,7 +76,16 @@ public:
 
     uint32_t enqueue(ScheduledRequest req);
     std::vector<uint32_t> enqueue_group(ScheduledRequest leader_req, uint32_t n_completions);
+    // Client gone: drops a queued request, or marks an active one so its slot is released next.
+    // Cancelling a group leader also cancels the followers that have not forked yet.
     bool cancel(uint32_t req_id);
+    // Ends an active request early (e.g. on a stop sequence) as Finished.
+    bool finish(uint32_t req_id);
+    // Forgets a Finished/Cancelled request whose slot is released. Returns false otherwise.
+    bool forget(uint32_t req_id);
+
+    // Active-sequence cap after the hardware cap and the hybrid Elastic Tail Pool reservation.
+    uint32_t admission_cap(uint32_t available_expert_slots) const noexcept;
 
     bool admit_and_fork(const SlotOps& ops, uint32_t available_expert_slots, std::string& err);
     SchedulerStepPlan build_next_step();
@@ -77,6 +95,8 @@ public:
                      int32_t eos_id,
                      int32_t eot_id,
                      std::string& err);
+    // Releases the slots of finished and cancelled requests. A slot whose release fails stays
+    // tracked (the engine still owns it) and the call returns false with err set.
     bool release_finished(const SlotOps& ops, std::string& err);
 
     const ScheduledRequest* find(uint32_t req_id) const;
@@ -91,6 +111,10 @@ public:
     }
 
 private:
+    bool has_pending_followers(uint32_t req_id) const;
+    uint32_t prefill_target(const ScheduledRequest& r) const;
+    void serialize_followers(uint32_t leader_id);
+
     BatchPolicy policy_{};
     uint32_t next_req_id_{1u};
     uint32_t next_group_id_{1u};

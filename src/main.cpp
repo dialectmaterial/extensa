@@ -69,6 +69,32 @@ void print_doctor();
 
 namespace {
 
+// `serve` continuous-batching and LoRA hot-swap settings. A CLI flag wins over its EXTENSA_* variable.
+struct ServeBatchOptions {
+    uint32_t max_concurrency{0};  // 0 = auto (32 all-VRAM / 4 hybrid), 1 = strict serial
+    uint32_t prefill_chunk_tokens{extensa::kDefaultPrefillChunkTokens};
+    bool lora_hotswap{false};
+};
+
+[[maybe_unused]] ServeBatchOptions resolve_serve_batch_options(const extensa::CliOptions& cli) {
+    const auto env = extensa::RuntimeConfig::from_env();
+    ServeBatchOptions out;
+    out.max_concurrency = cli.max_concurrency != 0u                ? cli.max_concurrency
+                          : env.max_concurrency_override > 0 ? static_cast<uint32_t>(env.max_concurrency_override)
+                                                             : 0u;
+    out.prefill_chunk_tokens = cli.prefill_chunk_tokens != extensa::kDefaultPrefillChunkTokens
+                                   ? cli.prefill_chunk_tokens
+                                   : env.prefill_chunk_tokens;
+    out.lora_hotswap = cli.lora_hotswap || env.lora_hotswap;
+    return out;
+}
+
+[[maybe_unused]] void apply_serve_batch_options(const ServeBatchOptions& batch, extensa::server::ServerConfig& cfg) {
+    cfg.max_concurrency = batch.max_concurrency;
+    cfg.prefill_chunk_tokens = batch.prefill_chunk_tokens;
+    cfg.lora_hotswap = batch.lora_hotswap;
+}
+
 #if defined(EXTENSA_MODEL_QWEN4_MOE) || defined(EXTENSA_MODEL_MISTRAL5)
 bool clear_unloaded_disk_prefix_cache(const extensa::DiskPrefixCacheOptions& opts, std::string& err) {
     if (!opts.enabled()) return true;
@@ -886,9 +912,25 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     extensa::DiskPrefixCacheOptions prefix_cache_opts,
                     bool prefix_cache_explicit,
                     const std::string& suffix_cache_path,
-                    const std::string& suffix_seed_dir) {
+                    const std::string& suffix_seed_dir,
+                    const ServeBatchOptions& batch) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
+
+    // The adapter a wake reloads: the startup --lora until a hot-swap replaces it.
+    std::string active_lora_dir = lora_dir;
+    float active_lora_scale = lora_scale;
+    bool active_lora_allow_unapplied = lora_allow_unapplied;
+
+    if (batch.lora_hotswap) {
+        // Disk prefix checkpoints are keyed by the startup adapter; after a swap they would hold KV
+        // from other weights. Hot-swap serving keeps prefixes in RAM only.
+        if (prefix_cache_opts.enabled() || prefix_cache_explicit) {
+            std::fprintf(stderr, "[extensa] --lora-hotswap: disk prefix cache disabled (KV depends on the live adapter)\n");
+        }
+        prefix_cache_opts.disk_budget_bytes = 0;
+        prefix_cache_explicit = true;
+    }
 
     if (!prefix_cache_explicit) {
         const std::string target_dir =
@@ -977,9 +1019,10 @@ int cmd_serve_qwen4(const std::string& model_dir,
             if (next.weights->resumed_host) std::fprintf(stderr, "[extensa] reusing host expert arena on wake\n");
         }
         next.weights->expert_store = expert_store;
-        next.weights->lora_dir = lora_dir;
-        next.weights->lora_scale = lora_scale;
-        next.weights->lora_allow_unapplied = lora_allow_unapplied;
+        next.weights->lora_dir = active_lora_dir;
+        next.weights->lora_scale = active_lora_scale;
+        next.weights->lora_allow_unapplied = active_lora_allow_unapplied;
+        next.weights->lora_hotswap_enabled = batch.lora_hotswap;
 
         {
             std::unique_ptr<AsyncGpuWake> gpu_wake = std::move(initial_gpu_wake);
@@ -1209,8 +1252,22 @@ int cmd_serve_qwen4(const std::string& model_dir,
     scfg.default_top_k = default_top_k;
     scfg.api_keys = std::move(api_keys);
     scfg.cors_origin = cors_origin;
+    apply_serve_batch_options(batch, scfg);
 
     server::ServerHooks hooks;
+    if (batch.lora_hotswap) {
+        hooks.hotswap_lora = [&](const LoraSwapRequest& req, LoraSwapResult& out, std::string& herr) -> bool {
+            if (!bundle.is_awake()) {
+                herr = "engine is asleep";
+                return false;
+            }
+            if (!facade.lora_hotswap(req, out, herr)) return false;
+            active_lora_dir = req.adapter_dir;
+            active_lora_scale = req.scale;
+            active_lora_allow_unapplied = req.allow_unapplied;
+            return true;
+        };
+    }
     hooks.ensure_awake = wake_up;
     hooks.sleep_now = sleep_now;
     hooks.idle_maintenance = [&]() {
@@ -1808,6 +1865,12 @@ int main(int argc, char** argv) {
             sc.idle_sleep_sec = opts.idle_sleep_sec;
             sc.sse_keepalive_ms = opts.sse_keepalive_ms;
             sc.cors_origin = opts.cors_origin;
+            const ServeBatchOptions batch = resolve_serve_batch_options(opts);
+            apply_serve_batch_options(batch, sc);
+            if (batch.lora_hotswap) {
+                std::fprintf(stderr, "[extensa] --lora-hotswap is not supported for mistral5; ignoring it\n");
+                sc.lora_hotswap = false;
+            }
             rc = serve_mistral5(opts.model_dir, opt, prefix_cache_explicit, sc, opts.api_key_file, opts.lazy_start,
                                 opts.suffix_cache_path, opts.suffix_seed_dir, err);
         } else {
@@ -1872,7 +1935,8 @@ int main(int argc, char** argv) {
                                    opts.expert_profile, opts.host, opts.port,
                                    eff_name, opts.api_key_file, opts.cors_origin, opts.idle_sleep_sec, opts.lazy_start, opts.sse_keepalive_ms, serve_temp, opts.top_p, opts.top_k, opts.effort,
                                    opts.ctx_tokens, opts.q4_kv, opts.kv_mode_explicit, opts.direct_ple, opts.vram_headroom_mib, opts.vram_headroom_explicit, opts.ple_cache_mb,
-                                   expert_store, prefix_cache_opts, prefix_cache_explicit, opts.suffix_cache_path, opts.suffix_seed_dir);
+                                   expert_store, prefix_cache_opts, prefix_cache_explicit, opts.suffix_cache_path, opts.suffix_seed_dir,
+                                   resolve_serve_batch_options(opts));
         }
 #else
         std::fprintf(stderr,

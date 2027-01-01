@@ -14,8 +14,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <new>
+#include <set>
 #include <thread>
 #include <unordered_map>
 #ifndef _WIN32
@@ -1139,8 +1141,102 @@ struct Qwen4Weights::PreloadState {
     double preload_sec{0.0};
 };
 
+// Pinned host BF16 copy of every LoRA-eligible dense layer projection, plus the device buffers each one
+// is packed into. Exists only with --lora-hotswap, so plain --lora keeps 0 B of extra host RAM.
 struct Qwen4Weights::LoraHotswapShadow {
+    struct Target {
+        uint64_t offset{0};  // byte offset into `base`
+        uint32_t rows{0};
+        uint32_t cols{0};
+        ops::Q6Matrix* q6{nullptr};
+        ops::Fp8Matrix* fp8{nullptr};
+        ops::MxFp8Matrix* mx{nullptr};
+        uint16_t** raw{nullptr};
+
+        uint64_t bf16_bytes() const noexcept { return uint64_t(rows) * cols * sizeof(uint16_t); }
+
+        // Writes merged BF16 `src` into the existing device buffers with the quantizer load() used,
+        // so a swapped adapter is bit-identical to a cold --lora load of the same adapter.
+        bool pack(const uint16_t* src, std::string& err) const {
+            uint16_t* bf16 = raw ? *raw : q6 ? q6->bf16_ref : fp8 ? fp8->bf16_ref : mx->bf16_ref;
+            if (bf16) return cuda_copy_d2d_async(bf16, src, bf16_bytes(), nullptr, err);
+            if (q6) return ops::quantize_bf16_to_q6_32(src, q6->blocks, q6->row_scales, rows, cols, err);
+            if (fp8) {
+                if (fp8->nvfp4_gscales) {
+                    return ops::quantize_bf16_to_nvfp4_mse(src, fp8->data, fp8->nvfp4_gscales, fp8->row_scales,
+                                                           rows, cols, err);
+                }
+                if (fp8->q6_256) return ops::quantize_bf16_to_q6_256(src, fp8->data, fp8->row_scales, rows, cols, err);
+                return ops::quantize_bf16_to_fp8_rowwise(src, fp8->data, fp8->row_scales, rows, cols, err);
+            }
+            if (mx->nvfp4_rscales) {
+                return ops::quantize_bf16_to_nvfp4_mse(src, mx->data, mx->scales, mx->nvfp4_rscales, rows, cols, err);
+            }
+            return ops::quantize_bf16_to_mxfp8_block32(src, mx->data, mx->scales, rows, cols, err);
+        }
+    };
+
+    void* base{nullptr};
     uint64_t total_bytes{0};
+    std::map<std::string, Target, std::less<>> targets;
+    LoraAdapter::BaseShapes shapes;
+    std::set<std::string, std::less<>> active_lora_targets;  // tensors that currently hold a merged delta
+
+    LoraHotswapShadow() = default;
+    LoraHotswapShadow(const LoraHotswapShadow&) = delete;
+    LoraHotswapShadow& operator=(const LoraHotswapShadow&) = delete;
+    ~LoraHotswapShadow() {
+        if (base) cuda_free_pinned_small(base);
+    }
+
+    static bool eligible(const DenseLoadTask& t) {
+        if (!t.name.starts_with("model.language_model.layers.") || !t.name.ends_with(".weight")) return false;
+        if (t.name.find(".ple.") != std::string::npos || t.name.ends_with(".mlp.gate.weight")) return false;
+        if (t.kind == DenseKind::F32Vec) return false;
+        // Raw BF16 layer tensors are small gates and convolutions; only the GDN a/b input projections
+        // are LoRA targets among them.
+        if (t.kind == DenseKind::BF16Raw) {
+            return t.name.ends_with(".in_proj_a.weight") || t.name.ends_with(".in_proj_b.weight");
+        }
+        return true;
+    }
+
+    bool init(const std::vector<std::vector<DenseLoadTask>>& shards, LoraAdapter& adapter, std::string& err) {
+        for (const auto& tasks : shards) {
+            for (const auto& t : tasks) {
+                if (!eligible(t)) continue;
+                if (t.info == nullptr || t.info->dtype != DType::BF16 || t.info->shape.size() != 2) {
+                    err = "LoRA hot-swap shadow expects a 2-D BF16 tensor: " + t.name;
+                    return false;
+                }
+                const auto rows = static_cast<uint32_t>(t.info->shape[0]);
+                const auto cols = static_cast<uint32_t>(t.info->shape[1]);
+                Target target{total_bytes, rows, cols, t.dst_q6, t.dst_fp8, t.dst_mxfp8, t.dst_bf16};
+                if (target.bf16_bytes() != t.info->nbytes) {
+                    err = "LoRA hot-swap shadow byte size mismatch for " + t.name;
+                    return false;
+                }
+                targets.emplace(t.name, target);
+                shapes.emplace(t.name, std::pair{rows, cols});
+                total_bytes += align_up(t.info->nbytes, 256);
+            }
+        }
+        // The startup adapter must be revertible: every tensor it changes has to live in the shadow.
+        if (adapter.is_loaded()) {
+            if (!adapter.validate_targets(shapes, /*allow_missing=*/false, err)) {
+                err = "--lora-hotswap: " + err;
+                return false;
+            }
+            for (const auto& entry : adapter.pairs()) active_lora_targets.insert(entry.first);
+        }
+        return total_bytes == 0 || cuda_alloc_pinned_small(base, total_bytes, err);
+    }
+
+    void capture(const std::string& name, const uint8_t* src, uint64_t nbytes) {
+        const auto it = targets.find(name);
+        if (it == targets.end()) return;
+        std::memcpy(static_cast<uint8_t*>(base) + it->second.offset, src, nbytes);
+    }
 };
 
 Qwen4Weights::Qwen4Weights() = default;
@@ -1164,17 +1260,86 @@ uint64_t Qwen4Weights::lora_hotswap_shadow_bytes() const noexcept {
     return lora_shadow_ ? lora_shadow_->total_bytes : 0ull;
 }
 
-bool Qwen4Weights::hotswap_lora(const LoraSwapRequest& /*req*/,
+bool Qwen4Weights::hotswap_lora(const LoraSwapRequest& req,
                                 LoraSwapResult& out,
-                                void* /*stream*/,
+                                void* stream,
                                 std::string& err) {
     out = {};
     if (!has_lora_hotswap_shadow()) {
         err = "LoRA hot-swap requires --lora-hotswap (or EXTENSA_LORA_HOTSWAP=1) at startup";
         return false;
     }
-    err = "Qwen4Weights::hotswap_lora: not yet implemented";
-    return false;
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    auto& shadow = *lora_shadow_;
+
+    // 1. Validate the new adapter completely before any GPU weight changes.
+    LoraAdapter adapter;
+    if (!req.adapter_dir.empty()) {
+        if (!(req.scale > 0.0f) || !std::isfinite(req.scale)) {
+            err = "LoRA scale must be a positive finite number";
+            return false;
+        }
+        if (!adapter.load(req.adapter_dir, req.scale, err, req.allow_unapplied)) return false;
+        if (!adapter.validate_targets(shadow.shapes, req.allow_unapplied, err)) return false;
+    }
+
+    // 2. Rewrite only tensors that change: those holding the old delta and those receiving the new one.
+    std::set<std::string, std::less<>> next;
+    for (const auto& entry : adapter.pairs()) {
+        if (shadow.targets.contains(entry.first)) next.insert(entry.first);
+    }
+    std::set<std::string, std::less<>> touched = shadow.active_lora_targets;
+    touched.insert(next.begin(), next.end());
+
+    uint64_t largest = 0;
+    for (const auto& name : touched) largest = std::max(largest, shadow.targets.at(name).bf16_bytes());
+
+    if (!touched.empty()) {
+        // Drain the caller's stream first: the load-time quantizers run on the default stream.
+        VramArena staging;
+        const uint64_t staging_bytes = align_up(largest, 256) + align_up(adapter.max_ab_bytes(), 256) + (64ull << 10);
+        if (!cuda_stream_sync(stream, err) || !staging.init(staging_bytes, err)) return false;
+        for (const auto& name : touched) {
+            const auto& t = shadow.targets.at(name);
+            staging.reset();
+            auto* tmp = static_cast<uint16_t*>(staging.alloc(t.bf16_bytes(), 256));
+            const auto* src = static_cast<const uint8_t*>(shadow.base) + t.offset;
+            if (!cuda_copy_h2d_async(tmp, src, t.bf16_bytes(), nullptr, err) ||
+                !adapter.maybe_merge_gpu(tmp, name, t.rows, t.cols, staging, nullptr, err) || !t.pack(tmp, err)) {
+                // Part of the set is rewritten; the rest still holds the previous adapter.
+                shadow.active_lora_targets = touched;
+                lora_loaded = true;
+                err = "LoRA hot-swap failed mid-rewrite (weights are mixed; swap again or restart): " + err;
+                return false;
+            }
+        }
+        // Reusing one staging buffer is safe: every copy, merge and pack is ordered on the default stream.
+        if (!cuda_stream_sync(nullptr, err)) return false;
+        staging.release();
+    }
+
+    // 3. Publish the new state.
+    shadow.active_lora_targets = std::move(next);
+    lora_loaded = adapter.is_loaded();
+    lora_dir = req.adapter_dir;
+    lora_scale = req.scale;
+    lora_allow_unapplied = req.allow_unapplied;
+    lora_rank = lora_loaded ? adapter.config().r : 0u;
+    lora_alpha = lora_loaded ? adapter.config().lora_alpha : 0.0f;
+    lora_effective_scale = lora_loaded ? adapter.default_effective_scale() : 0.0f;
+    lora_merged_pairs = static_cast<uint32_t>(adapter.applied_count());
+    lora_total_pairs = static_cast<uint32_t>(adapter.pair_count());
+    lora_base_model = lora_loaded ? adapter.config().base_model_name_or_path : std::string{};
+    lora_merge_sec = adapter.merge_sec();
+    adapter.close();
+
+    out.swapped_tensors = static_cast<uint32_t>(touched.size());
+    out.rank = lora_rank;
+    out.effective_scale = lora_effective_scale;
+    out.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    out.active_adapter_dir = lora_dir;
+    return true;
 }
 
 bool Qwen4Weights::preload_host(const std::string& dir,
@@ -1633,6 +1798,15 @@ bool Qwen4Weights::load(const std::string& dir,
             });
         }
 
+        lora_shadow_.reset();
+        if (lora_hotswap_enabled) {
+            auto shadow = std::make_unique<LoraHotswapShadow>();
+            if (!shadow->init(dense_by_shard, lora, err)) return false;
+            std::fprintf(stderr, "[extensa] LoRA hot-swap shadow: %zu dense tensors, %.1f MiB pinned host BF16\n",
+                         shadow->targets.size(), static_cast<double>(shadow->total_bytes) / (1024.0 * 1024.0));
+            lora_shadow_ = std::move(shadow);
+        }
+
         // Prepare expert copy ops & reserve 2 MiB THP host arena (if not already reserved by preload_host).
         std::vector<std::vector<ExpertCopyOp>> local_expert_ops;
         std::vector<std::vector<Sc6ScaleCopyOp>> local_sc6_scale_ops;
@@ -1787,6 +1961,15 @@ bool Qwen4Weights::load(const std::string& dir,
                 for (size_t i = 0; i < dtasks.size(); ++i) {
                     const auto& dt = dtasks[i];
                     const uint8_t* ptr_ov = have_dense_buf ? (dense_buf.ptr + dense_buf_offs[i]) : nullptr;
+                    if (lora_shadow_ && lora_shadow_->targets.contains(dt.name)) {
+                        // Keep the unmerged base bytes: the hot-swap rebuilds each weight from them.
+                        const uint8_t* base_src = ptr_ov ? ptr_ov : ar.tensor_ptr(*dt.info, err);
+                        if (!base_src) {
+                            dense_ok = false;
+                            break;
+                        }
+                        lora_shadow_->capture(dt.name, base_src, dt.info->nbytes);
+                    }
                     switch (dt.kind) {
                         case DenseKind::Q6:
                             dense_ok = up.load_q6_quant(dt.name, dt.rows, dt.cols, *dt.dst_q6, err, ptr_ov);

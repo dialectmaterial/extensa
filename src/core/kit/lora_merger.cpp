@@ -853,6 +853,25 @@ bool LoraMergerBase::quantize_merged_mxfp8_host(std::string_view canonical_weigh
     return pack_merged_mxfp8_host(merged, rows, cols, out, err);
 }
 
+bool LoraMergerBase::validate_targets(const BaseShapes& shapes, bool allow_missing, std::string& err) {
+    for (const auto& [name, pair] : pairs_) {
+        const auto it = shapes.find(name);
+        if (it == shapes.end()) {
+            if (allow_missing) continue;
+            err = "LoRA target is outside the hot-swap set (dense layer projections only): " + name;
+            return false;
+        }
+        if (it->second != std::pair{pair.rows, pair.cols}) {
+            err = "LoRA shape mismatch for " + name + ": adapter [" + std::to_string(pair.rows) + ", " +
+                  std::to_string(pair.cols) + "], base [" + std::to_string(it->second.first) + ", " +
+                  std::to_string(it->second.second) + "]";
+            return false;
+        }
+        if (!archive_.tensor_ptr(*pair.a, err) || !archive_.tensor_ptr(*pair.b, err)) return false;
+    }
+    return true;
+}
+
 #ifndef EXTENSA_NO_CUDA
 bool LoraMergerBase::maybe_merge_bf16_gpu(uint16_t* d_W,
                                           std::string_view canonical_weight_name,

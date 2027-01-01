@@ -19,7 +19,10 @@
 
 namespace extensa::server {
 
-std::string sampled_token_json(int32_t id, double logprob, std::string_view piece) {
+namespace {
+
+// token_id, logprob, token and bytes of one sampled or candidate token, without the closing brace.
+std::string logprob_fields_json(int32_t id, double logprob, std::string_view piece) {
     char value[64];
     const auto end = std::to_chars(value, value + sizeof(value), logprob).ptr;
     std::string item = "{\"token_id\":" + std::to_string(id) +
@@ -29,7 +32,25 @@ std::string sampled_token_json(int32_t id, double logprob, std::string_view piec
         if (j) item += ',';
         item += std::to_string(static_cast<unsigned char>(piece[j]));
     }
-    return item + "],\"top_logprobs\":[]}";
+    return item + "]";
+}
+
+}  // namespace
+
+std::string sampled_token_json(int32_t id, double logprob, std::string_view piece) {
+    return logprob_fields_json(id, logprob, piece) + ",\"top_logprobs\":[]}";
+}
+
+std::string chat_logprob_entry_json(const tokenizer::TiktokenTokenizer& tok, int32_t id, double logprob,
+                                    const std::vector<std::pair<int32_t, double>>* top) {
+    std::string item = logprob_fields_json(id, logprob, tok.decode_token(id)) + ",\"top_logprobs\":[";
+    if (top) {
+        for (size_t i = 0; i < top->size(); ++i) {
+            if (i) item += ',';
+            item += logprob_fields_json((*top)[i].first, (*top)[i].second, tok.decode_token((*top)[i].first)) + "}";
+        }
+    }
+    return item + "]}";
 }
 
 namespace {
@@ -308,27 +329,24 @@ void handle_openai_models(socket_t fd, const Metrics& metrics, const ServerConfi
     send_json_response(fd, 200, "OK", snapshot->models, cfg.cors_origin);
 }
 
-void handle_chat_completions(InferenceSocket fd,
-                             const std::string& body,
-                             ServeEngine& engine,
-                             const tokenizer::TiktokenTokenizer& tok,
-                             const ServerConfig& cfg,
-                             bool& out_engine_dirty,
-                             Metrics& metrics,
-                             std::optional<PendingThinkCompact>& out_pending_compact,
-                             TurnContinuationTracker* tracker) {
+std::unique_ptr<ChatRequest> parse_chat_request(InferenceSocket fd,
+                                                const std::string& body,
+                                                const ServeEngine& engine,
+                                                const tokenizer::TiktokenTokenizer& tok,
+                                                const ServerConfig& cfg,
+                                                TurnContinuationTracker* tracker) {
     const auto parsed = json::parse(body);
     if (!parsed.ok || !parsed.value.is_object()) {
         send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                             "invalid_request_error", "invalid JSON body", cfg.cors_origin);
-        return;
+        return nullptr;
     }
     const auto& root = parsed.value;
     const auto* msgs_val = root.get("messages");
     if (!msgs_val || !msgs_val->is_array() || msgs_val->as_array().empty()) {
         send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                             "invalid_request_error", "messages array is required", cfg.cors_origin, "messages");
-        return;
+        return nullptr;
     }
 
     auto json_id_to_string = [](const json::Value* v, std::string& out) -> bool {
@@ -348,7 +366,8 @@ void handle_chat_completions(InferenceSocket fd,
         return false;
     };
 
-    GenerationParams gen;
+    auto out = std::make_unique<ChatRequest>();
+    GenerationParams& gen = out->gen;
     gen.protocol = "openai";
     gen.continuation_tracker = tracker;
     for (const auto& m : msgs_val->as_array()) {
@@ -364,7 +383,7 @@ void handle_chat_completions(InferenceSocket fd,
                 if (!parse_openai_content_array_raw(*c, cm, gen.images, img_err)) {
                     send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                         "invalid_request_error", img_err, cfg.cors_origin);
-                    return;
+                    return nullptr;
                 }
             }
         }
@@ -386,7 +405,7 @@ void handle_chat_completions(InferenceSocket fd,
                         fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
                         "invalid tool_calls entry: function.name and a JSON-object string function.arguments are required",
                         cfg.cors_origin);
-                    return;
+                    return nullptr;
                 }
                 call.name = name->as_string();
                 if (args_present && !trim_ws(args->as_string()).empty()) call.raw_arguments = args->as_string();
@@ -409,7 +428,7 @@ void handle_chat_completions(InferenceSocket fd,
         if (!validate_request_images(gen.images, engine, img_err)) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                 "invalid_request_error", img_err, cfg.cors_origin);
-            return;
+            return nullptr;
         }
     }
 
@@ -421,7 +440,7 @@ void handle_chat_completions(InferenceSocket fd,
                                                 gen.max_tokens, gen.sampling, samp_err, samp_param)) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                 "invalid_request_error", samp_err, cfg.cors_origin, samp_param);
-            return;
+            return nullptr;
         }
     }
 
@@ -460,7 +479,7 @@ void handle_chat_completions(InferenceSocket fd,
                                             budget_param)) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                 "invalid_request_error", budget_err, cfg.cors_origin, budget_param);
-            return;
+            return nullptr;
         }
     }
 
@@ -475,7 +494,7 @@ void handle_chat_completions(InferenceSocket fd,
         if (!tl->is_array()) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                 "invalid_request_error", "tools must be an array", cfg.cors_origin, "tools");
-            return;
+            return nullptr;
         }
         if (!tl->as_array().empty()) {
             std::vector<std::string> raw;
@@ -499,7 +518,7 @@ void handle_chat_completions(InferenceSocket fd,
                                     "invalid_request_error",
                                     "each tools entry must be {\"type\":\"function\",\"function\":{\"name\":...}}",
                                     cfg.cors_origin);
-                return;
+                return nullptr;
             }
             parsed_tool_schemas = extract_tool_param_schemas(*tl);
         }
@@ -518,7 +537,7 @@ void handle_chat_completions(InferenceSocket fd,
                     send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                         "invalid_request_error", "tool_choice \"required\" requires non-empty tools",
                                         cfg.cors_origin);
-                    return;
+                    return nullptr;
                 }
                 tc_spec.mode = ToolChoiceMode::Required;
                 tc_spec.allowed_names = declared_tool_names;
@@ -527,7 +546,7 @@ void handle_chat_completions(InferenceSocket fd,
                                     "invalid_request_error",
                                     "invalid tool_choice (expected \"none\", \"auto\", \"required\", or function object)",
                                     cfg.cors_origin);
-                return;
+                return nullptr;
             }
         } else if (choice->is_object()) {
             const auto* ty = choice->get("type");
@@ -539,14 +558,14 @@ void handle_chat_completions(InferenceSocket fd,
                     fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
                     "tool_choice object must be {\"type\":\"function\",\"function\":{\"name\":\"...\"}}",
                     cfg.cors_origin);
-                return;
+                return nullptr;
             }
             if (declared_tool_names.empty() || declared_tool_set.find(fn_name->as_string()) == declared_tool_set.end()) {
                 send_error_response(
                     fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
                     "tool_choice function \"" + fn_name->as_string() + "\" is not present in tools",
                     cfg.cors_origin);
-                return;
+                return nullptr;
             }
             tc_spec.mode = ToolChoiceMode::Named;
             tc_spec.forced_name = fn_name->as_string();
@@ -555,7 +574,7 @@ void handle_chat_completions(InferenceSocket fd,
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                 "invalid_request_error", "tool_choice must be a string or object",
                                 cfg.cors_origin);
-            return;
+            return nullptr;
         }
     }
 
@@ -564,7 +583,7 @@ void handle_chat_completions(InferenceSocket fd,
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                 "invalid_request_error", "parallel_tool_calls must be a boolean",
                                 cfg.cors_origin, "parallel_tool_calls");
-            return;
+            return nullptr;
         }
         tc_spec.disable_parallel = !ptc->as_bool();
     }
@@ -578,7 +597,7 @@ void handle_chat_completions(InferenceSocket fd,
     if (std::string terr; !render_tools_for_format(tok, gen.chat_opts.tools, terr)) {
         send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                             "invalid_request_error", terr, cfg.cors_origin);
-        return;
+        return nullptr;
     }
     const bool forcing_tool = apply_tool_choice(tok, std::move(tc_spec), gen);
 
@@ -604,14 +623,14 @@ void handle_chat_completions(InferenceSocket fd,
                 send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                     "invalid_request_error", "response_format.json_schema.schema object is required",
                                     cfg.cors_origin);
-                return;
+                return nullptr;
             }
             JsonSchemaGrammar gram;
             std::string gerr;
             if (!JsonSchemaGrammar::from_json_schema(*schema_val, gram, gerr)) {
                 send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                     "invalid_request_error", "invalid json_schema: " + gerr, cfg.cors_origin);
-                return;
+                return nullptr;
             }
             if (!forcing_tool) {
                 gen.grammar_runner = std::make_unique<JsonGrammarRunner>(
@@ -623,195 +642,344 @@ void handle_chat_completions(InferenceSocket fd,
                 fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
                 "unsupported response_format.type (expected text, json_object, or json_schema)",
                 cfg.cors_origin);
-            return;
+            return nullptr;
         }
     }
 
-    std::optional<SampleTrace> trace;
+    if (const auto* nv = root.get("n"); nv && !nv->is_null()) {
+        const int64_t n = nv->is_int() ? nv->as_i64(0) : 0;
+        if (n < 1 || n > static_cast<int64_t>(kMaxChatCompletionsN)) {
+            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                "n must be an integer from 1 to " + std::to_string(kMaxChatCompletionsN),
+                                cfg.cors_origin, "n");
+            return nullptr;
+        }
+        out->n = static_cast<uint32_t>(n);
+    }
+    if (out->n > 1 && (gen.grammar_runner || gen.mistral_tool_prefix || gen.tool_choice_runner)) {
+        send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                            "n > 1 is not supported with response_format or a forced tool_choice", cfg.cors_origin,
+                            "n");
+        return nullptr;
+    }
+
+    bool want_logprobs = false;
     if (const auto* lp = root.get("logprobs"); lp && !lp->is_null()) {
         if (!lp->is_bool() || (lp->as_bool() && (stream || gen.grammar_runner ||
                 gen.mistral_tool_prefix || gen.tool_choice_runner))) {
             send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
                                 "logprobs requires a boolean and non-streaming, unconstrained sampling",
                                 cfg.cors_origin);
-            return;
+            return nullptr;
         }
-        if (lp->as_bool()) {
-            gen.trace = &trace.emplace();
-            const auto* prompt = root.get("return_prompt_token_ids");
-            trace->include_prompt = prompt && prompt->as_bool();
-            // Budget forcing inserts unsampled tokens with no behavior probability.
-            gen.max_thinking_tokens = 0;
-            gen.thinking_answer_reserve = 0;
+        want_logprobs = lp->as_bool();
+    }
+    uint32_t top_logprobs = 0;
+    if (const auto* tl = root.get("top_logprobs"); tl && !tl->is_null()) {
+        const int64_t k = tl->is_int() ? tl->as_i64(-1) : -1;
+        if (k < 0 || k > static_cast<int64_t>(kMaxTopLogprobs)) {
+            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                "top_logprobs must be an integer from 0 to " + std::to_string(kMaxTopLogprobs),
+                                cfg.cors_origin, "top_logprobs");
+            return nullptr;
         }
+        if (k > 0 && !want_logprobs) {
+            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                "top_logprobs requires logprobs to be true", cfg.cors_origin, "top_logprobs");
+            return nullptr;
+        }
+        top_logprobs = static_cast<uint32_t>(k);
+    }
+    if (want_logprobs) {
+        auto& trace = out->trace.emplace();
+        gen.trace = &trace;
+        trace.top_k = top_logprobs;
+        const auto* prompt = root.get("return_prompt_token_ids");
+        trace.include_prompt = prompt && prompt->as_bool();
+        // Budget forcing inserts unsampled tokens with no behavior probability.
+        gen.max_thinking_tokens = 0;
+        gen.thinking_answer_reserve = 0;
     }
 
-    const int64_t created = static_cast<int64_t>(std::time(nullptr));
-    const uint64_t seq_no = next_request_seq();
-    gen.req_id = "chatcmpl-extensa-" + std::to_string(created) + "-" + std::to_string(seq_no);
-    const std::string req_id = gen.req_id;
-    const uint64_t seed_used = gen.sampling.seed;
+    out->stream = stream;
+    out->include_stream_usage = include_stream_usage;
+    out->created = static_cast<int64_t>(std::time(nullptr));
+    out->seq_no = next_request_seq();
+    gen.req_id = "chatcmpl-extensa-" + std::to_string(out->created) + "-" + std::to_string(out->seq_no);
+    out->req_id = gen.req_id;
+    out->seed_used = gen.sampling.seed;
+    return out;
+}
 
+bool chat_request_batch_eligible(const ChatRequest& req, const tokenizer::TiktokenTokenizer& tok) {
+    const auto& gen = req.gen;
+    return !is_tekken(tok) && gen.images.empty() && !gen.tools_enabled && gen.chat_opts.tools.empty() &&
+           !gen.grammar_runner && !gen.tool_choice_runner && !gen.mistral_tool_prefix &&
+           !(req.trace && req.trace->include_prompt);
+}
+
+std::string chat_usage_json(uint32_t prompt_tokens, uint32_t completion_tokens, uint32_t reasoning_tokens,
+                            uint32_t cached_tokens) {
+    return "{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+           ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+           ",\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) + "}" +
+           ",\"total_tokens\":" + std::to_string(prompt_tokens + completion_tokens) +
+           ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}}";
+}
+
+std::string chat_chunk_json(const ChatRequest& req, const ServerConfig& cfg, uint32_t index,
+                            std::string_view delta_json, std::string_view finish_reason) {
+    return "{\"id\":\"" + req.req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+           std::to_string(req.created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+           "\",\"choices\":[{\"index\":" + std::to_string(index) + ",\"delta\":" + std::string(delta_json) +
+           ",\"finish_reason\":" +
+           (finish_reason.empty() ? std::string("null") : "\"" + std::string(finish_reason) + "\"") + "}]}";
+}
+
+std::string chat_completion_json(const ChatRequest& req, const ServerConfig& cfg,
+                                 const tokenizer::TiktokenTokenizer& tok, const std::vector<ChatChoiceOut>& choices,
+                                 const std::string& usage_json, const std::vector<int32_t>* prompt_ids) {
+    const bool multi = req.n > 1;
+    std::string resp = "{\"id\":\"" + req.req_id + "\",\"object\":\"chat.completion\",\"created\":" +
+                       std::to_string(req.created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+                       "\",\"system_fingerprint\":\"seed-" + std::to_string(req.seed_used) + "\",\"choices\":[";
+    for (size_t c = 0; c < choices.size(); ++c) {
+        const auto& ch = choices[c];
+        auto call_id = [&](size_t idx) {
+            return "call_" + std::to_string(req.created) + "_" + std::to_string(req.seq_no) + "_" +
+                   (multi ? std::to_string(ch.index) + "_" : std::string{}) + std::to_string(idx);
+        };
+        std::string msg_json =
+            "{\"role\":\"assistant\",\"content\":" +
+            ((ch.tool_calls.empty() || !ch.content.empty()) ? "\"" + json_escape(ch.content) + "\""
+                                                            : std::string("null"));
+        if (!ch.tool_calls.empty()) {
+            msg_json += ",\"tool_calls\":[";
+            for (size_t i = 0; i < ch.tool_calls.size(); ++i) {
+                if (i > 0) msg_json += ",";
+                msg_json += "{\"id\":\"" + call_id(i) + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                            json_escape(ch.tool_calls[i].name) + "\",\"arguments\":\"" +
+                            json_escape(ch.tool_calls[i].arguments_json) + "\"}}";
+            }
+            msg_json += "]";
+        }
+        if (!ch.reasoning.empty()) msg_json += ",\"reasoning_content\":\"" + json_escape(ch.reasoning) + "\"";
+        msg_json += "}";
+        if (ch.samples) {
+            msg_json += ",\"logprobs\":{\"content\":[";
+            for (size_t i = 0; i < ch.samples->size(); ++i) {
+                if (i) msg_json += ',';
+                const auto [id, lp] = (*ch.samples)[i];
+                const auto* top = ch.top && i < ch.top->size() ? &(*ch.top)[i] : nullptr;
+                msg_json += chat_logprob_entry_json(tok, id, lp, top);
+            }
+            msg_json += "]}";
+        }
+        if (c) resp += ',';
+        resp += "{\"index\":" + std::to_string(ch.index) + ",\"message\":" + msg_json + ",\"finish_reason\":\"" +
+                ch.finish_reason + "\"}";
+    }
+    resp += "],\"usage\":" + usage_json + "}";
+    if (prompt_ids) {
+        resp.pop_back();
+        resp += ",\"prompt_token_ids\":[";
+        for (size_t i = 0; i < prompt_ids->size(); ++i) {
+            if (i) resp += ',';
+            resp += std::to_string((*prompt_ids)[i]);
+        }
+        resp += "]}";
+    }
+    return resp;
+}
+
+void handle_chat_completions(InferenceSocket fd,
+                             const std::string& body,
+                             ServeEngine& engine,
+                             const tokenizer::TiktokenTokenizer& tok,
+                             const ServerConfig& cfg,
+                             bool& out_engine_dirty,
+                             Metrics& metrics,
+                             std::optional<PendingThinkCompact>& out_pending_compact,
+                             TurnContinuationTracker* tracker) {
+    auto req = parse_chat_request(fd, body, engine, tok, cfg, tracker);
+    if (req) run_chat_request_serial(fd, *req, engine, tok, cfg, out_engine_dirty, metrics, out_pending_compact);
+}
+
+void run_chat_request_serial(InferenceSocket fd,
+                             ChatRequest& req,
+                             ServeEngine& engine,
+                             const tokenizer::TiktokenTokenizer& tok,
+                             const ServerConfig& cfg,
+                             bool& out_engine_dirty,
+                             Metrics& metrics,
+                             std::optional<PendingThinkCompact>& out_pending_compact) {
+    GenerationParams& gen = req.gen;
+    const bool stream = req.stream;
+    const bool multi = req.n > 1;
+    const uint64_t base_seed = gen.sampling.seed;
+
+    uint32_t choice = 0;
     auto make_call_id = [&](size_t idx) {
-        return "call_" + std::to_string(created) + "_" + std::to_string(seq_no) + "_" + std::to_string(idx);
+        return "call_" + std::to_string(req.created) + "_" + std::to_string(req.seq_no) + "_" +
+               (multi ? std::to_string(choice) + "_" : std::string{}) + std::to_string(idx);
     };
 
     GenerationCallbacks cb;
     bool stream_committed = false;
     if (stream) {
         cb.on_stream_open = [&]() -> bool {
+            if (stream_committed) return true;
             stream_committed = true;
             return fd.sse_open || send_str(fd, sse_response_headers(cfg.cors_origin));
         };
         cb.keepalive_ms = cfg.sse_keepalive_ms;
         cb.on_prefill_done = [&](uint32_t, uint32_t) -> bool {
-            const std::string role_chunk =
-                "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
-                "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}";
-            return send_sse_chunk(fd, role_chunk);
+            return send_sse_chunk(fd, chat_chunk_json(req, cfg, choice, "{\"role\":\"assistant\"}"));
         };
         cb.on_text_delta = [&](bool is_reasoning, std::string_view text) -> bool {
-            const char* field = is_reasoning ? "reasoning_content" : "content";
-            const std::string chunk =
-                "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
-                "\",\"choices\":[{\"index\":0,\"delta\":{\"" + std::string(field) + "\":\"" +
-                json_escape(text) + "\"},\"finish_reason\":null}]}";
-            return send_sse_chunk(fd, chunk);
+            const std::string delta = std::string("{\"") + (is_reasoning ? "reasoning_content" : "content") +
+                                      "\":\"" + json_escape(text) + "\"}";
+            return send_sse_chunk(fd, chat_chunk_json(req, cfg, choice, delta));
         };
         cb.on_tool_event = [&](const ToolStreamEvent& ev) -> bool {
             if (ev.kind == ToolStreamEvent::Kind::ToolStart) {
-                const std::string chunk =
-                    "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                    std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
-                    "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" +
-                    std::to_string(ev.index) + ",\"id\":\"" + make_call_id(ev.index) +
-                    "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(ev.name) +
-                    "\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}";
-                return send_sse_chunk(fd, chunk);
+                const std::string delta = "{\"tool_calls\":[{\"index\":" + std::to_string(ev.index) + ",\"id\":\"" +
+                                          make_call_id(ev.index) + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                                          json_escape(ev.name) + "\",\"arguments\":\"\"}}]}";
+                return send_sse_chunk(fd, chat_chunk_json(req, cfg, choice, delta));
             }
             if (ev.kind == ToolStreamEvent::Kind::ArgsDelta && !ev.json_delta.empty()) {
-                const std::string chunk =
-                    "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                    std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
-                    "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" +
-                    std::to_string(ev.index) + ",\"function\":{\"arguments\":\"" +
-                    json_escape(ev.json_delta) + "\"}}]},\"finish_reason\":null}]}";
-                return send_sse_chunk(fd, chunk);
+                const std::string delta = "{\"tool_calls\":[{\"index\":" + std::to_string(ev.index) +
+                                          ",\"function\":{\"arguments\":\"" + json_escape(ev.json_delta) + "\"}}]}";
+                return send_sse_chunk(fd, chat_chunk_json(req, cfg, choice, delta));
             }
             return true;
         };
     }
 
-    GenerationResult res;
-    run_generation(fd, gen, engine, tok, cb, res, metrics);
-    if (is_result_dirty(res)) out_engine_dirty = true;
-    else if (res.pending_compact) out_pending_compact = std::move(res.pending_compact);
+    std::vector<ChatChoiceOut> outs;
+    std::vector<std::vector<std::pair<int32_t, double>>> samples(req.n);
+    std::vector<std::vector<std::vector<std::pair<int32_t, double>>>> tops(req.n);
+    std::vector<int32_t> prompt_ids;
+    uint32_t prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0, reasoning_tokens = 0;
+    for (choice = 0; choice < req.n; ++choice) {
+        if (choice > 0) {
+            // Distinct draws per choice; a logprob trace restarts for each one.
+            gen.sampling.seed = base_seed + choice;
+            if (req.trace) {
+                req.trace->samples.clear();
+                req.trace->top.clear();
+            }
+        }
+        GenerationResult res;
+        run_generation(fd, gen, engine, tok, cb, res, metrics);
+        if (is_result_dirty(res)) {
+            out_engine_dirty = true;
+        } else if (res.pending_compact && !multi) {
+            out_pending_compact = std::move(res.pending_compact);
+        }
 
-    if (res.prompt_invalid) {
-        send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                            "invalid_request_error", res.err, cfg.cors_origin);
-        return;
-    }
-    if (res.prefill_failed && !stream_committed) {
-        send_error_response(fd, /*anthropic_format=*/false, 500, "Internal Server Error",
-                            "server_error", res.err, cfg.cors_origin);
-        return;
-    }
-    if (!res.client_alive) return;
-
-    if (res.stop_reason == StopReasonKind::Error) {
-        if (stream) {
-            const std::string err_chunk =
-                "{\"error\":{\"message\":\"" + json_escape(res.err.empty() ? "generation error" : res.err) +
-                "\",\"type\":\"server_error\"}}";
-            if (send_sse_chunk(fd, err_chunk)) send_sse_done(fd);
-        } else {
+        if (res.prompt_invalid) {
+            if (stream_committed) {
+                const std::string err_chunk = "{\"error\":{\"message\":\"" + json_escape(res.err) +
+                                              "\",\"type\":\"invalid_request_error\"}}";
+                if (send_sse_chunk(fd, err_chunk)) send_sse_done(fd);
+                return;
+            }
+            send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
+                                "invalid_request_error", res.err, cfg.cors_origin);
+            return;
+        }
+        if (res.prefill_failed && !stream_committed) {
             send_error_response(fd, /*anthropic_format=*/false, 500, "Internal Server Error",
-                                "server_error", res.err.empty() ? "generation error" : res.err, cfg.cors_origin);
+                                "server_error", res.err, cfg.cors_origin);
+            return;
         }
+        if (!res.client_alive) return;
+
+        if (res.stop_reason == StopReasonKind::Error) {
+            if (stream) {
+                const std::string err_chunk =
+                    "{\"error\":{\"message\":\"" + json_escape(res.err.empty() ? "generation error" : res.err) +
+                    "\",\"type\":\"server_error\"}}";
+                if (send_sse_chunk(fd, err_chunk)) send_sse_done(fd);
+            } else {
+                send_error_response(fd, /*anthropic_format=*/false, 500, "Internal Server Error",
+                                    "server_error", res.err.empty() ? "generation error" : res.err, cfg.cors_origin);
+            }
+            return;
+        }
+
+        std::string finish_reason = "length";
+        switch (res.stop_reason) {
+            case StopReasonKind::Eos:
+            case StopReasonKind::StopSequence: finish_reason = "stop"; break;
+            case StopReasonKind::ToolCalls: finish_reason = "tool_calls"; break;
+            case StopReasonKind::MaxTokens: finish_reason = "length"; break;
+            case StopReasonKind::Error: finish_reason = "error"; break;
+            case StopReasonKind::Cancelled: return;
+        }
+        if (choice == 0) {
+            prompt_tokens = res.prompt_tokens;
+            cached_tokens = res.cached_tokens;
+            if (req.trace && req.trace->include_prompt) prompt_ids = req.trace->prompt;
+        }
+        completion_tokens += res.completion_tokens;
+        reasoning_tokens += res.reasoning_tokens;
+
+        if (stream && multi) {
+            if (!send_sse_chunk(fd, chat_chunk_json(req, cfg, choice, "{}", finish_reason))) return;
+            continue;
+        }
+        if (stream) {
+            // n = 1: one final chunk carries finish_reason, system_fingerprint and usage.
+            std::string final_chunk =
+                "{\"id\":\"" + req.req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(req.created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+                "\",\"system_fingerprint\":\"seed-" + std::to_string(req.seed_used) +
+                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}]";
+            if (req.include_stream_usage) {
+                final_chunk += ",\"usage\":" +
+                               chat_usage_json(prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens);
+            }
+            final_chunk += "}";
+            send_sse_chunk(fd, final_chunk);
+            send_sse_done(fd);
+            return;
+        }
+        ChatChoiceOut out;
+        out.index = choice;
+        out.content = std::move(res.full_content);
+        out.reasoning = std::move(res.full_reasoning);
+        out.tool_calls = std::move(res.tool_calls);
+        out.finish_reason = std::move(finish_reason);
+        if (req.trace) {
+            samples[choice] = req.trace->samples;
+            tops[choice] = req.trace->top;
+            out.samples = &samples[choice];
+            out.top = &tops[choice];
+        }
+        outs.push_back(std::move(out));
+    }
+
+    const std::string usage_json = chat_usage_json(prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens);
+    if (stream) {
+        // n > 1: usage rides on a final chunk with no choices, as OpenAI sends it.
+        if (req.include_stream_usage) {
+            const std::string usage_chunk =
+                "{\"id\":\"" + req.req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(req.created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+                "\",\"system_fingerprint\":\"seed-" + std::to_string(req.seed_used) +
+                "\",\"choices\":[],\"usage\":" + usage_json + "}";
+            if (!send_sse_chunk(fd, usage_chunk)) return;
+        }
+        send_sse_done(fd);
         return;
     }
-
-    std::string finish_reason = "length";
-    switch (res.stop_reason) {
-        case StopReasonKind::Eos:
-        case StopReasonKind::StopSequence: finish_reason = "stop"; break;
-        case StopReasonKind::ToolCalls: finish_reason = "tool_calls"; break;
-        case StopReasonKind::MaxTokens: finish_reason = "length"; break;
-        case StopReasonKind::Error: finish_reason = "error"; break;
-        case StopReasonKind::Cancelled: return;
-    }
-
-    const std::string usage_json =
-        "{\"prompt_tokens\":" + std::to_string(res.prompt_tokens) +
-        ",\"completion_tokens\":" + std::to_string(res.completion_tokens) +
-        ",\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(res.reasoning_tokens) + "}" +
-        ",\"total_tokens\":" + std::to_string(res.prompt_tokens + res.completion_tokens) +
-        ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(res.cached_tokens) + "}}";
-    const std::string sys_fp = "seed-" + std::to_string(seed_used);
-
-    if (stream) {
-        std::string final_chunk =
-            "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-            std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
-            "\",\"system_fingerprint\":\"" + sys_fp +
-            "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}]";
-        if (include_stream_usage) {
-            final_chunk += ",\"usage\":" + usage_json;
-        }
-        final_chunk += "}";
-        send_sse_chunk(fd, final_chunk);
-        send_sse_done(fd);
-    } else {
-        std::string msg_json =
-            "{\"role\":\"assistant\",\"content\":" +
-            ((res.tool_calls.empty() || !res.full_content.empty()) ? "\"" + json_escape(res.full_content) + "\""
-                                                                   : std::string("null"));
-        if (!res.tool_calls.empty()) {
-            msg_json += ",\"tool_calls\":[";
-            for (size_t i = 0; i < res.tool_calls.size(); ++i) {
-                if (i > 0) msg_json += ",";
-                msg_json += "{\"id\":\"" + make_call_id(i) +
-                            "\",\"type\":\"function\",\"function\":{\"name\":\"" +
-                            json_escape(res.tool_calls[i].name) + "\",\"arguments\":\"" +
-                            json_escape(res.tool_calls[i].arguments_json) + "\"}}";
-            }
-            msg_json += "]";
-        }
-        if (!res.full_reasoning.empty()) {
-            msg_json += ",\"reasoning_content\":\"" + json_escape(res.full_reasoning) + "\"";
-        }
-        msg_json += "}";
-
-        if (trace) {
-            msg_json += ",\"logprobs\":{\"content\":[";
-            for (size_t i = 0; i < trace->samples.size(); ++i) {
-                if (i) msg_json += ',';
-                const auto [id, lp] = trace->samples[i];
-                msg_json += sampled_token_json(id, lp, tok.decode_token(id));
-            }
-            msg_json += "]}";
-        }
-        std::string resp =
-            "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"created\":" +
-            std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
-            "\",\"system_fingerprint\":\"" + sys_fp +
-            "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
-            ",\"finish_reason\":\"" + finish_reason +
-            "\"}],\"usage\":" + usage_json + "}";
-        if (trace && trace->include_prompt) {
-            resp.pop_back();
-            resp += ",\"prompt_token_ids\":[";
-            for (size_t i = 0; i < trace->prompt.size(); ++i) {
-                if (i) resp += ',';
-                resp += std::to_string(trace->prompt[i]);
-            }
-            resp += "]}";
-        }
-        send_json_response(fd, 200, "OK", resp, cfg.cors_origin);
-    }
+    const bool with_prompt = req.trace && req.trace->include_prompt;
+    send_json_response(fd, 200, "OK",
+                       chat_completion_json(req, cfg, tok, outs, usage_json, with_prompt ? &prompt_ids : nullptr),
+                       cfg.cors_origin);
 }
 
 void handle_openai_responses(InferenceSocket fd,

@@ -1,4 +1,5 @@
 #define EXTENSA_WIN_COMPAT_NET
+#include "extensa/core/batch_scheduler.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/runtime_config.hpp"
@@ -20,22 +21,47 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <deque>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <random>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace extensa::server {
 
-// Sample and score from the very same distribution, including any truncation.
+namespace {
+
+// OpenAI top_logprobs order: most likely first, ties to the lower id.
+bool top_better(const std::pair<int32_t, double>& a, const std::pair<int32_t, double>& b) {
+    return a.second == b.second ? a.first < b.first : a.second > b.second;
+}
+
+// Small fixed k: one pass keeping a sorted list beats sorting the whole candidate set.
+void keep_top(std::vector<std::pair<int32_t, double>>& out, uint32_t k, std::pair<int32_t, double> cand) {
+    if (out.size() == k && !top_better(cand, out.back())) return;
+    out.insert(std::upper_bound(out.begin(), out.end(), cand, top_better), cand);
+    if (out.size() > k) out.pop_back();
+}
+
+}  // namespace
+
+// Sample and score from the very same distribution, including any truncation. The sampled
+// logprob and the top_k list (when top_out is set) are both read from that one distribution:
+// post-penalty logits, tempered and truncated when sampling, untempered when greedy.
 // Unfiltered rollout requests avoid sorting the vocabulary.
-std::pair<int32_t, double> sample_with_logprob(std::vector<float>& logits, const SamplingParams& sp,
-                                              const std::vector<int32_t>& history, int32_t blocked,
-                                              std::vector<int32_t>& ids, std::vector<double>& mass) {
+std::pair<int32_t, double> sample_with_top_logprobs(std::vector<float>& logits, const SamplingParams& sp,
+                                                    const std::vector<int32_t>& history, int32_t blocked,
+                                                    std::vector<int32_t>& ids, std::vector<double>& mass,
+                                                    uint32_t top_k,
+                                                    std::vector<std::pair<int32_t, double>>* top_out) {
+    if (top_out) top_out->clear();
     if (sp.repetition_penalty != 1.0f) {
         for (int32_t id : history) {
             float& v = logits[id];
@@ -52,23 +78,52 @@ std::pair<int32_t, double> sample_with_logprob(std::vector<float>& logits, const
         return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
     };
     const int32_t best = *std::min_element(ids.begin(), ids.end(), better);
-    if (sp.temperature <= 0) return {best, 0};
+    const double peak = logits[best];
+    const bool want_top = top_out != nullptr && top_k > 0;
+    if (sp.temperature <= 0) {
+        // Greedy: report the model's own (post-penalty) distribution over the allowed tokens.
+        double total = 0;
+        for (int32_t i : ids) total += std::exp(logits[i] - peak);
+        const double log_z = peak + std::log(total);
+        if (want_top) {
+            top_out->reserve(top_k + 1u);
+            for (int32_t i : ids) keep_top(*top_out, top_k, {i, static_cast<double>(logits[i])});
+            for (auto& entry : *top_out) entry.second -= log_z;
+        }
+        return {best, logits[best] - log_z};
+    }
     if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < ids.size()) {
         std::nth_element(ids.begin(), ids.begin() + sp.top_k, ids.end(), better);
         ids.resize(sp.top_k);
     }
     if (sp.top_p < 1) std::sort(ids.begin(), ids.end(), better);
-    const double peak = logits[best];
     auto shifted = [&](int32_t i) { return (logits[i] - peak) / sp.temperature; };
     mass.clear();
     mass.reserve(ids.size());
     double total = 0;
     for (int32_t i : ids) mass.push_back(total += std::exp(shifted(i)));
-    if (sp.top_p < 1) total = *std::lower_bound(mass.begin(), mass.end(), sp.top_p * total);
+    size_t kept = ids.size();
+    if (sp.top_p < 1) {
+        const auto cut = std::lower_bound(mass.begin(), mass.end(), sp.top_p * total);
+        total = *cut;
+        kept = static_cast<size_t>(cut - mass.begin()) + 1u;
+    }
     std::mt19937_64 rng(sp.seed + history.size());
     const double draw = std::min(std::generate_canonical<double, 53>(rng) * total, std::nextafter(total, 0.0));
     const auto id = ids[std::upper_bound(mass.begin(), mass.end(), draw) - mass.begin()];
-    return {id, shifted(id) - std::log(total)};
+    const double log_total = std::log(total);
+    if (want_top) {
+        top_out->reserve(top_k + 1u);
+        for (size_t j = 0; j < kept; ++j) keep_top(*top_out, top_k, {ids[j], shifted(ids[j])});
+        for (auto& entry : *top_out) entry.second -= log_total;
+    }
+    return {id, shifted(id) - log_total};
+}
+
+std::pair<int32_t, double> sample_with_logprob(std::vector<float>& logits, const SamplingParams& sp,
+                                              const std::vector<int32_t>& history, int32_t blocked,
+                                              std::vector<int32_t>& ids, std::vector<double>& mass) {
+    return sample_with_top_logprobs(logits, sp, history, blocked, ids, mass, 0, nullptr);
 }
 
 namespace {
@@ -805,8 +860,9 @@ void run_generation(socket_t fd,
         auto& trace = *params.trace;
         if (!copy_logits(engine.ctx, trace.logits, res.err)) return false;
         const int32_t blocked = generated.empty() && tekken && thinking_off ? think_start_id : -1;
-        const auto sample = sample_with_logprob(trace.logits, params.sampling, generated, blocked,
-                                                 trace.candidates, trace.mass);
+        auto* top = trace.top_k > 0 ? &trace.top.emplace_back() : nullptr;
+        const auto sample = sample_with_top_logprobs(trace.logits, params.sampling, generated, blocked,
+                                                      trace.candidates, trace.mass, trace.top_k, top);
         if (sample.first < 0) {
             res.err = "no finite logits";
             return false;
@@ -1297,6 +1353,634 @@ void LingeringCloser::run() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Loopback-only POST /internal/lora/swap helpers.
+
+bool is_loopback_ipv4(uint32_t addr_host_order) noexcept {
+    return (addr_host_order >> 24) == 127u;
+}
+
+bool is_loopback_ipv6(const uint8_t (&addr)[16]) noexcept {
+    static constexpr uint8_t kLoopback[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    if (std::equal(std::begin(addr), std::end(addr), std::begin(kLoopback))) return true;
+    // IPv4-mapped ::ffff:127.x.y.z
+    for (int i = 0; i < 10; ++i) {
+        if (addr[i] != 0) return false;
+    }
+    return addr[10] == 0xFF && addr[11] == 0xFF && addr[12] == 127u;
+}
+
+bool is_loopback_peer(socket_t fd) {
+    sockaddr_storage peer{};
+    socklen_t len = sizeof(peer);
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) != 0) return false;
+    if (peer.ss_family == AF_INET) {
+        const auto* in4 = reinterpret_cast<const sockaddr_in*>(&peer);
+        return is_loopback_ipv4(ntohl(in4->sin_addr.s_addr));
+    }
+    if (peer.ss_family == AF_INET6) {
+        const auto* in6 = reinterpret_cast<const sockaddr_in6*>(&peer);
+        uint8_t bytes[16];
+        std::memcpy(bytes, &in6->sin6_addr, sizeof(bytes));
+        return is_loopback_ipv6(bytes);
+    }
+    return false;
+}
+
+bool parse_lora_swap_body(std::string_view body, LoraSwapRequest& out, std::string& err) {
+    out = {};
+    const auto parsed = json::parse(body);
+    if (!parsed.ok || !parsed.value.is_object()) {
+        err = "invalid JSON body";
+        return false;
+    }
+    const auto& root = parsed.value;
+    const auto* dir = root.get("adapter_dir");
+    if (!dir || !dir->is_string()) {
+        err = "adapter_dir must be a string (\"\" restores the base weights)";
+        return false;
+    }
+    out.adapter_dir = dir->as_string();
+    if (const auto* sc = root.get("scale"); sc && !sc->is_null()) {
+        const double v = sc->is_number() ? sc->as_f64(-1.0) : -1.0;
+        if (!(v > 0.0) || !std::isfinite(v) || v > 1.0e6) {
+            err = "scale must be a positive number";
+            return false;
+        }
+        out.scale = static_cast<float>(v);
+    }
+    if (const auto* au = root.get("allow_unapplied"); au && !au->is_null()) {
+        if (!au->is_bool()) {
+            err = "allow_unapplied must be a boolean";
+            return false;
+        }
+        out.allow_unapplied = au->as_bool();
+    }
+    return true;
+}
+
+std::string lora_swap_result_json(const LoraSwapResult& res) {
+    char ms[64];
+    std::snprintf(ms, sizeof(ms), "%.3f", res.elapsed_ms);
+    char scale[64];
+    std::snprintf(scale, sizeof(scale), "%.6g", static_cast<double>(res.effective_scale));
+    return "{\"ok\":true,\"swapped_tensors\":" + std::to_string(res.swapped_tensors) +
+           ",\"rank\":" + std::to_string(res.rank) + ",\"effective_scale\":" + scale + ",\"elapsed_ms\":" + ms +
+           ",\"active_adapter_dir\":\"" + json_escape(res.active_adapter_dir) + "\"}";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Continuous batching for OpenAI chat completions.
+
+uint32_t chat_batch_concurrency(const ServeEngine& engine, const ServerConfig& cfg) {
+    if (!engine.supports_continuous_batch()) return 1u;
+    BatchPolicy policy;
+    policy.max_concurrency = cfg.max_concurrency;
+    return std::max(1u, std::min(policy.effective_max_concurrency(), engine.max_concurrency()));
+}
+
+namespace {
+
+bool is_chat_completions(const HttpRequest& req) {
+    return req.method == "POST" && req.path == "/v1/chat/completions";
+}
+
+}  // namespace
+
+bool chat_batch_wanted(const ServeEngine& engine, const ServerConfig& cfg, const HttpRequest& first,
+                       BoundedQueue<ParsedWorkItem>& gpu_queue, bool batch_unavailable) {
+    if (batch_unavailable || chat_batch_concurrency(engine, cfg) <= 1u) {
+        return false;
+    }
+    // A lone n = 1 request keeps the single-user path (speculation, prefix reuse): only a waiting
+    // peer or n > 1 starts a batch.
+    if (gpu_queue.front_matches([](const ParsedWorkItem& it) { return !it.serial_only && is_chat_completions(it.req); })) {
+        return true;
+    }
+    const auto parsed = json::parse(first.body);
+    const auto* n = parsed.ok && parsed.value.is_object() ? parsed.value.get("n") : nullptr;
+    return n && n->is_int() && n->as_i64(1) > 1;
+}
+
+namespace {
+
+using BatchClock = std::chrono::steady_clock;
+
+struct BatchChoice {
+    uint32_t sched_id{0};
+    SamplingParams sampling{};
+    bool in_think{false};
+    bool opened{false};
+    bool done{false};
+    std::string finish_reason;
+    std::string utf8;  // bytes of a token piece that do not yet form whole characters
+    StopSequenceFilter stop;
+    std::string content;
+    std::string reasoning;
+    uint32_t completion_tokens{0};
+    uint32_t reasoning_tokens{0};
+    std::vector<std::pair<int32_t, double>> samples;
+    std::vector<std::vector<std::pair<int32_t, double>>> top;
+};
+
+struct BatchJob {
+    InferenceSocket fd{};
+    std::unique_ptr<ChatRequest> req;
+    std::vector<int32_t> prompt;
+    std::vector<BatchChoice> choices;  // sized once: schedulers hold &choices[i].sampling
+    bool want_logprobs{false};
+    uint32_t top_k{0};
+    bool closed{false};
+    BatchClock::time_point t0{};
+    double ttft_ms{-1.0};
+};
+
+struct BatchOwner {
+    BatchJob* job{nullptr};
+    uint32_t choice{0};
+};
+
+class ChatBatchSession {
+public:
+    ChatBatchSession(ServeEngine& engine, const ChatBatchContext& ctx, std::deque<ParsedWorkItem>& deferred)
+        : engine_(engine), ctx_(ctx), deferred_(deferred), tok_(ctx.tok), cfg_(ctx.cfg) {
+        BatchPolicy policy;
+        policy.max_concurrency = chat_batch_concurrency(engine, cfg_);
+        policy.prefill_chunk_cap = cfg_.prefill_chunk_tokens ? cfg_.prefill_chunk_tokens : kDefaultPrefillChunkTokens;
+        policy.token_budget = std::max(policy.token_budget, policy.prefill_chunk_cap + policy.max_concurrency);
+        // Hybrid engines report the 8 GB cap; their expert cache pays for each extra sequence.
+        policy.is_hybrid_gpu = engine.max_concurrency() <= kMaxBatchConcurrencyHybrid;
+        sched_.set_policy(policy);
+
+        ops_.acquire_slot = [this](uint32_t& slot, std::string& err) { return engine_.batch_acquire_slot(slot, err); };
+        if (engine.supports_batch_fork()) {
+            ops_.fork_slots = [this](uint32_t src, uint32_t count, std::vector<uint32_t>& out, std::string& err) {
+                return engine_.batch_fork(src, count, out, err);
+            };
+        }
+        ops_.release_slot = [this](uint32_t slot, std::string& err) { return engine_.batch_release_slot(slot, err); };
+
+        const auto& fmt = tok_.chat_format();
+        think_open_ = fmt.think_open_id;
+        think_close_ = fmt.think_close_id;
+        eos_ = tok_.eos_token_id();
+        eot_ = tok_.eot_token_id();
+    }
+
+    void add(ParsedWorkItem item) {
+        InferenceSocket fd{item.fd, false, false, false};
+        if (is_client_disconnected(fd)) {
+            compat::close_socket(fd);
+            return;
+        }
+        compat::set_socket_timeout_ms(fd, SO_SNDTIMEO, 30000);
+        auto req = parse_chat_request(fd, item.req.body, engine_, tok_, cfg_, ctx_.tracker);
+        if (!req) {
+            ctx_.closer.finish(fd);
+            return;
+        }
+        if (!chat_request_batch_eligible(*req, tok_)) {
+            // Tools, images and constrained decoding stay on the serial path, after this batch.
+            item.serial_only = true;
+            deferred_.push_back(std::move(item));
+            return;
+        }
+        auto job = std::make_unique<BatchJob>();
+        job->fd = fd;
+        job->t0 = BatchClock::now();
+        GenerationParams& gen = req->gen;
+        job->prompt = tok_.encode_chat(gen.messages, gen.chat_opts);
+        const uint32_t max_ctx = engine_.max_ctx();
+        if (job->prompt.empty() || job->prompt.size() >= max_ctx) {
+            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                "prompt empty or exceeds context length", cfg_.cors_origin);
+            ctx_.closer.finish(fd);
+            return;
+        }
+        if (req->stream) {
+            if (!send_str(fd, sse_response_headers(cfg_.cors_origin))) {
+                compat::close_socket(fd);
+                return;
+            }
+            job->fd.sse_open = true;
+        }
+        job->want_logprobs = req->trace.has_value();
+        job->top_k = req->trace ? req->trace->top_k : 0u;
+        const bool thinking_off = tokenizer::normalize_reasoning_effort(gen.chat_opts.reasoning_effort) == "off";
+        job->choices.resize(req->n);
+        for (uint32_t i = 0; i < req->n; ++i) {
+            auto& c = job->choices[i];
+            c.sampling = gen.sampling;
+            c.sampling.seed = gen.sampling.seed + i;  // the serial path's per-choice seeds
+            c.in_think = !thinking_off && think_open_ >= 0;  // the Qwen4 prompt opens <think>
+            c.stop = StopSequenceFilter(gen.stop_sequences);
+        }
+
+        ScheduledRequest sr;
+        sr.prompt_tokens = job->prompt;
+        sr.max_new_tokens =
+            std::min<uint32_t>(gen.max_tokens, max_ctx - static_cast<uint32_t>(job->prompt.size()));
+        sr.priority_short = job->prompt.size() <= sched_.policy().prefill_chunk_cap;
+        sr.want_logprobs = job->want_logprobs;
+        sr.top_logprobs_k = job->top_k;
+        sr.sampling_handle = &job->choices[0].sampling;
+        job->req = std::move(req);
+        const auto ids = sched_.enqueue_group(std::move(sr), job->req->n);
+        for (uint32_t i = 0; i < ids.size(); ++i) {
+            job->choices[i].sched_id = ids[i];
+            sched_.find_mut(ids[i])->sampling_handle = &job->choices[i].sampling;
+            owners_[ids[i]] = BatchOwner{job.get(), i};
+        }
+        jobs_.push_back(std::move(job));
+    }
+
+    // Returns false when a step failed; the engine state is then untrusted.
+    bool run() {
+        bool ok = true;
+        bool stepped = false;
+        while (true) {
+            intake();
+            if (sched_.empty()) break;
+            if (server_stop_requested()) {
+                fail_all("server shutting down");
+                break;
+            }
+            drop_disconnected();
+            std::string err;
+            if (!sched_.admit_and_fork(ops_, engine_.active_expert_slots(), err)) {
+                if (!stepped && sched_.active_count() == 0) {
+                    // The engine cannot batch at all: serve everything serially from now on.
+                    std::fprintf(stderr, "[extensa-srv] continuous batching unavailable (%s); serving serially\n",
+                                 err.c_str());
+                    ctx_.batch_unavailable = true;
+                    fall_back_to_serial();
+                    break;
+                }
+                fail_all("batch admission failed: " + err);
+                ok = false;
+                break;
+            }
+            const SchedulerStepPlan plan = sched_.build_next_step();
+            if (plan.batch.empty()) {
+                if (sched_.empty()) break;
+                fail_all("batch scheduler stalled");
+                ok = false;
+                break;
+            }
+            BatchStepOutput out;
+            for (const uint32_t id : plan.req_ids) {
+                const auto& owner = owners_.at(id);
+                out.want_logprobs = out.want_logprobs || owner.job->want_logprobs;
+                out.top_logprobs_k = std::max(out.top_logprobs_k, owner.job->top_k);
+            }
+            stepped = true;
+            stepped_any_ = true;
+            if (!engine_.batch_step(plan.batch, out, err) ||
+                !sched_.commit_step(plan, out, ops_, eos_, eot_, err)) {
+                fail_all(err.empty() ? "batch step failed" : err);
+                ok = false;
+                break;
+            }
+            for (size_t i = 0; i < plan.batch.slots.size(); ++i) {
+                if (!plan.batch.slots[i].compute_logits) continue;
+                const uint32_t id = plan.req_ids[i];
+                const auto& owner = owners_.at(id);
+                const double lp = i < out.sampled_logprobs.size() ? out.sampled_logprobs[i] : 0.0;
+                const auto* top = i < out.top_logprobs.size() ? &out.top_logprobs[i] : nullptr;
+                on_token(*owner.job, owner.choice, out.sampled_tokens[i], lp, top);
+            }
+            finish_jobs();
+            if (!release_err_.empty()) {
+                // The engine still owns a slot it would not give back: stop batching on it. The
+                // caller resets the engine (out_engine_dirty) before anything else runs on it.
+                fail_all("batch slot release failed: " + release_err_);
+                ok = false;
+                break;
+            }
+        }
+        if (release_err_.empty()) finish_jobs();
+        run_serial_fallbacks();
+        return ok && release_err_.empty();
+    }
+
+    bool stepped_any() const noexcept { return stepped_any_; }
+
+private:
+    void intake() {
+        ParsedWorkItem item;
+        while (deferred_.empty() && ctx_.gpu_queue.try_pop(item)) {
+            if (!item.serial_only && is_chat_completions(item.req)) {
+                add(std::move(item));
+            } else {
+                deferred_.push_back(std::move(item));
+            }
+            item = ParsedWorkItem{};
+        }
+    }
+
+    bool send_chunk(BatchJob& job, const std::string& payload) {
+        if (job.closed) return false;
+        if (send_sse_chunk(job.fd, payload)) return true;
+        abandon(job);
+        return false;
+    }
+
+    // Client gone: free its slots and drop the socket.
+    void abandon(BatchJob& job) {
+        if (job.closed) return;
+        for (auto& c : job.choices) {
+            if (!c.done) (void) sched_.cancel(c.sched_id);
+            c.done = true;
+        }
+        compat::close_socket(job.fd);
+        job.closed = true;
+    }
+
+    void drop_disconnected() {
+        for (auto& job : jobs_) {
+            if (!job->closed && is_client_disconnected(job->fd)) abandon(*job);
+        }
+    }
+
+    void emit_text(BatchJob& job, BatchChoice& c, uint32_t index, bool reasoning, std::string_view text) {
+        if (text.empty()) return;
+        (reasoning ? c.reasoning : c.content).append(text);
+        if (!job.req->stream) return;
+        const std::string delta = std::string("{\"") + (reasoning ? "reasoning_content" : "content") + "\":\"" +
+                                  json_escape(text) + "\"}";
+        (void) send_chunk(job, chat_chunk_json(*job.req, cfg_, index, delta));
+    }
+
+    // Pushes content through the stop filter. Returns true when a stop sequence matched.
+    bool emit_content(BatchJob& job, BatchChoice& c, uint32_t index, std::string_view text) {
+        std::string safe;
+        const bool matched = c.stop.push(text, safe);
+        emit_text(job, c, index, false, safe);
+        return matched;
+    }
+
+    void flush_utf8(BatchJob& job, BatchChoice& c, uint32_t index, bool end) {
+        std::string text = drain_valid_utf8(c.utf8);
+        if (end && !c.utf8.empty()) {
+            text += sanitize_utf8_for_json(c.utf8);
+            c.utf8.clear();
+        }
+        if (text.empty()) return;
+        if (c.in_think) {
+            emit_text(job, c, index, true, text);
+        } else if (emit_content(job, c, index, text)) {
+            (void) sched_.finish(c.sched_id);
+            close_choice(job, c, index, "stop", /*stop_matched=*/true);
+        }
+    }
+
+    void close_choice(BatchJob& job, BatchChoice& c, uint32_t index, std::string_view reason, bool stop_matched) {
+        if (c.done) return;
+        if (!stop_matched) {
+            std::string rest;
+            c.stop.flush(rest);
+            emit_text(job, c, index, false, rest);
+        }
+        c.done = true;
+        c.finish_reason = std::string(reason);
+        if (job.req->stream && job.req->n > 1) {
+            (void) send_chunk(job, chat_chunk_json(*job.req, cfg_, index, "{}", c.finish_reason));
+        }
+    }
+
+    void on_token(BatchJob& job, uint32_t index, int32_t tok, double lp,
+                  const std::vector<std::pair<int32_t, float>>* top) {
+        auto& c = job.choices[index];
+        if (job.closed || c.done) return;
+        if (!c.opened) {
+            c.opened = true;
+            if (job.ttft_ms < 0) {
+                job.ttft_ms = std::chrono::duration<double, std::milli>(BatchClock::now() - job.t0).count();
+            }
+            if (job.req->stream) {
+                if (!send_chunk(job, chat_chunk_json(*job.req, cfg_, index, "{\"role\":\"assistant\"}"))) return;
+            }
+        }
+        if (job.want_logprobs) {
+            c.samples.emplace_back(tok, lp);
+            auto& row = c.top.emplace_back();
+            if (top) {
+                const size_t k = std::min<size_t>(top->size(), job.top_k);
+                row.reserve(k);
+                for (size_t j = 0; j < k; ++j) row.emplace_back((*top)[j].first, static_cast<double>((*top)[j].second));
+            }
+        }
+        const auto* r = sched_.find(c.sched_id);
+        const bool out_of_budget = r && r->state == ScheduledReqState::Finished;
+        if (tok == eos_ || tok == eot_) {
+            flush_utf8(job, c, index, true);
+            close_choice(job, c, index, "stop", false);
+            return;
+        }
+        c.completion_tokens += 1;
+        if (tok == think_close_ && c.in_think) {
+            flush_utf8(job, c, index, true);
+            c.reasoning_tokens += 1;
+            c.in_think = false;
+        } else if (tok == think_open_ && think_open_ >= 0) {
+            flush_utf8(job, c, index, true);
+            c.in_think = true;
+        } else {
+            if (c.in_think) c.reasoning_tokens += 1;
+            c.utf8 += tok_.decode_token(tok);
+            flush_utf8(job, c, index, false);
+        }
+        if (out_of_budget && !c.done) {
+            flush_utf8(job, c, index, true);
+            close_choice(job, c, index, "length", false);
+        }
+    }
+
+    void finish_jobs() {
+        for (auto& job : jobs_) {
+            if (job->closed) continue;
+            const bool all_done = std::all_of(job->choices.begin(), job->choices.end(),
+                                              [](const BatchChoice& c) { return c.done; });
+            if (!all_done) continue;
+            respond(*job);
+        }
+        for (auto& job : jobs_) {
+            if (!job->closed) continue;
+            for (const auto& c : job->choices) {
+                const auto* r = sched_.find(c.sched_id);
+                if (r && (r->state == ScheduledReqState::Queued || r->state == ScheduledReqState::Prefilling ||
+                          r->state == ScheduledReqState::Decoding)) {
+                    (void) sched_.cancel(c.sched_id);
+                }
+            }
+        }
+        // Forget requests whose slots are released; a failed release keeps its request tracked.
+        release_slots();
+        std::erase_if(jobs_, [&](const std::unique_ptr<BatchJob>& job) {
+            if (!job->closed) return false;
+            bool forgotten = true;
+            for (const auto& c : job->choices) {
+                if (sched_.forget(c.sched_id)) {
+                    owners_.erase(c.sched_id);
+                } else if (sched_.find(c.sched_id) != nullptr) {
+                    forgotten = false;
+                }
+            }
+            return forgotten;
+        });
+    }
+
+    void respond(BatchJob& job) {
+        const ChatRequest& req = *job.req;
+        uint32_t completion = 0, reasoning = 0;
+        for (const auto& c : job.choices) {
+            completion += job.want_logprobs ? static_cast<uint32_t>(c.samples.size()) : c.completion_tokens;
+            reasoning += c.reasoning_tokens;
+        }
+        const auto prompt_tokens = static_cast<uint32_t>(job.prompt.size());
+        const std::string usage = chat_usage_json(prompt_tokens, completion, reasoning, 0u);
+        if (req.stream) {
+            const std::string head = "{\"id\":\"" + req.req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                                     std::to_string(req.created) + ",\"model\":\"" + json_escape(cfg_.model_id) +
+                                     "\",\"system_fingerprint\":\"seed-" + std::to_string(req.seed_used) + "\"";
+            std::string last;
+            if (req.n == 1) {
+                last = head + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" +
+                       job.choices[0].finish_reason + "\"}]";
+                if (req.include_stream_usage) last += ",\"usage\":" + usage;
+                last += "}";
+            } else if (req.include_stream_usage) {
+                last = head + ",\"choices\":[],\"usage\":" + usage + "}";
+            }
+            if ((last.empty() || send_chunk(job, last)) && !job.closed) send_sse_done(job.fd);
+        } else {
+            std::vector<ChatChoiceOut> outs(job.choices.size());
+            for (uint32_t i = 0; i < job.choices.size(); ++i) {
+                auto& c = job.choices[i];
+                outs[i].index = i;
+                outs[i].content = std::move(c.content);
+                outs[i].reasoning = std::move(c.reasoning);
+                outs[i].finish_reason = c.finish_reason;
+                if (job.want_logprobs) {
+                    outs[i].samples = &c.samples;
+                    outs[i].top = &c.top;
+                }
+            }
+            send_json_response(job.fd, 200, "OK", chat_completion_json(req, cfg_, tok_, outs, usage, nullptr),
+                               cfg_.cors_origin);
+        }
+        const double total_ms = std::chrono::duration<double, std::milli>(BatchClock::now() - job.t0).count();
+        RecentRequestRecord rec;
+        rec.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+        rec.protocol = "openai-batch";
+        rec.prompt_toks = prompt_tokens;
+        rec.cache_mode = "batch";
+        rec.gen_toks = completion;
+        rec.ttft_ms = std::max(0.0, job.ttft_ms);
+        const double decode_ms = total_ms - rec.ttft_ms;
+        rec.decode_tps = decode_ms > 1e-3 && completion ? completion / (decode_ms / 1000.0) : 0.0;
+        ctx_.metrics.record_request(rec);
+        std::fprintf(stderr, "[extensa-srv] req=%s batch n=%u prompt=%u gen=%u ttft=%.1f ms total=%.1f ms\n",
+                     req.req_id.c_str(), req.n, prompt_tokens, completion, rec.ttft_ms, total_ms);
+        if (!job.closed) {
+            ctx_.closer.finish(job.fd);
+            job.closed = true;
+        }
+    }
+
+    void fail_job(BatchJob& job, const std::string& msg) {
+        if (job.closed) return;
+        for (auto& c : job.choices) {
+            if (!c.done) (void) sched_.cancel(c.sched_id);
+            c.done = true;
+        }
+        if (job.fd.sse_open) {
+            const std::string chunk =
+                "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"server_error\"}}";
+            if (send_sse_chunk(job.fd, chunk)) send_sse_done(job.fd);
+        } else {
+            send_error_response(job.fd, false, 500, "Internal Server Error", "server_error", msg, cfg_.cors_origin);
+        }
+        ctx_.closer.finish(job.fd);
+        job.closed = true;
+    }
+
+    void fail_all(const std::string& msg) {
+        std::fprintf(stderr, "[extensa-srv] batch session error: %s\n", msg.c_str());
+        for (auto& job : jobs_) fail_job(*job, msg);
+        release_slots();
+    }
+
+    // One release attempt per call; the first failure is kept so run() stops instead of retrying.
+    void release_slots() {
+        std::string err;
+        if (sched_.release_finished(ops_, err)) return;
+        if (release_err_.empty()) {
+            release_err_ = err.empty() ? "slot release failed" : err;
+            std::fprintf(stderr, "[extensa-srv] batch slot release failed: %s\n", release_err_.c_str());
+        }
+    }
+
+    // Nothing was admitted yet: hand every request to the single-user path unchanged.
+    void fall_back_to_serial() {
+        for (auto& job : jobs_) {
+            if (job->closed) continue;
+            for (const auto& c : job->choices) (void) sched_.cancel(c.sched_id);
+            serial_.push_back(std::move(job));
+        }
+        jobs_.clear();
+        owners_.clear();
+    }
+
+    void run_serial_fallbacks() {
+        for (auto& job : serial_) {
+            run_chat_request_serial(job->fd, *job->req, engine_, tok_, cfg_, serial_dirty_, ctx_.metrics,
+                                    serial_pending_);
+            ctx_.closer.finish(job->fd);
+        }
+        serial_.clear();
+    }
+
+public:
+    bool serial_dirty_{false};
+    std::optional<PendingThinkCompact> serial_pending_;
+
+private:
+    ServeEngine& engine_;
+    const ChatBatchContext& ctx_;
+    std::deque<ParsedWorkItem>& deferred_;
+    const tokenizer::TiktokenTokenizer& tok_;
+    const ServerConfig& cfg_;
+    BatchScheduler sched_;
+    BatchScheduler::SlotOps ops_;
+    std::vector<std::unique_ptr<BatchJob>> jobs_;
+    std::vector<std::unique_ptr<BatchJob>> serial_;
+    std::unordered_map<uint32_t, BatchOwner> owners_;
+    int32_t think_open_{-1};
+    int32_t think_close_{-1};
+    int32_t eos_{-1};
+    int32_t eot_{-1};
+    bool stepped_any_{false};
+    std::string release_err_;  // first slot release failure; ends the session and dirties the engine
+};
+
+}  // namespace
+
+void run_chat_batch_session(ParsedWorkItem first, ServeEngine& engine, const ChatBatchContext& ctx,
+                            std::deque<ParsedWorkItem>& deferred, bool& out_engine_dirty,
+                            std::optional<PendingThinkCompact>& out_pending_compact) {
+    ChatBatchSession session(engine, ctx, deferred);
+    session.add(std::move(first));
+    const bool ok = session.run();
+    // Batch slots share the engine with the single-user resident state. Reset it before the next
+    // serial request rather than trust the live prefix; radix checkpoints survive the reset.
+    if (!ok || session.stepped_any()) out_engine_dirty = true;
+    if (session.serial_dirty_) out_engine_dirty = true;
+    if (session.serial_pending_ && !out_engine_dirty) out_pending_compact = std::move(session.serial_pending_);
+    ctx.metrics.publish();
+}
+
 bool run_gpu_worker_loop(const ServerHooks& hooks,
                          const tokenizer::TiktokenTokenizer& tokenizer,
                          const ServerConfig& cfg,
@@ -1312,6 +1996,9 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
     std::optional<PendingThinkCompact> pending_compact;
     TurnContinuationTracker turn_tracker;
     bool idle_work = bool(hooks.idle_step);
+    // Work a batch session popped but could not serve; it runs before anything newer.
+    std::deque<ParsedWorkItem> deferred;
+    bool batch_unavailable = false;
 
     // Both sleep_now and the caller after return flush the live prefix. Reset
     // invalid history first, leaving completed radix checkpoints available.
@@ -1422,7 +2109,13 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                                        ? static_cast<int>(std::max<uint64_t>(10ull, idle_sleep_ms / 4ull))
                                        : 500;
         ParsedWorkItem item;
-        const auto pop_st = gpu_queue.pop_wait(item, idle_work ? 0 : pop_timeout_ms, &server_stop_flag());
+        auto pop_st = BoundedQueue<ParsedWorkItem>::PopStatus::Ok;
+        if (!deferred.empty()) {
+            item = std::move(deferred.front());
+            deferred.pop_front();
+        } else {
+            pop_st = gpu_queue.pop_wait(item, idle_work ? 0 : pop_timeout_ms, &server_stop_flag());
+        }
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Timeout) {
             if (hooks.idle_maintenance) hooks.idle_maintenance();
             idle_work = hooks.idle_step && hooks.idle_step();
@@ -1530,6 +2223,48 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                                    std::string("{\"ok\":true,\"cleared\":true,\"disk\":") +
                                        (clear_disk ? "true}" : "false}"),
                                    cfg.cors_origin);
+            }
+            closer.finish(cfd);
+            continue;
+        }
+
+        // POST /internal/lora/swap: loopback-only (checked on the reader thread) zero-restart adapter swap.
+        // It runs here, between requests, so it never races a prefill, decode or batch step.
+        if (req.method == "POST" && req.path == "/internal/lora/swap") {
+            LoraSwapRequest swap;
+            LoraSwapResult swapped;
+            std::string serr;
+            if (!hooks.hotswap_lora) {
+                send_error_response(cfd, false, 501, "Not Implemented", "not_implemented_error",
+                                    "LoRA hot-swap is off; start serve with --lora-hotswap", cfg.cors_origin);
+            } else if (!parse_lora_swap_body(req.body, swap, serr)) {
+                send_error_response(cfd, false, 400, "Bad Request", "invalid_request_error", serr, cfg.cors_origin);
+            } else if (hooks.is_awake && !hooks.is_awake()) {
+                send_error_response(cfd, false, 409, "Conflict", "invalid_request_error",
+                                    "engine is asleep; the swap rewrites loaded weights, so wake it with a request first",
+                                    cfg.cors_origin);
+            } else {
+                last_activity = Clock::now();
+                const bool ok = hooks.hotswap_lora(swap, swapped, serr);
+                // Cached prefixes and the live turn were computed with the previous weights.
+                turn_tracker.clear();
+                pending_compact.reset();
+                metrics.publish();
+                if (ok) {
+                    std::fprintf(stderr, "[extensa-srv] LoRA hot-swap: adapter=%s tensors=%u rank=%u in %.2f ms\n",
+                                 swapped.active_adapter_dir.empty() ? "(base)" : swapped.active_adapter_dir.c_str(),
+                                 swapped.swapped_tensors, swapped.rank, swapped.elapsed_ms);
+                    send_json_response(cfd, 200, "OK", lora_swap_result_json(swapped), cfg.cors_origin);
+                } else {
+                    // A rejected adapter leaves the weights untouched; only a failure mid-rewrite is a 500.
+                    const bool mid_rewrite = serr.find("mid-rewrite") != std::string::npos;
+                    auto* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
+                    const bool server_fault = mid_rewrite || (eng && !eng->is_cuda_healthy());
+                    send_error_response(cfd, false, server_fault ? 500 : 400,
+                                        server_fault ? "Internal Server Error" : "Bad Request",
+                                        server_fault ? "server_error" : "invalid_request_error",
+                                        serr.empty() ? "LoRA hot-swap failed" : serr, cfg.cors_origin);
+                }
             }
             closer.finish(cfd);
             continue;
@@ -1650,6 +2385,16 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                     } else if (req.path == "/v1/responses") {
                         handle_openai_responses(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics,
                                                 pending_compact, &turn_tracker);
+                    } else if (!item.serial_only && !cfd.sse_open &&
+                               chat_batch_wanted(*eng, cfg, req, gpu_queue, batch_unavailable)) {
+                        // Concurrent peers or n > 1: serve them together. The session owns and closes the
+                        // sockets; a lone n = 1 request keeps the untouched single-user path below.
+                        turn_tracker.clear();
+                        const ChatBatchContext bctx{tokenizer, cfg,           gpu_queue,         metrics,
+                                                    closer,    &turn_tracker, batch_unavailable};
+                        run_chat_batch_session(std::move(item), *eng, bctx, deferred, engine_dirty, pending_compact);
+                        last_activity = Clock::now();
+                        continue;
                     } else {
                         handle_chat_completions(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics,
                                                 pending_compact, &turn_tracker);

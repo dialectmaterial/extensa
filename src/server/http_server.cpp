@@ -640,7 +640,16 @@ int run_openai_server(const ServerHooks& hooks,
                     closer.finish(cfd);
                     continue;
                 }
-                const bool is_gpu_route = route == GeminiRoute::Generate || route == GeminiRoute::Stream ||
+                const bool is_lora_swap = req.method == "POST" && req.path == "/internal/lora/swap";
+                // The listener may bind 0.0.0.0: admit the hot-swap only from this machine, on the
+                // socket's real peer address (auth was already checked with the headers).
+                if (is_lora_swap && !is_loopback_peer(cfd)) {
+                    send_error_response(client, false, 403, "Forbidden", "permission_error",
+                                        "/internal/lora/swap accepts loopback clients only", cfg.cors_origin);
+                    closer.finish(cfd);
+                    continue;
+                }
+                const bool is_gpu_route = is_lora_swap || route == GeminiRoute::Generate || route == GeminiRoute::Stream ||
                     (req.method == "POST" && (req.path == "/v1/chat/completions" ||
                                               req.path == "/v1/messages" ||
                                               req.path == "/v1/responses" ||
