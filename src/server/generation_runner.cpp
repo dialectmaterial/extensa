@@ -1501,15 +1501,27 @@ public:
         }
         const uint32_t max_new_toks =
             std::min<uint32_t>(gen.max_tokens, max_ctx - static_cast<uint32_t>(job->prompt.size()));
-        // If this lone multi-chunk request entered batching only for prefill preemption, keep it on the
-        // serial NVMe-spill-capable path whenever prompt + completion could exceed resident VRAM KV.
-        if (!stepped_any_ && jobs_.empty() && req->n == 1u &&
-            job->prompt.size() > sched_.policy().prefill_chunk_cap && ctx_.gpu_queue.empty_approx()) {
+        // Keep requests whose prompt + completion could exceed resident KV (and risk NVMe spill)
+        // on the serial NVMe-spill-capable path; batch_step requires resident KV pages. Checked
+        // unconditionally before admission regardless of queue occupancy or prompt length.
+        {
             const ServeEngineStats st = engine_.get_stats_fn ? engine_.get_stats_fn(engine_.ctx) : ServeEngineStats{};
             if (st.kv_vram_cap_pages.has_value()) {
-                const uint64_t vram_kv_toks =
-                    static_cast<uint64_t>(*st.kv_vram_cap_pages) * st.kv_page_tokens.value_or(1024u);
-                if (static_cast<uint64_t>(job->prompt.size()) + max_new_toks > vram_kv_toks) {
+                const uint64_t page_toks = st.kv_page_tokens.value_or(1024u);
+                uint64_t resident_pages = *st.kv_vram_cap_pages;
+                if (engine_.max_concurrency() <= kMaxBatchConcurrencyHybrid) {
+                    // Hybrid GPUs keep a small VRAM KV cap and spill overflow to pinned host RAM
+                    // before NVMe (which triggers near <= 4 GiB available RAM); allow pinned-RAM
+                    // pages above a conservative 6 GiB headroom at 16 MiB/page.
+                    const uint64_t avail = query_host_mem_info().available_bytes;
+                    constexpr uint64_t kSafeHostHeadroom = 6ull << 30;
+                    constexpr uint64_t kConservativeKvPageBytes = 16ull << 20;
+                    if (avail > kSafeHostHeadroom) {
+                        resident_pages += (avail - kSafeHostHeadroom) / kConservativeKvPageBytes;
+                    }
+                }
+                const uint64_t resident_kv_toks = resident_pages * page_toks;
+                if (static_cast<uint64_t>(job->prompt.size()) + max_new_toks > resident_kv_toks) {
                     item.serial_only = true;
                     deferred_.push_back(std::move(item));
                     return;
