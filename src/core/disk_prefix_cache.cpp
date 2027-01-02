@@ -114,6 +114,10 @@ bool resolve_prefix_cache_options(const std::string& cli_dir,
 
 void DiskPrefixCache::track_prompt(const std::vector<int32_t>& tokens) {
     if (!enabled_ || tokens.empty() || tokens.size() < opts_.min_persist_tokens) return;
+    // Push the old committed prompt to the ring buffer before rotating.
+    if (!committed_prompt_.empty() && committed_prompt_ != tokens) {
+        push_recent_prompt(committed_prompt_);
+    }
     committed_prompt_ = tokens;
     if (pending_prompt_ == tokens) pending_prompt_.clear();
 }
@@ -126,6 +130,10 @@ void DiskPrefixCache::track_pending_prompt(const std::vector<int32_t>& tokens) {
 
 void DiskPrefixCache::commit_prompt(const std::vector<int32_t>& tokens) {
     if (!pending_prompt_.empty() && pending_prompt_ == tokens) {
+        // Push the old committed prompt to the ring buffer before rotating.
+        if (!committed_prompt_.empty() && committed_prompt_ != tokens) {
+            push_recent_prompt(committed_prompt_);
+        }
         committed_prompt_ = std::move(pending_prompt_);
         pending_prompt_.clear();
     }
@@ -135,8 +143,35 @@ void DiskPrefixCache::drop_pending_prompt(const std::vector<int32_t>& tokens) {
     if (!pending_prompt_.empty() && pending_prompt_ == tokens) pending_prompt_.clear();
 }
 
+void DiskPrefixCache::push_recent_prompt(const std::vector<int32_t>& tokens) {
+    if (tokens.empty()) return;
+    // Dedup: erase any existing entry with the same tokens.
+    recent_prompts_.erase(
+        std::remove(recent_prompts_.begin(), recent_prompts_.end(), tokens),
+        recent_prompts_.end());
+    // Push front.
+    recent_prompts_.push_front(tokens);
+    // Hard cap at 8 recent prompts.
+    if (recent_prompts_.size() > 8) recent_prompts_.pop_back();
+    trim_ring_to_budget();
+}
+
+void DiskPrefixCache::trim_ring_to_budget() {
+    // Budget-aware trim: ring members are protected from LRU eviction, so their persisted bytes count
+    // toward the non-evictable floor in retained_floor_bytes(). Bound the ring's own floor to half the
+    // disk budget so protecting recent prompts can never starve new saves under a tight budget. Members
+    // without a persisted entry occupy no disk space and contribute nothing, so they are never trimmed.
+    const uint64_t ring_cap = opts_.disk_budget_bytes / 2;
+    while (!recent_prompts_.empty() && ring_floor_bytes() > ring_cap) {
+        recent_prompts_.pop_back();
+    }
+}
+
 bool DiskPrefixCache::is_protected_prompt(const std::vector<int32_t>& tokens) const {
-    return !tokens.empty() && (tokens == committed_prompt_ || tokens == pending_prompt_);
+    if (tokens.empty()) return false;
+    if (tokens == committed_prompt_ || tokens == pending_prompt_) return true;
+    // Check the ring buffer.
+    return std::find(recent_prompts_.begin(), recent_prompts_.end(), tokens) != recent_prompts_.end();
 }
 
 uint64_t DiskPrefixCache::retained_floor_bytes(const std::vector<PageKey>& pinned,
@@ -151,6 +186,24 @@ uint64_t DiskPrefixCache::retained_floor_bytes(const std::vector<PageKey>& pinne
         if (!e.matches_ctx || e.path == exclude_path || !is_protected_prompt(e.tokens)) continue;
         (void) checked_add_u64(bytes, e.file_size, bytes);
         for (const auto& k : e.page_keys) add_page(k);
+    }
+    return bytes;
+}
+
+uint64_t DiskPrefixCache::ring_floor_bytes() const {
+    uint64_t bytes = 0;
+    std::unordered_set<PageKey, PageKeyHash> pages;
+    const auto add_page = [&](const PageKey& k) {
+        if (pages.insert(k).second) (void) checked_add_u64(bytes, k.bytes, bytes);
+    };
+    for (const auto& tokens : recent_prompts_) {
+        for (const auto& e : entries_) {
+            if (e.matches_ctx && e.tokens == tokens) {
+                (void) checked_add_u64(bytes, e.file_size, bytes);
+                for (const auto& k : e.page_keys) add_page(k);
+                break;
+            }
+        }
     }
     return bytes;
 }
@@ -359,6 +412,7 @@ bool DiskPrefixCache::clear(std::string* err) {
 void DiskPrefixCache::close() {
     committed_prompt_.clear();
     pending_prompt_.clear();
+    recent_prompts_.clear();
 #ifdef _WIN32
     if (lock_handle_ != nullptr) {
         ::CloseHandle(static_cast<HANDLE>(lock_handle_));
@@ -388,6 +442,7 @@ void DiskPrefixCache::close() {
     corrupt_deleted_ = 0;
     legacy_deleted_ = 0;
     skipped_low_space_ = 0;
+    skipped_floor_blocked_ = 0;
     pages_written_ = 0;
     bytes_written_ = 0;
     pages_gc_deleted_ = 0;
@@ -1013,7 +1068,9 @@ size_t DiskPrefixCache::prune_superseded_ancestors(const std::vector<int32_t>& l
     size_t pruned = 0u;
     for (size_t i = 0; i < entries_.size();) {
         const auto& cand = entries_[i];
-        if (!cand.matches_ctx || is_protected_prompt(cand.tokens) || !is_strict_token_prefix(cand.tokens, leaf_tokens)) {
+        // Rotation-release: only committed/pending are protected here, NOT the ring buffer.
+        const bool rotate_protected = !cand.tokens.empty() && (cand.tokens == committed_prompt_ || cand.tokens == pending_prompt_);
+        if (!cand.matches_ctx || rotate_protected || !is_strict_token_prefix(cand.tokens, leaf_tokens)) {
             ++i;
             continue;
         }
@@ -1163,9 +1220,26 @@ bool DiskPrefixCache::save(const PrefixCheckpoint& cp, std::string& err, bool* o
 
     // never evict unrelated entries for a save that cannot fit beside the protected prompt anyway.
     uint64_t floor_total = 0;
-    if (!checked_add_u64(retained_floor_bytes(pinned_existing_keys, target_path), bytes_to_write_now, floor_total) ||
-        floor_total > opts_.disk_budget_bytes) {
-        return true;
+    auto floor_blocked = [&]() {
+        return !checked_add_u64(retained_floor_bytes(pinned_existing_keys, target_path), bytes_to_write_now, floor_total) ||
+               floor_total > opts_.disk_budget_bytes;
+    };
+    if (floor_blocked()) {
+        // Lazy-mode gap: ring members persisted after the last rotation (lazy prompts flush later) can
+        // push the ring floor above the cap and keep saves floor-blocked until the next rotation.
+        // Re-trim the oldest ring entries and re-check once before skipping.
+        trim_ring_to_budget();
+        if (floor_blocked()) {
+            ++skipped_floor_blocked_;
+            if (skipped_floor_blocked_ == 1) {
+                std::fprintf(stderr,
+                             "[extensa] prefix-cache: save skipped - protected floor %llu B + incoming %llu B exceeds "
+                             "%llu B disk budget (recent-prompt ring may be pinning space); see disk_skipped_floor_blocked\n",
+                             (unsigned long long) floor_total, (unsigned long long) bytes_to_write_now,
+                             (unsigned long long) opts_.disk_budget_bytes);
+            }
+            return true;
+        }
     }
 
     // 2. Enforce total disk budget (manifests + pages) via LRU eviction.
@@ -1449,12 +1523,15 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
             e.tokens.begin());
         shared_hint = std::max(shared_hint, std::min<uint32_t>(external_pages, static_cast<uint32_t>(common / kKvPageTokens)));
     }
-    uint64_t est_total = 0;  // logical_bytes <= budget above, so the page product cannot overflow
-    const bool may_evict =
-        checked_add_u64(retained_floor_bytes({}, target_path),
-                        needed_manifest_bytes + static_cast<uint64_t>(external_pages - shared_hint) * meta.kv_page_bytes,
-                        est_total) &&
-        est_total <= opts_.disk_budget_bytes;
+    // logical_bytes <= budget above, so the page product cannot overflow.
+    auto whole_checkpoint_fits = [&]() {
+        uint64_t est = 0;
+        return checked_add_u64(retained_floor_bytes({}, target_path),
+                               needed_manifest_bytes + static_cast<uint64_t>(external_pages - shared_hint) * meta.kv_page_bytes,
+                               est) &&
+               est <= opts_.disk_budget_bytes;
+    };
+    bool may_evict = whole_checkpoint_fits();
 
     auto ensure_budget_and_space = [&](uint64_t extra_bytes, bool& out_low_space) -> bool {
         out_low_space = false;
@@ -1467,10 +1544,27 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
             // Evicting is pointless if what must stay (protected prompt + pages pinned so far) plus this
             // step already exceeds the budget, or if the estimate says the whole checkpoint cannot fit.
             uint64_t floor_total = 0;
-            if (!may_evict ||
-                !checked_add_u64(retained_floor_bytes(guard.pinned, target_path), extra_bytes, floor_total) ||
-                floor_total > opts_.disk_budget_bytes) {
-                return false;
+            auto floor_blocked = [&]() {
+                return !checked_add_u64(retained_floor_bytes(guard.pinned, target_path), extra_bytes, floor_total) ||
+                       floor_total > opts_.disk_budget_bytes;
+            };
+            if (!may_evict || floor_blocked()) {
+                // Lazy-mode gap: ring members persisted after the last rotation can push the ring floor
+                // above the cap and keep streaming saves floor-blocked until the next rotation. Re-trim
+                // the oldest ring entries and re-check once before skipping.
+                trim_ring_to_budget();
+                may_evict = whole_checkpoint_fits();
+                if (!may_evict || floor_blocked()) {
+                    ++skipped_floor_blocked_;
+                    if (skipped_floor_blocked_ == 1) {
+                        std::fprintf(stderr,
+                                     "[extensa] prefix-cache: streaming save skipped - protected floor %llu B + step %llu B exceeds "
+                                     "%llu B disk budget (recent-prompt ring may be pinning space); see disk_skipped_floor_blocked\n",
+                                     (unsigned long long) floor_total, (unsigned long long) extra_bytes,
+                                     (unsigned long long) opts_.disk_budget_bytes);
+                    }
+                    return false;
+                }
             }
         }
         while (projected() > opts_.disk_budget_bytes) {
@@ -2571,6 +2665,7 @@ void DiskPrefixCache::fill_stats(RadixCacheStats& st) const {
     st.disk_evictions = evictions_;
     st.disk_corrupt_deleted = corrupt_deleted_;
     st.disk_skipped_low_space = skipped_low_space_;
+    st.disk_skipped_floor_blocked = skipped_floor_blocked_;
 }
 
 bool flush_radix_leaves_to_disk(const RadixPrefixCache& radix,

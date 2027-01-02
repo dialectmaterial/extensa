@@ -108,6 +108,7 @@ struct RadixCacheStats {
     uint64_t disk_evictions{0};
     uint64_t disk_corrupt_deleted{0};
     uint64_t disk_skipped_low_space{0};
+    uint64_t disk_skipped_floor_blocked{0};
 };
 
 class RadixPrefixCache {

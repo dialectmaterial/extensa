@@ -129,6 +129,7 @@ The NPU keys only take effect in builds configured with `--enable-npu-vision`. T
 | `EXTENSA_LOAD_PROFILE` | off | Boolean. Prints model-load timing. | `src/models/qwen4_moe/weights.cpp` |
 | `EXTENSA_MOE_SUBPROFILE` | off | Any value except empty or one starting with `0` prints a per-stage MoE prefill timing breakdown. | `src/models/qwen4_moe/engine_prefill.cpp` |
 | `EXTENSA_QSA_SUBPROFILE` | off | Exactly `1` prints a per-stage QSA prefill timing breakdown. | `src/models/qwen4_moe/engine_prefill.cpp` |
+| `EXTENSA_PREFIX_TRACE` | off | Boolean. Prints `[extensa-trace]` lines to stderr at prefix-cache decision points: streaming-save throttle and RAM admission, RAM-eviction disk-persist skip reasons, and disk-restore prefix gating. Diagnostic only; silent when unset. | `src/models/qwen4_moe/engine_cache.cpp` |
 
 ## Mistral 5 (`--models=mistral5`)
 

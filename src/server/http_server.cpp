@@ -306,6 +306,8 @@ std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg,
     out += std::to_string(rc.disk_corrupt_deleted);
     out += ",\"disk_skipped_low_space\":";
     out += std::to_string(rc.disk_skipped_low_space);
+    out += ",\"disk_skipped_floor_blocked\":";
+    out += std::to_string(rc.disk_skipped_floor_blocked);
     out += "}";
     out += hw_fields;
     out += ",\"kv_pager\":{\"vram_kv_pages\":";

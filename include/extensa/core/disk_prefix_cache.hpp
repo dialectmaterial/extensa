@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <deque>
 #include <vector>
 
 namespace extensa {
@@ -220,6 +221,7 @@ public:
     uint64_t corrupt_deleted_count() const { return corrupt_deleted_; }
     uint64_t legacy_deleted_count() const { return legacy_deleted_; }
     uint64_t skipped_low_space_count() const { return skipped_low_space_; }
+    uint64_t skipped_floor_blocked_count() const { return skipped_floor_blocked_; }
     uint64_t pages_written_count() const { return pages_written_; }
     uint64_t bytes_written_total() const { return bytes_written_; }
     uint64_t pages_gc_deleted_count() const { return pages_gc_deleted_; }
@@ -251,9 +253,20 @@ private:
 
     bool query_free_space(uint64_t& out_avail_bytes) const;
     bool evict_one_lru(const std::string& exclude_path);
+    // Ring buffer of recently committed prompts. Protects the previous turns' prompt-length
+    // checkpoints from LRU eviction so a client history-rewrite that diverges at an earlier LCP can
+    // still restore the nearest checkpoint <= LCP instead of re-prefilling ~the whole context.
+    void push_recent_prompt(const std::vector<int32_t>& tokens);
+    // Trim the oldest ring members while the ring's persisted floor exceeds half the disk budget.
+    // Called at prompt rotation and when a save is floor-blocked: lazy prompts persisted after the
+    // last rotation can push the ring floor above the cap and starve new saves until the next rotation.
+    void trim_ring_to_budget();
     // Bytes LRU eviction can never free: protected prompt manifests plus the unique pages they or
     // `pinned` reference. Eviction is pointless when this plus the incoming delta exceeds the budget.
     uint64_t retained_floor_bytes(const std::vector<PageKey>& pinned, const std::string& exclude_path) const;
+    // Bytes the recent-prompt ring alone pins: manifests + unique pages of ring members that are
+    // actually persisted. Used to bound the ring's floor so it cannot starve new saves under a tight budget.
+    uint64_t ring_floor_bytes() const;
     void remove_entry_at(size_t idx, bool unlink_file);
     void add_page_ref(const PageKey& key);
     void release_page_ref(const PageKey& key);
@@ -281,11 +294,13 @@ private:
     uint64_t corrupt_deleted_{0};
     uint64_t legacy_deleted_{0};
     uint64_t skipped_low_space_{0};
+    uint64_t skipped_floor_blocked_{0};
     uint64_t pages_written_{0};
     uint64_t bytes_written_{0};
     uint64_t pages_gc_deleted_{0};
     std::vector<int32_t> committed_prompt_;
     std::vector<int32_t> pending_prompt_;
+    std::deque<std::vector<int32_t>> recent_prompts_;
 #ifdef _WIN32
     void* lock_handle_{nullptr};
 #else
